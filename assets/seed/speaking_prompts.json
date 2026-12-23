@@ -1,0 +1,27 @@
+[
+  {
+    "text": "Could you walk me through how you usually plan your weekday mornings?",
+    "translation": "你能给我讲讲你平时是怎么安排工作日早晨的吗？",
+    "tags": "daily,speaking"
+  },
+  {
+    "text": "What habit has made the biggest difference in your English study recently?",
+    "translation": "最近哪个习惯对你的英语学习帮助最大？",
+    "tags": "learning,speaking"
+  },
+  {
+    "text": "If you had to explain your current project in two sentences, what would you say?",
+    "translation": "如果要用两句话介绍你现在的项目，你会怎么说？",
+    "tags": "work,speaking"
+  },
+  {
+    "text": "Tell me about a mistake that taught you something surprisingly useful.",
+    "translation": "讲讲一次让你学到意想不到有用经验的错误。",
+    "tags": "reflection,speaking"
+  },
+  {
+    "text": "How do you decide whether a task needs to be done today or can wait until tomorrow?",
+    "translation": "你是如何决定一件事必须今天做还是可以留到明天的？",
+    "tags": "work,speaking"
+  }
+]

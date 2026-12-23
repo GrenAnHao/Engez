@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+
+# Local code indexing databases
+.codegraph/
+
+# Local SQLite databases & journals
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Secrets & local configuration
+config.toml
+.env
+.env.*
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor directories
+.vscode/
+.idea/
+
+# Logs
+*.log

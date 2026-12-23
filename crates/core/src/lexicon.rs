@@ -1,0 +1,430 @@
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::profile::CefrLevel;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WordFamiliarity {
+    #[default]
+    New,
+    Learning,
+    Known,
+    Ignored,
+}
+
+impl WordFamiliarity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Learning => "learning",
+            Self::Known => "known",
+            Self::Ignored => "ignored",
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::New => "陌生",
+            Self::Learning => "学习中",
+            Self::Known => "已掌握",
+            Self::Ignored => "已忽略",
+        }
+    }
+}
+
+impl fmt::Display for WordFamiliarity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WordFamiliarity {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "new" => Ok(Self::New),
+            "learning" => Ok(Self::Learning),
+            "known" => Ok(Self::Known),
+            "ignored" => Ok(Self::Ignored),
+            other => Err(CoreError::InvalidEnumValue {
+                kind: "word_state",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LexiconEntry {
+    pub lemma: String,
+    #[serde(default)]
+    pub phonetic: Option<String>,
+    #[serde(default)]
+    pub pos: Option<String>,
+    pub zh_meaning: String,
+    #[serde(default)]
+    pub en_brief: Option<String>,
+    #[serde(default)]
+    pub cefr: Option<CefrLevel>,
+    #[serde(default)]
+    pub freq_rank: Option<i32>,
+    #[serde(default)]
+    pub example_en: Option<String>,
+    #[serde(default)]
+    pub example_zh: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserWordState {
+    pub lemma: String,
+    pub surface_sample: Option<String>,
+    pub state: WordFamiliarity,
+    pub seen_count: i32,
+    pub lookup_count: i32,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextToken {
+    pub raw: String,
+    pub normalized: Option<String>,
+    pub is_word: bool,
+}
+
+/// Splits English prose into alternating word and non-word tokens while preserving exact text.
+pub fn tokenize_for_reading(input: &str) -> Vec<TextToken> {
+    let mut tokens = Vec::new();
+    let mut buf = String::new();
+    let mut in_word = false;
+
+    for ch in input.chars() {
+        let is_word_char = ch.is_ascii_alphabetic() || (in_word && (ch == '\'' || ch == '-'));
+        if ch.is_ascii_alphabetic() {
+            if !in_word && !buf.is_empty() {
+                tokens.push(TextToken {
+                    raw: std::mem::take(&mut buf),
+                    normalized: None,
+                    is_word: false,
+                });
+            }
+            in_word = true;
+            buf.push(ch);
+        } else if is_word_char {
+            buf.push(ch);
+        } else {
+            if in_word && !buf.is_empty() {
+                let raw = std::mem::take(&mut buf);
+                let trimmed = raw.trim_end_matches(['\'', '-']);
+                let trailing = &raw[trimmed.len()..];
+                let norm = trimmed.to_ascii_lowercase();
+                if !trimmed.is_empty() {
+                    tokens.push(TextToken {
+                        raw: trimmed.to_owned(),
+                        normalized: Some(norm),
+                        is_word: true,
+                    });
+                }
+                if !trailing.is_empty() {
+                    buf.push_str(trailing);
+                }
+                in_word = false;
+            }
+            buf.push(ch);
+        }
+    }
+
+    if !buf.is_empty() {
+        if in_word {
+            let trimmed = buf.trim_end_matches(['\'', '-']).to_owned();
+            let trailing = buf[trimmed.len()..].to_owned();
+            if !trimmed.is_empty() {
+                tokens.push(TextToken {
+                    normalized: Some(trimmed.to_ascii_lowercase()),
+                    raw: trimmed,
+                    is_word: true,
+                });
+            }
+            if !trailing.is_empty() {
+                tokens.push(TextToken {
+                    raw: trailing,
+                    normalized: None,
+                    is_word: false,
+                });
+            }
+        } else {
+            tokens.push(TextToken {
+                raw: buf,
+                normalized: None,
+                is_word: false,
+            });
+        }
+    }
+
+    tokens
+}
+
+fn push_unique(out: &mut Vec<String>, s: impl Into<String>) {
+    let val = s.into();
+    if !val.is_empty() && !out.iter().any(|existing| existing == &val) {
+        out.push(val);
+    }
+}
+
+fn irregular_lemma(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "am" | "is" | "are" | "was" | "were" | "been" | "being" => "be",
+        "went" | "gone" | "goes" => "go",
+        "did" | "done" | "does" => "do",
+        "had" | "has" | "having" => "have",
+        "made" => "make",
+        "said" => "say",
+        "saw" | "seen" => "see",
+        "came" => "come",
+        "took" | "taken" => "take",
+        "got" | "gotten" => "get",
+        "gave" | "given" => "give",
+        "knew" | "known" => "know",
+        "thought" => "think",
+        "found" => "find",
+        "told" => "tell",
+        "became" => "become",
+        "left" => "leave",
+        "felt" => "feel",
+        "brought" => "bring",
+        "began" | "begun" => "begin",
+        "kept" => "keep",
+        "held" => "hold",
+        "wrote" | "written" => "write",
+        "stood" => "stand",
+        "heard" => "hear",
+        "meant" => "mean",
+        "met" => "meet",
+        "ran" => "run",
+        "paid" => "pay",
+        "sat" => "sit",
+        "spoke" | "spoken" => "speak",
+        "led" => "lead",
+        "grew" | "grown" => "grow",
+        "lost" => "lose",
+        "fell" | "fallen" => "fall",
+        "sent" => "send",
+        "built" => "build",
+        "understood" => "understand",
+        "drew" | "drawn" => "draw",
+        "broke" | "broken" => "break",
+        "spent" => "spend",
+        "rose" | "risen" => "rise",
+        "drove" | "driven" => "drive",
+        "bought" => "buy",
+        "wore" | "worn" => "wear",
+        "chose" | "chosen" => "choose",
+        "caught" => "catch",
+        "taught" => "teach",
+        "ate" | "eaten" => "eat",
+        "drank" | "drunk" => "drink",
+        "sang" | "sung" => "sing",
+        "flew" | "flown" => "fly",
+        "forgot" | "forgotten" => "forget",
+        "won" => "win",
+        "sold" => "sell",
+        "fought" => "fight",
+        "threw" | "thrown" => "throw",
+        "children" => "child",
+        "men" => "man",
+        "women" => "woman",
+        "people" => "person",
+        "feet" => "foot",
+        "teeth" => "tooth",
+        "mice" => "mouse",
+        "better" | "best" => "good",
+        "worse" | "worst" => "bad",
+        "further" | "farther" => "far",
+        _ => return None,
+    })
+}
+
+/// Produces ordered, deduplicated lowercase lemma candidates for an English surface word.
+pub fn lemmatize_candidates(surface: &str) -> Vec<String> {
+    let clean = surface
+        .trim()
+        .trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '-' && c != '\'')
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    push_unique(&mut out, clean.clone());
+
+    if let Some(base) = clean.strip_suffix("'s") {
+        push_unique(&mut out, base.to_owned());
+    }
+    if let Some(irr) = irregular_lemma(&clean) {
+        push_unique(&mut out, irr);
+    }
+
+    // Plural / 3rd-person singular rules
+    if let Some(stem) = clean.strip_suffix("ies")
+        && stem.len() >= 2
+    {
+        push_unique(&mut out, format!("{stem}y"));
+    }
+    if let Some(stem) = clean.strip_suffix("es")
+        && stem.len() >= 2
+    {
+        push_unique(&mut out, stem.to_owned());
+        push_unique(&mut out, format!("{stem}e"));
+    }
+    if let Some(stem) = clean.strip_suffix('s')
+        && !clean.ends_with("ss")
+        && stem.len() >= 2
+    {
+        push_unique(&mut out, stem.to_owned());
+    }
+
+    // Past / participle rules
+    if let Some(stem) = clean.strip_suffix("ied")
+        && stem.len() >= 2
+    {
+        push_unique(&mut out, format!("{stem}y"));
+    }
+    if let Some(stem) = clean.strip_suffix("ed")
+        && stem.len() >= 2
+    {
+        push_unique(&mut out, stem.to_owned());
+        push_unique(&mut out, format!("{stem}e"));
+        let bytes = stem.as_bytes();
+        if bytes.len() >= 2 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
+            push_unique(&mut out, stem[..stem.len() - 1].to_owned());
+        }
+    }
+
+    // Progressive rules
+    if let Some(stem) = clean.strip_suffix("ing")
+        && stem.len() >= 2
+    {
+        push_unique(&mut out, stem.to_owned());
+        push_unique(&mut out, format!("{stem}e"));
+        let bytes = stem.as_bytes();
+        if bytes.len() >= 2 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
+            push_unique(&mut out, stem[..stem.len() - 1].to_owned());
+        }
+    }
+
+    // Comparative / superlative rules
+    if let Some(stem) = clean.strip_suffix("ier")
+        && stem.len() >= 2
+    {
+        push_unique(&mut out, format!("{stem}y"));
+    }
+    if let Some(stem) = clean.strip_suffix("iest")
+        && stem.len() >= 2
+    {
+        push_unique(&mut out, format!("{stem}y"));
+    }
+    if let Some(stem) = clean.strip_suffix("er")
+        && stem.len() >= 3
+    {
+        push_unique(&mut out, stem.to_owned());
+        push_unique(&mut out, format!("{stem}e"));
+    }
+    if let Some(stem) = clean.strip_suffix("est")
+        && stem.len() >= 3
+    {
+        push_unique(&mut out, stem.to_owned());
+        push_unique(&mut out, format!("{stem}e"));
+    }
+
+    out
+}
+
+/// Estimates active vocabulary size combining placement baseline and tracked word states.
+pub fn estimate_vocab_size(states: &[UserWordState], placement_est: Option<i32>) -> i32 {
+    let known = states
+        .iter()
+        .filter(|s| s.state == WordFamiliarity::Known)
+        .count() as i32;
+    let learning = states
+        .iter()
+        .filter(|s| s.state == WordFamiliarity::Learning)
+        .count() as i32;
+    let tracked_gain = known + (learning / 2);
+    match placement_est {
+        Some(base) => base.max(0) + tracked_gain,
+        None => tracked_gain,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenize_preserves_exact_text() {
+        let src = "Clara's train—fast, deliberate, and reliable! Wait... really?";
+        let toks = tokenize_for_reading(src);
+        let rebuilt: String = toks.iter().map(|t| t.raw.as_str()).collect();
+        assert_eq!(rebuilt, src);
+        let words: Vec<_> = toks
+            .iter()
+            .filter_map(|t| t.normalized.as_deref())
+            .collect();
+        assert!(words.contains(&"deliberate"));
+        assert!(words.contains(&"reliable"));
+    }
+
+    #[test]
+    fn lemmatize_handles_inflections_and_irregulars() {
+        assert!(lemmatize_candidates("studies").contains(&"study".to_owned()));
+        assert!(lemmatize_candidates("running").contains(&"run".to_owned()));
+        assert!(lemmatize_candidates("stopped").contains(&"stop".to_owned()));
+        assert!(lemmatize_candidates("went").contains(&"go".to_owned()));
+        assert!(lemmatize_candidates("children").contains(&"child".to_owned()));
+        assert!(lemmatize_candidates("making").contains(&"make".to_owned()));
+    }
+
+    #[test]
+    fn estimate_vocab_combines_baseline_and_states() {
+        let states = vec![
+            UserWordState {
+                lemma: "habit".into(),
+                surface_sample: None,
+                state: WordFamiliarity::Known,
+                seen_count: 3,
+                lookup_count: 1,
+                updated_at: 0,
+            },
+            UserWordState {
+                lemma: "anchor".into(),
+                surface_sample: None,
+                state: WordFamiliarity::Learning,
+                seen_count: 2,
+                lookup_count: 1,
+                updated_at: 0,
+            },
+            UserWordState {
+                lemma: "subtle".into(),
+                surface_sample: None,
+                state: WordFamiliarity::Learning,
+                seen_count: 1,
+                lookup_count: 1,
+                updated_at: 0,
+            },
+            UserWordState {
+                lemma: "hmm".into(),
+                surface_sample: None,
+                state: WordFamiliarity::Ignored,
+                seen_count: 1,
+                lookup_count: 0,
+                updated_at: 0,
+            },
+        ];
+        assert_eq!(estimate_vocab_size(&states, Some(1500)), 1502);
+        assert_eq!(estimate_vocab_size(&states, None), 2);
+    }
+}

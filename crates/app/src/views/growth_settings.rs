@@ -1,0 +1,636 @@
+use std::rc::Rc;
+
+use antd_rune::desktop::FilePicker;
+use antd_rune::icons;
+use antd_rune::prelude::*;
+use english_ai::ConfigValueSource;
+use english_core::{CefrLevel, TtsMode, WordFamiliarity};
+use rune::{El, col, el, row, text};
+
+use crate::events::AsyncStatus;
+use crate::state::{AppState, GrowthTab};
+use crate::views::common::{KpiItem, elevated_card, kpi_row, page};
+use crate::views::stats;
+use crate::views::word_lookup::cefr_tag_color;
+
+pub fn view(s: &AppState, ui: &UiCtx) -> El {
+    let switcher = Segmented::new(
+        "growth-tab-switcher",
+        vec![
+            SegmentedOption::new(GrowthTab::Overview.key(), "学习成长"),
+            SegmentedOption::new(GrowthTab::Settings.key(), "学习与系统设置"),
+        ],
+        s.growth_tab.key(),
+    )
+    .on_change::<AppState>(|st, val, _| {
+        st.growth_tab = if val == "settings" {
+            GrowthTab::Settings
+        } else {
+            GrowthTab::Overview
+        };
+    })
+    .build(ui);
+
+    let inner = match s.growth_tab {
+        GrowthTab::Overview => render_overview(s, ui),
+        GrowthTab::Settings => render_settings(s, ui),
+    };
+
+    col().w_full().gap(20.0).child(switcher).child(inner)
+}
+
+fn render_overview(s: &AppState, ui: &UiCtx) -> El {
+    let theme = ui.theme();
+    let vocab_est = s.estimated_vocab();
+    let known = s
+        .word_states
+        .values()
+        .filter(|w| w.state == WordFamiliarity::Known)
+        .count();
+    let learning = s
+        .word_states
+        .values()
+        .filter(|w| w.state == WordFamiliarity::Learning)
+        .count();
+    let ignored = s
+        .word_states
+        .values()
+        .filter(|w| w.state == WordFamiliarity::Ignored)
+        .count();
+    let total_tracked = (known + learning + ignored).max(1);
+
+    let growth_kpis = kpi_row(
+        ui,
+        vec![
+            KpiItem {
+                label: "当前等级 / 词汇量",
+                value: format!("{} · {vocab_est}", s.profile.cefr_level.as_str()),
+                hint: Some("点击设置可重测或切级"),
+                icon: &icons::BOOK,
+                accent_bg: theme.primary.bg,
+                accent_fg: theme.primary.base,
+            },
+            KpiItem {
+                label: "已完成课程",
+                value: format!("{} / {}", s.completed_units_count(), s.curriculum_units.len()),
+                hint: Some("内置 + AI 定制"),
+                icon: &icons::CHECK_CIRCLE,
+                accent_bg: theme.success.bg,
+                accent_fg: theme.success.base,
+            },
+            KpiItem {
+                label: "口语对话场次",
+                value: s.dialogue_sessions.len().to_string(),
+                hint: Some("多轮情景 + 离线跟读"),
+                icon: &icons::MESSAGE,
+                accent_bg: theme.info.bg,
+                accent_fg: theme.info.base,
+            },
+            KpiItem {
+                label: "连续学习",
+                value: format!("{} 天", s.stats.streak_days),
+                hint: Some("今日复习进度"),
+                icon: &icons::FIRE,
+                accent_bg: theme.warning.bg,
+                accent_fg: theme.warning.base,
+            },
+        ],
+    );
+
+    let mastery_card = elevated_card(
+        Card::new()
+            .key("growth-mastery-card")
+            .title("词汇掌握分布")
+            .child(
+                col()
+                    .w_full()
+                    .gap(12.0)
+                    .child(metric_bar(ui, "已掌握", known, total_tracked, theme.success.base))
+                    .child(metric_bar(ui, "学习中", learning, total_tracked, theme.warning.base))
+                    .child(metric_bar(ui, "已忽略", ignored, total_tracked, theme.color_text_tertiary)),
+            ),
+        ui,
+    );
+
+    col()
+        .w_full()
+        .gap(20.0)
+        .child(growth_kpis)
+        .child(mastery_card)
+        .child(stats::view(s, ui))
+}
+
+fn metric_bar(ui: &UiCtx, label: &str, count: usize, total: usize, color: rune::Color) -> El {
+    let pct = (count as f32 / total.max(1) as f32) * 100.0;
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(Text::new(label).build(ui))
+                .child(Text::new(format!("{count} 词")).secondary().build(ui)),
+        )
+        .child(Progress::new(pct).stroke_color(color).show_info(false).build(ui))
+}
+
+fn render_settings(s: &AppState, ui: &UiCtx) -> El {
+    let theme = ui.theme();
+
+    // 1. Learner Profile Card
+    let level_btns = CefrLevel::ALL.into_iter().map(|lvl| {
+        let active = s.profile.cefr_level == lvl;
+        let mut btn = Button::new(lvl.label_zh())
+            .key(format!("set-cefr-{}", lvl.as_str()))
+            .size(ComponentSize::Small)
+            .on_press(move |st: &mut AppState| st.switch_cefr_level(lvl));
+        if active {
+            btn = btn.primary();
+        }
+        btn.build(ui)
+    });
+
+    let wb_options: Vec<SelectOption> = s
+        .wordbooks
+        .iter()
+        .map(|w| SelectOption::new(w.id.clone(), format!("{} ({})", w.title, w.cefr_range)))
+        .collect();
+
+    let profile_card = elevated_card(
+        Card::new()
+            .key("set-profile-card")
+            .title("学习档案与分级")
+            .extra(
+                Button::new("重新做 10 题定级测验")
+                    .key("set-retest-btn")
+                    .on_press(|st: &mut AppState| st.start_placement_test(true))
+                    .build(ui),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(14.0)
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(Text::new("当前 CEFR 水平：").secondary().build(ui))
+                            .child(
+                                Tag::new(s.profile.cefr_level.label_zh())
+                                    .color(cefr_tag_color(s.profile.cefr_level))
+                                    .build(ui),
+                            )
+                            .children(level_btns),
+                    )
+                    .child(
+                        row()
+                            .gap(12.0)
+                            .center_y()
+                            .child(Text::new("当前词书：").secondary().build(ui))
+                            .child(
+                                Select::new("set-wordbook-select", wb_options)
+                                    .value(s.profile.active_wordbook_id.as_deref())
+                                    .width(260.0)
+                                    .on_choose::<AppState>(|st, val, _| {
+                                        st.select_wordbook(val.to_owned());
+                                    })
+                                    .build(ui),
+                            )
+                            .child(Text::new(format!("每日目标 {} 分钟 / {} 词", s.profile.daily_minutes, s.profile.daily_new_words)).secondary().build(ui)),
+                    ),
+            ),
+        ui,
+    );
+
+    // 2. Offline Lexicon & External ECDICT
+    let ecdict_card = elevated_card(
+        Card::new()
+            .key("set-ecdict-card")
+            .title("离线词典与外部 ECDICT")
+            .child(
+                col()
+                    .w_full()
+                    .gap(12.0)
+                    .child(
+                        row()
+                            .gap(10.0)
+                            .center_y()
+                            .child(
+                                Tag::new(format!("内置核心词典 {} 词", s.lexicon_count))
+                                    .color(TagColor::Processing)
+                                    .build(ui),
+                            )
+                            .child(
+                                Tag::new(if s.ecdict_attached {
+                                    "外部 ECDICT 已挂载"
+                                } else {
+                                    "未挂载外部词典"
+                                })
+                                .color(if s.ecdict_attached {
+                                    TagColor::Success
+                                } else {
+                                    TagColor::Default
+                                })
+                                .build(ui),
+                            ),
+                    )
+                    .children(s.profile.external_ecdict_path.as_deref().map(|p| {
+                        text(format!("当前路径：{p}"))
+                            .font(theme.font_sm())
+                            .color(theme.color_text_secondary)
+                            .wrap()
+                    }))
+                    .child(
+                        row()
+                            .gap(10.0)
+                            .center_y()
+                            .child(
+                                FilePicker::new("set-ecdict-picker")
+                                    .label("选择 ecdict.sqlite")
+                                    .allowed_extensions(["sqlite", "db"])
+                                    .show_selected(false)
+                                    .on_change::<AppState>(|st, paths, _| {
+                                        if let Some(first) = paths.first() {
+                                            st.attach_external_ecdict_path(first.clone());
+                                        }
+                                    })
+                                    .build(ui),
+                            )
+                            .children(s.ecdict_attached.then(|| {
+                                Button::new("卸载外部词典")
+                                    .key("set-ecdict-detach")
+                                    .on_press(|st: &mut AppState| st.detach_external_ecdict())
+                                    .build(ui)
+                            })),
+                    )
+                    .children(s.settings_draft.ecdict_notice.as_ref().map(|(ok, msg)| {
+                        Alert::new(msg)
+                            .alert_type(if *ok {
+                                AlertType::Success
+                            } else {
+                                AlertType::Warning
+                            })
+                            .show_icon(true)
+                            .build(ui)
+                    })),
+            ),
+        ui,
+    );
+
+    // 3. TTS Engine & Voice Selector
+    let en_voices = s
+        .hybrid_audio
+        .lock()
+        .map(|h| h.tts().english_voices())
+        .unwrap_or_default();
+    let voice_opts: Vec<SelectOption> = en_voices
+        .iter()
+        .map(|v| SelectOption::new(v.id.clone(), format!("{} ({})", v.name, v.language)))
+        .collect();
+    let tts_mode_key = s.profile.tts_mode.as_str();
+
+    let tts_card = elevated_card(
+        Card::new()
+            .key("set-tts-card")
+            .title("有声与 TTS 语音引擎")
+            .extra(
+                Button::new("试听当前音色")
+                    .key("set-tts-preview")
+                    .icon(&icons::PLAY_CIRCLE)
+                    .on_press(|st: &mut AppState| {
+                        st.speak_english(
+                            "Welcome to English Studio. Small daily steps build lasting fluency.",
+                        );
+                    })
+                    .build(ui),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(12.0)
+                    .child(
+                        Segmented::new(
+                            "set-tts-mode",
+                            vec![
+                                SegmentedOption::new("local", "本地系统语音（离线）"),
+                                SegmentedOption::new("openai", "在线神经语音（/audio/speech）"),
+                                SegmentedOption::new("edge", "Edge 神经语音（可选）"),
+                            ],
+                            tts_mode_key,
+                        )
+                        .on_change::<AppState>(|st, val, _| {
+                            let mode = val.parse::<TtsMode>().unwrap_or(TtsMode::Local);
+                            st.set_tts_mode_preference(mode);
+                        })
+                        .build(ui),
+                    )
+                    .child(if en_voices.is_empty() {
+                        Alert::new("未检测到系统英文语音包。可在 Windows 设置 → 时间和语言 → 语音 中添加 English (US)，或切换到在线神经语音（/audio/speech）。")
+                            .alert_type(AlertType::Warning)
+                            .show_icon(true)
+                            .build(ui)
+                    } else {
+                        row()
+                            .gap(10.0)
+                            .center_y()
+                            .child(Text::new("本地英文音色：").secondary().build(ui))
+                            .child(
+                                Select::new("set-tts-voice", voice_opts)
+                                    .value(s.profile.tts_voice.as_deref())
+                                    .width(260.0)
+                                    .on_choose::<AppState>(|st, val, _| {
+                                        st.set_tts_voice_preference(val.to_owned());
+                                    })
+                                    .build(ui),
+                            )
+                    })
+                    .child(
+                        row()
+                            .gap(10.0)
+                            .center_y()
+                            .child(Text::new(format!("默认语速：{:.2}×", s.listening_rate)).secondary().build(ui))
+                            .child(
+                                Slider::new("set-tts-rate", s.listening_rate)
+                                    .range(0.5, 1.5)
+                                    .step(0.05)
+                                    .width(180.0)
+                                    .on_change::<AppState>(|st, v, _| {
+                                        st.set_listening_rate(v);
+                                    })
+                                    .on_change_complete::<AppState>(|st, v, _| {
+                                        st.commit_tts_rate_preference(v);
+                                    })
+                                    .build(ui),
+                            ),
+                    )
+                    .child(
+                        text("提示：DeepSeek 仅提供对话接口，使用 DeepSeek 时推荐保持「本地系统语音（离线）」。")
+                            .font(theme.font_sm())
+                            .color(theme.color_text_secondary)
+                            .wrap(),
+                    ),
+            ),
+        ui,
+    );
+
+    // 4. AI / ASR Credentials (persisted to config.toml, never SQLite)
+    let src = &s.ai_config_sources;
+    let test_feedback = match &s.settings_draft.test_status {
+        AsyncStatus::Idle => None,
+        AsyncStatus::Loading(tip) => Some(Spin::new().spinning(true).tip(tip).build(ui)),
+        AsyncStatus::Ready(res) => Some(
+            Alert::new(format!("连接测试成功：模型 {}（耗时 {} ms）", res.model, res.latency_ms))
+                .key("set-ai-test-ok")
+                .alert_type(AlertType::Success)
+                .show_icon(true)
+                .build(ui),
+        ),
+        AsyncStatus::Error { message, retryable: _ } => Some(
+            Alert::new(message)
+                .key("set-ai-test-err")
+                .alert_type(AlertType::Error)
+                .show_icon(true)
+                .build(ui),
+        ),
+    };
+
+    let cur_base = s.settings_draft.base_url_edit.text.trim().trim_end_matches('/');
+    let cur_model = s.settings_draft.model_edit.text.trim();
+    let preset_buttons = english_ai::PROVIDER_PRESETS.iter().map(|preset| {
+        let is_active = cur_base == preset.base_url && cur_model == preset.model;
+        let mut btn = Button::new(preset.label)
+            .key(format!("set-ai-preset-{}", preset.id))
+            .size(ComponentSize::Small)
+            .on_press(move |st: &mut AppState| {
+                st.apply_ai_preset(preset);
+            });
+        if is_active {
+            btn = btn.primary();
+        }
+        btn.build(ui)
+    });
+    let resolved_chat_url = english_ai::resolve_chat_url(
+        &s.settings_draft.base_url_edit.text,
+        &s.settings_draft.chat_path_edit.text,
+    );
+
+    let ai_card = elevated_card(
+        Card::new()
+            .key("set-ai-card")
+            .title("AI 对话接口（OpenAI Chat 兼容协议 · 默认 DeepSeek，仅写入 config.toml）")
+            .child(
+                col()
+                    .w_full()
+                    .gap(12.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(12.0)
+                            .child(
+                                el().w(200.0)
+                                    .child(Text::new("常用预设").build(ui)),
+                            )
+                            .child(
+                                Flex::new()
+                                    .wrap(true)
+                                    .gap(FlexGap::Px(8.0))
+                                    .children(preset_buttons)
+                                    .build(ui),
+                            ),
+                    )
+                    .child(config_field(
+                        ui,
+                        "接口 Base URL",
+                        src.base_url,
+                        Input::new("set-ai-url", &s.settings_draft.base_url_edit)
+                            .placeholder("https://api.deepseek.com/v1（可填任意 OpenAI Chat 兼容地址）")
+                            .width(420.0)
+                            .on_edit(|st: &mut AppState| &mut st.settings_draft.base_url_edit)
+                            .build(ui),
+                    ))
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(4.0)
+                            .child(config_field(
+                                ui,
+                                "Chat 接口路径",
+                                src.chat_path,
+                                Input::new("set-ai-chat-path", &s.settings_draft.chat_path_edit)
+                                    .placeholder("/chat/completions（或填完整 https://... 接口地址）")
+                                    .width(420.0)
+                                    .on_edit(|st: &mut AppState| {
+                                        &mut st.settings_draft.chat_path_edit
+                                    })
+                                    .build(ui),
+                            ))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .gap(12.0)
+                                    .child(el().w(200.0))
+                                    .child(
+                                        text(format!("实际请求地址：{resolved_chat_url}"))
+                                            .font(theme.font_sm())
+                                            .color(theme.color_text_secondary)
+                                            .wrap(),
+                                    ),
+                            ),
+                    )
+                    .child(config_field(
+                        ui,
+                        "API Key",
+                        src.api_key,
+                        PasswordInput::new(
+                            "set-ai-key",
+                            &s.settings_draft.api_key_edit,
+                            s.settings_draft.api_key_visible,
+                        )
+                        .placeholder("sk-...（默认 DeepSeek；留空仅用离线功能；Ollama 可填 ollama）")
+                        .width(420.0)
+                        .on_edit(|st: &mut AppState| &mut st.settings_draft.api_key_edit)
+                        .on_toggle_visible(|st: &mut AppState| {
+                            st.settings_draft.api_key_visible = !st.settings_draft.api_key_visible;
+                        })
+                        .build(ui),
+                    ))
+                    .child(config_field(
+                        ui,
+                        "对话模型",
+                        src.model,
+                        Input::new("set-ai-model", &s.settings_draft.model_edit)
+                            .placeholder("deepseek-chat（可自定义任意模型名）")
+                            .width(320.0)
+                            .on_edit(|st: &mut AppState| &mut st.settings_draft.model_edit)
+                            .build(ui),
+                    ))
+                    .child(config_field(
+                        ui,
+                        "Whisper 模型",
+                        src.whisper_model,
+                        Input::new("set-whisper-model", &s.settings_draft.whisper_model_edit)
+                            .width(320.0)
+                            .on_edit(|st: &mut AppState| &mut st.settings_draft.whisper_model_edit)
+                            .build(ui),
+                    ))
+                    .child(config_field(
+                        ui,
+                        "本地 whisper.cpp 路径（可选）",
+                        src.whisper_cpp_bin,
+                        Input::new("set-whisper-bin", &s.settings_draft.whisper_cpp_bin_edit)
+                            .placeholder("留空则使用远端 Whisper API")
+                            .width(420.0)
+                            .on_edit(|st: &mut AppState| &mut st.settings_draft.whisper_cpp_bin_edit)
+                            .build(ui),
+                    ))
+                    .child(config_field(
+                        ui,
+                        "超时秒数",
+                        src.timeout_secs,
+                        Input::new("set-ai-timeout", &s.settings_draft.timeout_secs_edit)
+                            .width(120.0)
+                            .on_edit(|st: &mut AppState| &mut st.settings_draft.timeout_secs_edit)
+                            .build(ui),
+                    ))
+                    .child(
+                        row()
+                            .gap(10.0)
+                            .child(
+                                Button::new("仅保存配置")
+                                    .key("set-ai-save-only")
+                                    .on_press(|st: &mut AppState| st.save_and_test_ai_config(false))
+                                    .build(ui),
+                            )
+                            .child(
+                                Button::new("保存并测试连接")
+                                    .key("set-ai-save-test")
+                                    .primary()
+                                    .disabled(s.settings_draft.test_status.is_loading())
+                                    .on_press(|st: &mut AppState| st.save_and_test_ai_config(true))
+                                    .build(ui),
+                            ),
+                    )
+                    .children(test_feedback),
+            ),
+        ui,
+    );
+
+    // 5. v2 JSON Export
+    let export_card = elevated_card(
+        Card::new()
+            .key("set-export-card")
+            .title("数据备份与导出（Schema v2）")
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(
+                        Text::new("导出全部 16 张表为 JSON 备份（自动排除 AI API Key 等敏感信息）。")
+                            .secondary()
+                            .build(ui),
+                    )
+                    .child(
+                        Button::new("导出完整 v2 JSON")
+                            .key("set-export-btn")
+                            .primary()
+                            .icon(&icons::DOWNLOAD)
+                            .on_press_tx(|st: &mut AppState, tx| {
+                                let host = Rc::clone(&st.host);
+                                let opts = FileDialogOptions::new()
+                                    .title("导出 English Studio v2 JSON 备份")
+                                    .file_name("english-studio-v2-backup.json")
+                                    .filter(FileFilter::new("JSON", ["json"]));
+                                if let Some(path) = host.save_file(&opts) {
+                                    st.export_all_data_to_path(path);
+                                }
+                                let _ = tx;
+                            })
+                            .build(ui),
+                    ),
+            ),
+        ui,
+    );
+
+    page(
+        ui,
+        Some("系统与个性化配置".to_owned()),
+        "学习与系统设置",
+        Some("所有 AI 凭据仅存于本地 config.toml；环境变量优先级高于配置文件".to_owned()),
+        None,
+        col()
+            .w_full()
+            .gap(20.0)
+            .child(profile_card)
+            .child(ecdict_card)
+            .child(tts_card)
+            .child(ai_card)
+            .child(export_card),
+    )
+}
+
+fn config_field(ui: &UiCtx, label: &str, source: ConfigValueSource, control: El) -> El {
+    let badge_color = match source {
+        ConfigValueSource::Env => TagColor::Warning,
+        ConfigValueSource::File => TagColor::Processing,
+        ConfigValueSource::Default => TagColor::Default,
+    };
+    row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(
+            el().w(200.0).child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(Text::new(label).build(ui))
+                    .children((source == ConfigValueSource::Env).then(|| {
+                        Tag::new(source.label_zh()).color(badge_color).build(ui)
+                    })),
+            ),
+        )
+        .child(control)
+}

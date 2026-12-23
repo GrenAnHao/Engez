@@ -1,0 +1,31 @@
+[
+  { "id": "p-a1-1", "cefr": "A1", "kind": "vocab", "prompt": "「Could I have a glass of ____?」想点一杯水，应该填哪个词？", "audio_text": null, "options": ["water", "street", "ticket", "clock"], "correct_index": 0 },
+  { "id": "p-a1-2", "cefr": "A1", "kind": "listening", "prompt": "听句子，选择正确的中文意思。", "audio_text": "Turn left at the corner.", "options": ["在拐角处向左转。", "请把票放在这里。", "这家店九点关门。", "我想买一杯咖啡。"], "correct_index": 0 },
+  { "id": "p-a1-3", "cefr": "A1", "kind": "context", "prompt": "结账时想问「我可以刷卡吗？」，最自然的表达是？", "audio_text": null, "options": ["Where is the station?", "Can I pay by card?", "What time is lunch?", "Please close the door."], "correct_index": 1 },
+  { "id": "p-a1-4", "cefr": "A1", "kind": "vocab", "prompt": "「airport」的意思是？", "audio_text": null, "options": ["餐厅", "医院", "机场", "书店"], "correct_index": 2 },
+  { "id": "p-a1-5", "cefr": "A1", "kind": "listening", "prompt": "听句子，对方想表达什么？", "audio_text": "Please speak a little slower.", "options": ["请大声一点。", "请再写一遍。", "请早一点来。", "请说慢一点。"], "correct_index": 3 },
+
+  { "id": "p-a2-1", "cefr": "A2", "kind": "vocab", "prompt": "「I need to ____ my reservation tonight.」取消预订应填？", "audio_text": null, "options": ["cancel", "borrow", "quiet", "early"], "correct_index": 0 },
+  { "id": "p-a2-2", "cefr": "A2", "kind": "listening", "prompt": "听句子，航班发生了什么？", "audio_text": "Our flight has a thirty-minute delay.", "options": ["提前三十分钟起飞", "延误了三十分钟", "改到三号登机口", "取消了今晚的航班"], "correct_index": 1 },
+  { "id": "p-a2-3", "cefr": "A2", "kind": "context", "prompt": "公司报销需要小票，应该怎么说？", "audio_text": null, "options": ["May I have a receipt?", "Do you like tea?", "Is it sunny tomorrow?", "I forgot my umbrella."], "correct_index": 0 },
+  { "id": "p-a2-4", "cefr": "A2", "kind": "vocab", "prompt": "「available」在「Are you available at three?」里的含义是？", "audio_text": null, "options": ["迟到的", "忙碌的", "有空的", "昂贵的"], "correct_index": 2 },
+  { "id": "p-a2-5", "cefr": "A2", "kind": "context", "prompt": "想把明天三点的牙医预约「确认」一下，最合适的词是？", "audio_text": null, "options": ["forget", "confirm", "depart", "lend"], "correct_index": 1 },
+
+  { "id": "p-b1-1", "cefr": "B1", "kind": "vocab", "prompt": "「Short ____ habits outperform occasional marathons.」表达有意识的习惯应填？", "audio_text": null, "options": ["sporadic", "deliberate", "delayed", "polite"], "correct_index": 1 },
+  { "id": "p-b1-2", "cefr": "B1", "kind": "listening", "prompt": "听句子，说话人建议怎么做？", "audio_text": "Compare your draft carefully against the transcript.", "options": ["先跳过生词快速读完", "把你的听写稿仔细与原文对照", "每天背五十个孤立单词", "提高播放速度到两倍"], "correct_index": 1 },
+  { "id": "p-b1-3", "cefr": "B1", "kind": "context", "prompt": "会议中没听清第二点，想礼貌地请对方解释清楚，应说？", "audio_text": null, "options": ["Your point is wrong.", "Skip the second point.", "Could you clarify the second point?", "I never read the agenda."], "correct_index": 2 },
+  { "id": "p-b1-4", "cefr": "B1", "kind": "vocab", "prompt": "「collocation」在英语学习中指的是？", "audio_text": null, "options": ["自然高频搭配", "音标符号", "长元音", "段落缩进"], "correct_index": 0 },
+  { "id": "p-b1-5", "cefr": "B1", "kind": "context", "prompt": "「It is easier to ____ words than to recall them actively.」填哪个词最准确？", "audio_text": null, "options": ["avoid", "recognize", "cancel", "borrow"], "correct_index": 1 },
+
+  { "id": "p-b2-1", "cefr": "B2", "kind": "vocab", "prompt": "「Notice the ____ gap between passive recognition and accurate recall.」填？", "audio_text": null, "options": ["subtle", "noisy", "urgent", "public"], "correct_index": 0 },
+  { "id": "p-b2-2", "cefr": "B2", "kind": "listening", "prompt": "听句子，说话人强调了什么原则？", "audio_text": "Acknowledge the trade-off before committing to a tight deadline.", "options": ["先赶进度再补设计", "先正视权衡再承诺紧张截止期", "尽量延长所有会议", "忽略次要团队意见"], "correct_index": 1 },
+  { "id": "p-b2-3", "cefr": "B2", "kind": "context", "prompt": "想表示「从另一个视角重新审视问题」，最地道的是？", "audio_text": null, "options": ["Put it on another desk.", "Consider the issue from another perspective.", "Make the issue big again.", "Forget the problem tomorrow."], "correct_index": 1 },
+  { "id": "p-b2-4", "cefr": "B2", "kind": "vocab", "prompt": "「resilient learners」最贴切的中文意思是？", "audio_text": null, "options": ["急性子的学习者", "有韧性、中断后能迅速回归的学习者", "只爱背词表的人", "依赖字幕的初学者"], "correct_index": 1 },
+  { "id": "p-b2-5", "cefr": "B2", "kind": "context", "prompt": "「____ onboarding to under a minute.」表示精简引导流程，应填？", "audio_text": null, "options": ["Streamline", "Escalate", "Delay", "Contradict"], "correct_index": 0 },
+
+  { "id": "p-c1-1", "cefr": "C1", "kind": "vocab", "prompt": "「Local caching ____ the impact of intermittent network latency.」填？", "audio_text": null, "options": ["exacerbates", "mitigates", "deteriorates", "fluctuates"], "correct_index": 1 },
+  { "id": "p-c1-2", "cefr": "C1", "kind": "listening", "prompt": "听句子，哪项最符合原意？", "audio_text": "Independent telemetry corroborated the hypothesis that shorter daily drills drive retention.", "options": ["数据推翻了短练有效论", "独立数据印证了每日短练提升留存的假说", "只有周末突击才有效", "留存率完全不可测量"], "correct_index": 1 },
+  { "id": "p-c1-3", "cefr": "C1", "kind": "context", "prompt": "设计评审中「提前澄清含糊之处」最专业的表达是？", "audio_text": null, "options": ["Let us leave things vague.", "Resolve ambiguity early in the design review.", "Keep every tradeoff implicit forever.", "Skip the empirical evidence."], "correct_index": 1 },
+  { "id": "p-c1-4", "cefr": "C1", "kind": "vocab", "prompt": "「succinct update」强调的是？", "audio_text": null, "options": ["冗长的细节", "言简意赅的同步", "模糊的推测", "情绪化表达"], "correct_index": 1 },
+  { "id": "p-c1-5", "cefr": "C1", "kind": "context", "prompt": "「Offer a ____ opinion that weighs both benefits and caveats.」填？", "audio_text": null, "options": ["nuanced", "sporadic", "redundant", "arbitrary"], "correct_index": 0 }
+]

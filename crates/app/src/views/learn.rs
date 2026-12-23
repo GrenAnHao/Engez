@@ -1,0 +1,384 @@
+use antd_rune::icons;
+use antd_rune::prelude::*;
+use english_core::{CefrLevel, UnitOrigin, UnitStage};
+use rune::{El, TextStyle, col, el, row, text};
+
+use crate::events::AsyncStatus;
+use crate::state::{AppState, GrowthTab};
+use crate::views::common::{KpiItem, elevated_card, elevated_card_pad, kpi_row, page, soft_shadow};
+use crate::views::word_lookup::cefr_tag_color;
+
+pub fn view(s: &AppState, ui: &UiCtx) -> El {
+    let theme = ui.theme();
+    let rec_unit = s.recommended_unit().cloned();
+    let vocab_est = s.estimated_vocab();
+    let due_count = s.plan.due_cards.len();
+    let completed_count = s.completed_units_count();
+
+    let hero = elevated_card_pad(
+        Card::new().key("learn-hero-card").child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(20.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    Tag::new(s.profile.cefr_level.label_zh())
+                                        .color(cefr_tag_color(s.profile.cefr_level))
+                                        .build(ui),
+                                )
+                                .child(
+                                    text(format!("估算词汇量约 {vocab_est} 词"))
+                                        .font(theme.font_sm())
+                                        .color(theme.color_text_secondary),
+                                ),
+                        )
+                        .child(
+                            text(
+                                rec_unit
+                                    .as_ref()
+                                    .map(|u| format!("今日推荐：{}", u.title))
+                                    .unwrap_or_else(|| "全部推荐单元已完成".to_owned()),
+                            )
+                            .font(TextStyle::new(20.0, 600.0).lh(28.0))
+                            .color(theme.color_text)
+                            .wrap(),
+                        )
+                        .child(
+                            Text::new(
+                                rec_unit
+                                    .as_ref()
+                                    .map(|u| {
+                                        format!(
+                                            "{} · 预计 {} 分钟（热身复习 → 听读 → 核心词 → 练习 → 开口）",
+                                            u.summary, u.est_minutes
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        "可切换到更高 CEFR 阶段，或用下方 AI 定制一节新课。".to_owned()
+                                    }),
+                            )
+                            .secondary()
+                            .build(ui),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(10.0)
+                        .center_y()
+                        .children(rec_unit.as_ref().map(|u| {
+                            let uid = u.id.clone();
+                            Button::new("继续今日学习")
+                                .key("learn-primary-cta")
+                                .primary()
+                                .size(ComponentSize::Large)
+                                .icon(&icons::PLAY_CIRCLE)
+                                .on_press(move |st: &mut AppState| st.start_guided_session(&uid))
+                                .build(ui)
+                        }))
+                        .children((due_count > 0).then(|| {
+                            Button::new(format!("复习到期卡 ({due_count})"))
+                                .key("learn-review-queue-btn")
+                                .on_press(|st: &mut AppState| st.start_review_queue())
+                                .build(ui)
+                        })),
+                ),
+        ),
+        24.0,
+        ui,
+    );
+
+    let kpis = kpi_row(
+        ui,
+        vec![
+            KpiItem {
+                label: "估算词汇量",
+                value: vocab_est.to_string(),
+                hint: Some("随阅读与词书自动更新"),
+                icon: &icons::BOOK,
+                accent_bg: theme.primary.bg,
+                accent_fg: theme.primary.base,
+            },
+            KpiItem {
+                label: "待复习卡片",
+                value: due_count.to_string(),
+                hint: Some("FSRS 间隔重复"),
+                icon: &icons::CLOCK_CIRCLE,
+                accent_bg: theme.warning.bg,
+                accent_fg: theme.warning.base,
+            },
+            KpiItem {
+                label: "已完成单元",
+                value: format!("{completed_count} / {}", s.curriculum_units.len()),
+                hint: Some("内置 + AI 定制课"),
+                icon: &icons::CHECK_CIRCLE,
+                accent_bg: theme.success.bg,
+                accent_fg: theme.success.base,
+            },
+            KpiItem {
+                label: "连续学习",
+                value: format!("{} 天", s.stats.streak_days),
+                hint: Some("今日已复习记录"),
+                icon: &icons::FIRE,
+                accent_bg: theme.info.bg,
+                accent_fg: theme.info.base,
+            },
+        ],
+    );
+
+    // Filter pills for unit roadmap.
+    let active_filter = s.roadmap_cefr_filter;
+    let mut filter_row = row().gap(8.0).center_y();
+    filter_row = filter_row.child(
+        CheckableTag::new("roadmap-filter-all", "全部阶段", active_filter.is_none())
+            .on_change(|st: &mut AppState| st.roadmap_cefr_filter = None)
+            .build(ui),
+    );
+    for lvl in CefrLevel::ALL {
+        filter_row = filter_row.child(
+            CheckableTag::new(
+                format!("roadmap-filter-{}", lvl.as_str()),
+                lvl.as_str(),
+                active_filter == Some(lvl),
+            )
+            .on_change(move |st: &mut AppState| st.roadmap_cefr_filter = Some(lvl))
+            .build(ui),
+        );
+    }
+
+    let visible_units: Vec<_> = s
+        .curriculum_units
+        .iter()
+        .filter(|u| active_filter.is_none_or(|lvl| u.cefr == lvl))
+        .collect();
+
+    let unit_cols = visible_units.into_iter().enumerate().map(|(idx, unit)| {
+        let prog = s.unit_progress.get(&unit.id);
+        let stage = prog.map(|p| p.stage).unwrap_or(UnitStage::NotStarted);
+        let best_score = prog.and_then(|p| p.best_score);
+        let status_color = match stage {
+            UnitStage::Completed => TagColor::Success,
+            UnitStage::InProgress => TagColor::Processing,
+            UnitStage::NotStarted => TagColor::Default,
+        };
+        let cta_label = match stage {
+            UnitStage::Completed => "重新练习",
+            UnitStage::InProgress => "继续学习",
+            UnitStage::NotStarted => "开始学习",
+        };
+        let uid = unit.id.clone();
+
+        let card = soft_shadow(
+            el().key(format!("roadmap-unit-{}", unit.id))
+                .w_full()
+                .radius(12.0)
+                .fill(theme.color_bg_container)
+                .border(
+                    1.0,
+                    if stage == UnitStage::Completed {
+                        theme.success.border
+                    } else {
+                        theme.color_border_secondary
+                    },
+                )
+                .padding(18.0)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(10.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .center_y()
+                                .child(
+                                    row()
+                                        .gap(6.0)
+                                        .center_y()
+                                        .child(
+                                            Tag::new(unit.cefr.as_str())
+                                                .color(cefr_tag_color(unit.cefr))
+                                                .build(ui),
+                                        )
+                                        .children((unit.origin == UnitOrigin::AiGenerated).then(|| {
+                                            Tag::new("AI 定制")
+                                                .color(TagColor::Custom(hex(0xC41D7F)))
+                                                .build(ui)
+                                        }))
+                                        .child(Tag::new(stage.label_zh()).color(status_color).build(ui)),
+                                )
+                                .child(
+                                    text(format!("#{} · {} 分钟", idx + 1, unit.est_minutes))
+                                        .font(theme.font_sm())
+                                        .color(theme.color_text_tertiary),
+                                ),
+                        )
+                        .child(
+                            text(&unit.title)
+                                .font(theme.font_lg_strong())
+                                .color(theme.color_text)
+                                .wrap(),
+                        )
+                        .child(
+                            text(&unit.summary)
+                                .font(theme.font_sm())
+                                .color(theme.color_text_secondary)
+                                .wrap(),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .center_y()
+                                .child(
+                                    text(
+                                        best_score
+                                            .map(|sc| format!("最高分 {sc}%"))
+                                            .unwrap_or_else(|| format!("目标：{}", unit.goal_tag)),
+                                    )
+                                    .font(theme.font_sm())
+                                    .color(theme.color_text_tertiary),
+                                )
+                                .child({
+                                    let mut btn = Button::new(cta_label)
+                                        .key(format!("roadmap-start-{}", unit.id))
+                                        .size(ComponentSize::Small)
+                                        .on_press(move |st: &mut AppState| {
+                                            st.start_guided_session(&uid);
+                                        });
+                                    if stage == UnitStage::NotStarted {
+                                        btn = btn.primary();
+                                    }
+                                    btn.build(ui)
+                                }),
+                        ),
+                ),
+            theme,
+        );
+        Col::new(12, card)
+    });
+
+    let roadmap = elevated_card(
+        Card::new()
+            .key("learn-roadmap-card")
+            .title("分级课程路线图")
+            .extra(filter_row)
+            .child(Row::new().gutter(16.0, 16.0).cols(unit_cols).build(ui)),
+        ui,
+    );
+
+    let ai_status_view = match &s.custom_unit_status {
+        AsyncStatus::Idle => None,
+        AsyncStatus::Loading(tip) => Some(Spin::new().spinning(true).tip(tip).build(ui)),
+        AsyncStatus::Ready(u) => {
+            let uid = u.id.clone();
+            Some(
+                Alert::new(format!("定制课已就绪：{}", u.title))
+                    .key("ai-unit-ready")
+                    .alert_type(AlertType::Success)
+                    .show_icon(true)
+                    .action(
+                        Button::new("立即学习")
+                            .key("ai-unit-open-btn")
+                            .primary()
+                            .size(ComponentSize::Small)
+                            .on_press(move |st: &mut AppState| st.start_guided_session(&uid))
+                            .build(ui),
+                    )
+                    .build(ui),
+            )
+        }
+        AsyncStatus::Error { message, retryable } => {
+            let mut alert = Alert::new(message)
+                .key("ai-unit-err")
+                .alert_type(AlertType::Warning)
+                .show_icon(true);
+            if *retryable {
+                alert = alert.action(
+                    Button::new("重试")
+                        .key("ai-unit-retry")
+                        .size(ComponentSize::Small)
+                        .on_press(|st: &mut AppState| {
+                            let topic = st.custom_unit_prompt_edit.text.clone();
+                            st.request_generate_custom_unit(topic);
+                        })
+                        .build(ui),
+                );
+            } else {
+                alert = alert.action(
+                    Button::new("前往设置")
+                        .key("ai-unit-go-settings")
+                        .size(ComponentSize::Small)
+                        .on_press(|st: &mut AppState| st.open_growth(GrowthTab::Settings))
+                        .build(ui),
+                );
+            }
+            Some(alert.build(ui))
+        }
+    };
+
+    let ai_card = elevated_card(
+        Card::new()
+            .key("learn-ai-custom-card")
+            .title("AI 一句话定制课")
+            .child(
+                col()
+                    .w_full()
+                    .gap(12.0)
+                    .child(
+                        Text::new("输入任何你想练的真实场景，AI 会结合你的 CEFR 等级与近期错题生成一节包含双语文本、核心词组、练习题与开口提示的微课。")
+                            .secondary()
+                            .build(ui),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(10.0)
+                            .center_y()
+                            .child(
+                                el().grow(1.0).child(
+                                    Input::new("ai-custom-topic-input", &s.custom_unit_prompt_edit)
+                                        .placeholder("例如：下周全英文产品评审汇报 / 酒店办理入住与换房")
+                                        .on_edit(|st: &mut AppState| &mut st.custom_unit_prompt_edit)
+                                        .on_submit(|st: &mut AppState, _| {
+                                            let topic = st.custom_unit_prompt_edit.text.clone();
+                                            st.request_generate_custom_unit(topic);
+                                        })
+                                        .build(ui),
+                                ),
+                            )
+                            .child(
+                                Button::new("生成今日定制课")
+                                    .key("ai-custom-gen-btn")
+                                    .primary()
+                                    .disabled(s.custom_unit_status.is_loading())
+                                    .on_press(|st: &mut AppState| {
+                                        let topic = st.custom_unit_prompt_edit.text.clone();
+                                        st.request_generate_custom_unit(topic);
+                                    })
+                                    .build(ui),
+                            ),
+                    )
+                    .children(ai_status_view),
+            ),
+        ui,
+    );
+
+    let body = col().w_full().gap(22.0).child(hero).child(kpis).child(roadmap).child(ai_card);
+    page(
+        ui,
+        Some("每天 15 分钟 · 零配置即学".to_owned()),
+        "学习",
+        Some("按你的阶段自动衔接热身复习、分级听读、词汇巩固与开口表达".to_owned()),
+        None,
+        body,
+    )
+}

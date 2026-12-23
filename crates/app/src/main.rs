@@ -1,0 +1,17 @@
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+
+fn main() {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--data-dir" {
+            if let Some(dir) = args.next() {
+                english_app::paths::set_data_dir_override(PathBuf::from(dir));
+            }
+        } else if let Some(raw) = arg.to_str().and_then(|s| s.strip_prefix("--data-dir=")) {
+            english_app::paths::set_data_dir_override(PathBuf::from(raw));
+        }
+    }
+    english_app::build_app().run();
+}

@@ -1,0 +1,375 @@
+use std::ops::Range;
+
+use antd_rune::prelude::*;
+use english_core::{CardType, DictationDiff, ItemKind};
+use rune::{
+    Align, Color, El, Icon, Span, TextDecoration, TextEdit, TextStyle, Tx, col, el, row, text,
+    text_input,
+};
+
+/// Applies Ant Design's whisper-soft tertiary shadow stack directly to a card or container.
+pub fn soft_shadow(mut target: El, theme: &AntTheme) -> El {
+    for &shadow in &theme.box_shadow_tertiary {
+        target = target.box_shadow(shadow);
+    }
+    target
+}
+
+/// Standard page wrapper with optional eyebrow label, level-2 title, subtitle, action slot, and airy rhythm.
+pub fn page(
+    ui: &UiCtx,
+    eyebrow: Option<String>,
+    title: &str,
+    subtitle: Option<String>,
+    extra: Option<El>,
+    body: El,
+) -> El {
+    let theme = ui.theme();
+    let mut left = col().gap(4.0);
+    if let Some(eb) = eyebrow {
+        left = left.child(
+            text(eb)
+                .font(TextStyle::new(12.0, 600.0).lh(18.0))
+                .color(theme.primary.base),
+        );
+    }
+    left = left.child(Title::new(title, 2).build(ui));
+    if let Some(sub) = subtitle {
+        left = left.child(Text::new(sub).secondary().build(ui));
+    }
+
+    let mut header = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .gap(16.0)
+        .child(left);
+    if let Some(ex) = extra {
+        header = header.child(ex);
+    }
+
+    col().w_full().gap(24.0).child(header).child(body)
+}
+
+/// Descriptor for a single elevated KPI card with semantic icon badge and tabular readout.
+pub struct KpiItem<'a> {
+    pub label: &'a str,
+    pub value: String,
+    pub hint: Option<&'a str>,
+    pub icon: &'static Icon,
+    pub accent_bg: Color,
+    pub accent_fg: Color,
+}
+
+/// Equal-width horizontal row of elevated KPI cards backed by Ant Design `Row`/`Col`.
+pub fn kpi_row(ui: &UiCtx, items: Vec<KpiItem<'_>>) -> El {
+    let theme = ui.theme();
+    let count = items.len().max(1);
+    let span = (24 / count).max(1) as u8;
+    let cols = items.into_iter().enumerate().map(|(idx, item)| {
+        let badge = el()
+            .w(36.0)
+            .h(36.0)
+            .radius(8.0)
+            .fill(item.accent_bg)
+            .center()
+            .child(
+                AntIcon::new(item.icon)
+                    .size(16.0)
+                    .color(item.accent_fg)
+                    .build(ui),
+            );
+        let mut inner = col()
+            .w_full()
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .gap(8.0)
+                    .child(Text::new(item.label).secondary().build(ui))
+                    .child(badge),
+            )
+            .child(
+                text(item.value)
+                    .font(TextStyle::new(28.0, 600.0).lh(34.0).features("'tnum' 1"))
+                    .color(theme.color_text),
+            );
+        if let Some(hint) = item.hint {
+            inner = inner.child(
+                text(hint)
+                    .font(theme.font_sm())
+                    .color(theme.color_text_tertiary),
+            );
+        }
+        let card = soft_shadow(
+            el().key(format!("kpi-card-{idx}"))
+                .w_full()
+                .radius(12.0)
+                .fill(theme.color_bg_container)
+                .border(1.0, theme.color_border_secondary)
+                .padding(20.0)
+                .child(inner),
+            theme,
+        );
+        Col::new(span, card)
+    });
+    Row::new().gutter(20.0, 20.0).cols(cols).build(ui)
+}
+
+/// Builds a card with generous Standard-density padding and subtle floating shadow.
+pub fn elevated_card(card: Card, ui: &UiCtx) -> El {
+    let theme = ui.theme();
+    soft_shadow(card.body_padding(24.0).build(ui), theme)
+}
+
+/// Builds a card with custom body padding and subtle floating shadow.
+pub fn elevated_card_pad(card: Card, pad: f32, ui: &UiCtx) -> El {
+    let theme = ui.theme();
+    soft_shadow(card.body_padding(pad).build(ui), theme)
+}
+
+/// Compact empty state with comfortable vertical breathing room and intrinsic-width action button.
+pub fn empty_block(ui: &UiCtx, description: &str, action: Option<El>) -> El {
+    let mut empty = Empty::new().simple(true).description(description);
+    if let Some(btn) = action {
+        empty = empty.footer(row().center().child(btn));
+    }
+    el().w_full().py(24.0).child(empty.build(ui))
+}
+
+pub const fn card_type_label(card_type: CardType) -> &'static str {
+    match card_type {
+        CardType::Word => "单词",
+        CardType::Sentence => "句子",
+        CardType::Listening => "听力",
+        CardType::Speaking => "口语",
+    }
+}
+
+pub const fn item_kind_label(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::Word => "单词",
+        ItemKind::Sentence => "句子",
+        ItemKind::ListeningClip => "听力片段",
+        ItemKind::SpeakingPrompt => "口语话题",
+    }
+}
+
+fn filter_valid_ranges(source: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
+    let len = source.len();
+    ranges
+        .iter()
+        .filter(|r| {
+            r.start < r.end
+                && r.end <= len
+                && source.is_char_boundary(r.start)
+                && source.is_char_boundary(r.end)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Single-line input styled like Ant Design `Input` with native red wavy underlines
+/// rendered directly beneath wrong/extra words.
+#[allow(clippy::too_many_arguments)]
+pub fn wavy_error_input<S: 'static>(
+    ui: &UiCtx,
+    key: impl Into<String>,
+    edit: &TextEdit,
+    placeholder: impl Into<String>,
+    error_ranges: &[Range<usize>],
+    is_success: bool,
+    on_edit: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
+    on_submit: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let theme = ui.theme();
+    let placeholder_str = placeholder.into();
+    let valid_ranges = filter_valid_ranges(&edit.text, error_ranges);
+
+    let decorations: Vec<TextDecoration> = valid_ranges
+        .iter()
+        .map(|r| {
+            TextDecoration::underline(r.clone())
+                .wavy()
+                .color(theme.error.base)
+                .thickness(1.6)
+                .offset(2.0)
+        })
+        .collect();
+    let spans: Vec<Span> = valid_ranges
+        .iter()
+        .map(|r| Span::new(r.start, r.end).color(theme.error.base))
+        .collect();
+
+    let border_color = if !valid_ranges.is_empty() {
+        theme.error.base
+    } else if is_success {
+        theme.success.base
+    } else {
+        theme.color_border
+    };
+
+    let field = text_input(edit, theme.font_base())
+        .key(key.into())
+        .label(placeholder_str.clone())
+        .single_line()
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .align_y(Align::Center)
+        .color(theme.color_text)
+        .caret(theme.color_text, theme.primary.base.alpha(0.22))
+        .placeholder(placeholder_str, theme.color_text_placeholder)
+        .spans(spans)
+        .text_decorations(decorations)
+        .on_edit(on_edit)
+        .on_submit(on_submit);
+
+    row()
+        .w_full()
+        .h(theme.size_height(ComponentSize::Middle))
+        .px(11.0)
+        .center_y()
+        .radius(theme.border_radius)
+        .fill(theme.color_bg_container)
+        .border(1.0, border_color)
+        .child(row().grow(1.0).min_w(0.0).h_full().clip_x().child(field))
+}
+
+/// Comparison feedback panel marking wrong/extra words with red wavy underlines
+/// and missing reference words with bold green highlights.
+pub fn render_wavy_diff_panel(
+    ui: &UiCtx,
+    user_answer: &str,
+    expected_answer: &str,
+    diff: &DictationDiff,
+    explanation: Option<&str>,
+    extra_action: Option<El>,
+) -> El {
+    let theme = ui.theme();
+    let wrong_ranges = filter_valid_ranges(user_answer, &diff.wrong_actual_ranges);
+    let missing_ranges = filter_valid_ranges(expected_answer, &diff.missing_expected_ranges);
+
+    let wrong_spans: Vec<Span> = wrong_ranges
+        .iter()
+        .map(|r| Span::new(r.start, r.end).color(theme.error.base))
+        .collect();
+    let wrong_decos: Vec<TextDecoration> = wrong_ranges
+        .iter()
+        .map(|r| {
+            TextDecoration::underline(r.clone())
+                .wavy()
+                .color(theme.error.base)
+                .thickness(1.6)
+                .offset(2.0)
+        })
+        .collect();
+
+    let missing_spans: Vec<Span> = missing_ranges
+        .iter()
+        .map(|r| Span::new(r.start, r.end).color(theme.success.text).bold())
+        .collect();
+    let missing_decos: Vec<TextDecoration> = missing_ranges
+        .iter()
+        .map(|r| {
+            TextDecoration::underline(r.clone())
+                .color(theme.success.base)
+                .thickness(1.5)
+                .offset(2.0)
+        })
+        .collect();
+
+    let mut summary_parts = Vec::new();
+    if !diff.missing_words.is_empty() {
+        summary_parts.push(format!("缺失：[{}]", diff.missing_words.join(", ")));
+    }
+    if !diff.wrong_or_extra_words.is_empty() {
+        summary_parts.push(format!(
+            "误写/多余：[{}]",
+            diff.wrong_or_extra_words.join(", ")
+        ));
+    }
+    let mut summary = if summary_parts.is_empty() {
+        "（已自动忽略大小写与标点差异）".to_owned()
+    } else {
+        format!("{}（已自动忽略大小写与标点差异）", summary_parts.join(" · "))
+    };
+    if let Some(exp) = explanation.map(str::trim).filter(|s| !s.is_empty()) {
+        summary.push_str(&format!(" · {exp}"));
+    }
+
+    el().w_full()
+        .radius(10.0)
+        .fill(theme.warning.bg)
+        .border(1.0, theme.warning.border)
+        .padding(14.0)
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(10.0)
+                        .child(
+                            text("请检查划红波浪线的单词")
+                                .font(theme.font_strong())
+                                .color(theme.warning.text),
+                        )
+                        .children(extra_action),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text("你的作答：")
+                                .font(theme.font_sm())
+                                .color(theme.color_text_secondary),
+                        )
+                        .child(
+                            el().grow(1.0).min_w(0.0).child(
+                                text(user_answer)
+                                    .font(TextStyle::new(15.0, 500.0).lh(24.0))
+                                    .color(theme.color_text)
+                                    .spans(wrong_spans)
+                                    .text_decorations(wrong_decos)
+                                    .wrap(),
+                            ),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text("参考答案：")
+                                .font(theme.font_sm())
+                                .color(theme.color_text_secondary),
+                        )
+                        .child(
+                            el().grow(1.0).min_w(0.0).child(
+                                text(expected_answer)
+                                    .font(TextStyle::new(15.0, 500.0).lh(24.0))
+                                    .color(theme.color_text)
+                                    .spans(missing_spans)
+                                    .text_decorations(missing_decos)
+                                    .wrap(),
+                            ),
+                        ),
+                )
+                .child(
+                    text(summary)
+                        .font(theme.font_sm())
+                        .color(theme.color_text_secondary)
+                        .wrap(),
+                ),
+        )
+}

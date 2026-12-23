@@ -1,0 +1,133 @@
+<div align="center">
+
+![Engez - English Studio 宣传海报](assets/branding/poster.png)
+
+<br />
+
+<img src="assets/branding/icon.png" width="76" alt="Engez 图标" />
+
+# Engez（English Studio）
+
+**本地优先 · 全阶段英语桌面学习工作室**
+
+基于 Rust + [Rune](https://github.com/anomalyco/rune) + [antd-rune](https://github.com/GrenAnHao/antd-rune) 构建 · 面向 CEFR A1–C1 学习者 · 开箱即用且完全支持离线学习
+
+<p>
+  <img src="https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square&logo=rust" alt="Rust 2024" />
+  <img src="https://img.shields.io/badge/SRS-FSRS_v6-3B5BDB?style=flat-square" alt="FSRS v6" />
+  <img src="https://img.shields.io/badge/CEFR-A1%E2%80%93C1-08979C?style=flat-square" alt="CEFR A1-C1" />
+  <img src="https://img.shields.io/badge/Storage-SQLite_v2-003B57?style=flat-square&logo=sqlite" alt="SQLite v2" />
+  <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License" />
+</p>
+
+</div>
+
+---
+
+## 项目简介
+
+**Engez（English Studio）** 是一款原生桌面英语学习软件，把「自适应定级 → 分级微课 → 间隔重复复习 → 有声精听精读 → 交互纠错 → 情景口语对练」收进同一条学习主线。
+
+无需账号登录、无需先找文章和音频素材，打开即可跟着内置课程与本地语音开始学习；配置兼容 OpenAI 格式的 API Key 后，还能解锁 `i+1` 定制微课、多轮情景角色扮演、在线神经语音缓存与语境深解。
+
+## 核心特性
+
+- **60 秒冷启动与 CEFR 自适应**：首次启动可选择学习目标、每日时长，支持直接自选 `A1–C1` 或通过 `25` 题题库驱动的自适应定级测验定位当前水平。默认语速、听力题型、阅读译文与口语提示均随 CEFR 阶段自动适配。
+- **开箱即用的离线内容与词典**：
+  - 内置 **`510` 词** 高频英汉核心词典（音标、词性、释义、例句、CEFR 等级与词频），支持英文词形还原匹配。
+  - 内置 **`6` 本** 分级词书、**`15` 个** A1–C1 主题微课单元、**`30` 个** 真实情景口语剧本。
+  - 支持在「成长与设置」中一键挂载外部完整 `ecdict.sqlite`（`stardict` 表），查询时自动优先内置词典并回退外接词典。
+- **15 分钟沉浸式引导课（Guided Session）**：无侧栏专注流程，单主线串联「**热身复习 → 听读输入 → 核心词组 → 阶梯练习 → 开口表达 → 本课结算**」，自动持久化进度并解锁下一推荐单元。
+- **主动回忆热身复习**：告别只能点「显示答案」的木讷闪卡，支持四种交互模式：
+  - **智能混合**：根据卡片类型（单词/句子/听力/口语）自动轮换与特化题型。
+  - **选义/选词**：确定性去重生成的 4 选 1 选项（单词优先同 CEFR/词性干扰项）。
+  - **拼写输入**：2 级渐进式字母提示，输入核对支持忽略大小写与标点差异。
+  - **语音朗读**：本地录音回放对比示范自评；配置 API Key 或本地 Whisper 后自动转写校验，并记录真实耗时回写 FSRS v6。
+- **红色波浪线实时纠错与词块组句**：
+  - 阶梯练习与热身拼写均支持**输入框内 + 对照面板原生红色波浪线**精准标注错误/多余单词，改对后波浪线即时消失，同时以绿色加粗下划线标出缺失参考词。
+  - 支持常见英文缩写对称等价（如 `I'd` ↔ `I would`、`don't` ↔ `do not`、`she's` ↔ `she is / has`）。
+  - 组句题提供打乱的可点击词块（支持撤销/清空）；填空题提供候选词卡并同时兼容填写单词或整句；差异面板支持手动点击「忽略小错，标为通过」。
+- **LingQ 式四态词汇追踪**：分级阅读与引导课文本按 `陌生 / 学习中 / 已掌握 / 已忽略` 自动着色，点击任意单词即可离线查词、发音并一键加入 FSRS 复习队列，实时估算词汇量。
+- **混合有声引擎（离线优先 + 可选缓存）**：基于 `rune::Speech` 封装本地英语 TTS（支持 `0.5×–1.5×` 调速、音色选择与整段朗读队列）；可选 OpenAI 兼容 `/v1/audio/speech` 在线神经语音并本地缓存，断网或未配置时自动无感回退本地语音。
+- **可选 AI 教练（BYOK，凭据不入库）**：内置 DeepSeek（默认）、DeepSeek R1、OpenAI、硅基流动、OpenRouter、Ollama 本地等预设，支持按已知词与错题生成 `i+1` 定制微课、多轮情景角色扮演（表达与语法改写，不做音素级发音评分）、AI 语境查词与长难句拆解；也保留「专项练 → 我的素材」用于导入个人文章与 MP3/WAV + SRT/VTT 听力材料。
+
+## 项目结构
+
+```text
+Engez/
+├── assets/
+│   ├── branding/          # 应用图标 (icon.png / icon.ico) 与宣传海报 (poster.png)
+│   ├── curriculum/        # 分级词书、主题微课、情景剧本、定级测验题库种子
+│   ├── lexicon/           # 内置 510 词离线英汉核心词典
+│   └── seed/              # 示例阅读、字幕与口语话题素材
+├── crates/
+│   ├── core/              # english-core：FSRS v6 调度、CEFR 画像、分词还原、热身题型、字节级听写差异
+│   ├── storage/           # english-storage：SQLite v2 16 表持久化、v1 增量迁移、种子幂等导入、ECDICT 挂载
+│   ├── audio/             # english-audio：rune::Speech 离线 TTS、HybridAudioPlayer、录音与片段播放
+│   ├── ai/                # english-ai：OpenAI 兼容 API、定制微课、角色扮演、TTS 与 Whisper 转写
+│   └── app/               # english-app：Rune + antd-rune 桌面壳与全页面交互（二进制：english-studio）
+└── openspec/              # 产品规格与架构设计文档
+```
+
+## 快速开始
+
+### 环境要求
+
+- **Rust 工具链**（支持 `edition = "2024"`）
+- **同级依赖 `antd-rune`**：当前 `Cargo.toml` 通过相对路径 `../antd-rune/crates/antd-rune` 引用 UI 组件库，请确保两个仓库放在同一父目录下：
+
+```bash
+git clone https://github.com/GrenAnHao/antd-rune.git
+git clone https://github.com/GrenAnHao/Engez.git
+cd Engez
+```
+
+### 运行应用
+
+```bash
+# 启动桌面端
+cargo run -p english-app
+
+# 可选：指定自定义本地数据目录（便于隔离测试数据）
+cargo run -p english-app -- --data-dir ./my-engez-data
+```
+
+### 运行测试
+
+```bash
+cargo test --workspace
+```
+
+## AI 与语音配置
+
+无需配置文件即可使用全部内置课程、词书、词典、本地 TTS、录音回放自评与 FSRS 复习。
+
+如需启用在线 AI 能力，推荐直接在应用内 **「成长与设置」** 页面选择预设并填写保存（写入本地 `config.toml`，绝不写入 SQLite 数据库），也可通过环境变量覆盖：
+
+```toml
+# <数据目录>/config.toml（示例，请勿提交到仓库）
+[ai]
+base_url = "https://api.deepseek.com/v1"
+chat_path = "/chat/completions"
+api_key = "your-api-key"
+model = "deepseek-chat"
+whisper_model = "whisper-1"
+# 可选：启用本地 whisper.cpp 离线转写
+# whisper_cpp_bin = "C:/path/to/whisper-cli.exe"
+# whisper_cpp_model = "C:/path/to/ggml-base.en.bin"
+timeout_secs = 30
+```
+
+支持的环境变量优先级覆盖：`ENGLISH_STUDIO_AI_API_KEY`、`DEEPSEEK_API_KEY`、`OPENAI_API_KEY`。
+
+> Windows 本地离线英语语音需在系统「设置 → 时间和语言 → 语音」中安装 English (US) 等英文语音包。
+
+## 数据安全与导出
+
+- 全部学习记录、词态、课程进度、错题本与对话历史保存在本地 **SQLite v2（16 张表）**，并兼容 v1 数据库的增量无损迁移。
+- 可在「成长与设置」中一键导出全表 **JSON 备份**，导出文件**不包含任何 API Key**。
+- 所有本地数据库、缓存与 `config.toml` 均已在 `.gitignore` 中排除。
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。

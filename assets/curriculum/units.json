@@ -1,0 +1,455 @@
+[
+  {
+    "slug": "a1-first-cafe",
+    "title": "在咖啡馆点第一杯饮品",
+    "cefr": "A1",
+    "goal_tag": "daily",
+    "ord": 1,
+    "est_minutes": 8,
+    "summary": "掌握打招呼、点单、问价格与刷卡付款的最常用句型。",
+    "payload": {
+      "lines": [
+        { "speaker": "Barista", "text": "Hello! Welcome in. What can I get for you?", "translation": "你好！欢迎光临，想点什么？" },
+        { "speaker": "You", "text": "Hi, a small hot coffee, please.", "translation": "你好，请给我一杯小杯热咖啡。" },
+        { "speaker": "Barista", "text": "Anything else? We have fresh bread today.", "translation": "还需要别的吗？今天有新鲜面包。" },
+        { "speaker": "You", "text": "No, thank you. Can I pay by card?", "translation": "不用了谢谢，我可以刷卡吗？" },
+        { "speaker": "Barista", "text": "Yes, please tap your card here.", "translation": "可以的，请把卡贴在这里感应。" }
+      ],
+      "key_vocab": [
+        { "lemma": "coffee", "phrase": "a small hot coffee", "meaning": "一小杯热咖啡", "note": "先说大小再说冷热" },
+        { "lemma": "please", "phrase": "..., please", "meaning": "请……（礼貌点单）", "note": "放句尾最自然" },
+        { "lemma": "pay", "phrase": "pay by card", "meaning": "刷卡付款", "note": "现金用 in cash" },
+        { "lemma": "thank", "phrase": "No, thank you.", "meaning": "不用了，谢谢", "note": "礼貌谢绝推销" }
+      ],
+      "exercises": [
+        { "id": "a1-c-1", "kind": "multiple_choice", "prompt": "想礼貌地问「我可以刷卡吗？」，选哪句？", "audio_text": "Can I pay by card?", "options": ["Can I pay by card?", "Where is the bus?", "Close the door, please.", "My name is Lin."], "answer": "Can I pay by card?", "explanation": "pay by card 表示刷卡支付。" },
+        { "id": "a1-c-2", "kind": "cloze", "prompt": "Hi, a small hot ____, please.", "audio_text": "Hi, a small hot coffee, please.", "options": ["coffee", "ticket", "bridge", "street"], "answer": "coffee", "explanation": "点热咖啡使用 coffee。" },
+        { "id": "a1-c-3", "kind": "word_order", "prompt": "按正确顺序组成「谢谢你的帮助」", "audio_text": "Thank you for your help.", "options": ["Thank", "you", "for", "your", "help."], "answer": "Thank you for your help.", "explanation": "Thank you for + 名词 表示因某事感谢。" }
+      ],
+      "speaking_prompts": [
+        { "prompt_zh": "点一杯你喜欢的饮品并询问能否刷卡。", "prompt_en": "Order a drink and ask to pay by card.", "template_a1": "Hello, a small hot tea, please. Can I pay by card?", "keywords_a2": ["small", "please", "pay by card"], "hint_b1": "可以顺便道谢并祝店员一天愉快。" }
+      ]
+    }
+  },
+  {
+    "slug": "a1-asking-way",
+    "title": "街头问路与找地铁站",
+    "cefr": "A1",
+    "goal_tag": "travel",
+    "ord": 2,
+    "est_minutes": 8,
+    "summary": "听懂左右转、步行距离与地铁站方位。",
+    "payload": {
+      "lines": [
+        { "speaker": "You", "text": "Excuse me, where is the nearest subway station?", "translation": "打扰一下，最近的地铁站在哪里？" },
+        { "speaker": "Local", "text": "Walk straight down this street and turn left at the corner.", "translation": "沿这条街直走，在拐角处向左转。" },
+        { "speaker": "You", "text": "Is it far from here?", "translation": "离这里远吗？" },
+        { "speaker": "Local", "text": "No, it takes five minutes on foot.", "translation": "不远，步行五分钟就到。" }
+      ],
+      "key_vocab": [
+        { "lemma": "station", "phrase": "subway station", "meaning": "地铁站", "note": "美式常用 subway" },
+        { "lemma": "left", "phrase": "turn left at the corner", "meaning": "在拐角处左转", "note": "右转用 turn right" },
+        { "lemma": "far", "phrase": "Is it far from here?", "meaning": "离这里远吗？", "note": "问距离万能句" },
+        { "lemma": "walk", "phrase": "five minutes on foot", "meaning": "步行五分钟", "note": "on foot 表示步行" }
+      ],
+      "exercises": [
+        { "id": "a1-w-1", "kind": "multiple_choice", "prompt": "听音选择对方指的方向。", "audio_text": "Turn left at the corner.", "options": ["在拐角左转", "坐 12 路公交", "往前五百米右转", "回头走两步"], "answer": "在拐角左转", "explanation": "turn left 即向左转。" },
+        { "id": "a1-w-2", "kind": "cloze", "prompt": "Where is the nearest subway ____?", "audio_text": "Where is the nearest subway station?", "options": ["station", "menu", "coffee", "price"], "answer": "station", "explanation": "subway station 指地铁站。" }
+      ],
+      "speaking_prompts": [
+        { "prompt_zh": "礼貌询问最近公交站的位置和距离。", "prompt_en": "Ask where the nearest bus station is and how far it is.", "template_a1": "Excuse me, where is the bus station? Is it far from here?", "keywords_a2": ["Excuse me", "nearest", "far"], "hint_b1": "结尾别忘了说 Thank you for your help!" }
+      ]
+    }
+  },
+  {
+    "slug": "a1-hotel-checkin",
+    "title": "酒店办理入住",
+    "cefr": "A1",
+    "goal_tag": "travel",
+    "ord": 3,
+    "est_minutes": 9,
+    "summary": "用最简短句子完成核对预订、出示护照、询问早餐与房卡。",
+    "payload": {
+      "lines": [
+        { "speaker": "You", "text": "Hello, I booked a room for two nights.", "translation": "你好，我订了两晚的房间。" },
+        { "speaker": "Desk", "text": "May I see your passport, please?", "translation": "请出示一下您的护照。" },
+        { "speaker": "You", "text": "Sure, here you go. What time is breakfast?", "translation": "好的，给您。早餐几点开始？" },
+        { "speaker": "Desk", "text": "Breakfast is from seven to nine. Here is your room key.", "translation": "早餐是七点到九点。这是您的房卡。" }
+      ],
+      "key_vocab": [
+        { "lemma": "hotel", "phrase": "book a room", "meaning": "订房间", "note": "book 这里作动词" },
+        { "lemma": "passport", "phrase": "show your passport", "meaning": "出示护照", "note": "入住必带证件" },
+        { "lemma": "breakfast", "phrase": "What time is breakfast?", "meaning": "早餐几点？", "note": "问时间常用 What time is..." },
+        { "lemma": "key", "phrase": "room key", "meaning": "房卡/钥匙", "note": "here is your... 递东西常用" }
+      ],
+      "exercises": [
+        { "id": "a1-h-1", "kind": "multiple_choice", "prompt": "递给对方护照时最自然的短语是？", "audio_text": "Sure, here you go.", "options": ["Here you go.", "Turn right.", "See you yesterday.", "No coffee."], "answer": "Here you go.", "explanation": "Here you go 是递物品时最常用的口语。" },
+        { "id": "a1-h-2", "kind": "cloze", "prompt": "What time is ____ tomorrow morning?", "audio_text": "What time is breakfast tomorrow morning?", "options": ["breakfast", "street", "coat", "bus"], "answer": "breakfast", "explanation": "morning 对应早餐 breakfast。" }
+      ],
+      "speaking_prompts": [
+        { "prompt_zh": "告诉前台你订了房间，并问早餐时间。", "prompt_en": "Say you booked a room and ask about breakfast time.", "template_a1": "Hello, I booked a room. What time is breakfast?", "keywords_a2": ["reservation", "passport", "breakfast"], "hint_b1": "可以顺便问 Wi-Fi 密码。" }
+      ]
+    }
+  },
+  {
+    "slug": "a2-morning-habit",
+    "title": "聊聊你的晨间日常",
+    "cefr": "A2",
+    "goal_tag": "daily",
+    "ord": 1,
+    "est_minutes": 10,
+    "summary": "用频率副词和常用动词自然描述每天早上的安排。",
+    "payload": {
+      "lines": [
+        { "speaker": "Narrator", "text": "I usually wake up early and drink a glass of warm water.", "translation": "我通常早起，然后喝一杯温水。" },
+        { "speaker": "Narrator", "text": "On the morning train, I listen to a short English podcast.", "translation": "在早班火车上，我会听一段简短的英语播客。" },
+        { "speaker": "Narrator", "text": "This simple routine helps me stay calm before busy work begins.", "translation": "这个简单的习惯让我在忙碌的工作开始前保持平静。" },
+        { "speaker": "Narrator", "text": "Even ten minutes a day is enough to build steady progress.", "translation": "哪怕每天十分钟也足以建立稳步进步。" }
+      ],
+      "key_vocab": [
+        { "lemma": "usually", "phrase": "I usually wake up early", "meaning": "我通常早起", "note": "频率副词放动词前" },
+        { "lemma": "routine", "phrase": "morning routine", "meaning": "晨间日常流程", "note": "比 habit 更强调一整套顺序" },
+        { "lemma": "enough", "phrase": "enough to build progress", "meaning": "足以取得进步", "note": "enough + to do" },
+        { "lemma": "quiet", "phrase": "stay calm and quiet", "meaning": "保持安静平静", "note": "描述早晨氛围" }
+      ],
+      "exercises": [
+        { "id": "a2-m-1", "kind": "cloze", "prompt": "This simple ____ helps me stay calm.", "audio_text": "This simple routine helps me stay calm.", "options": ["routine", "receipt", "delay", "ticket"], "answer": "routine", "explanation": "morning/simple routine 表示固定流程。" },
+        { "id": "a2-m-2", "kind": "multiple_choice", "prompt": "说话人在早班火车上做什么？", "audio_text": "On the morning train, I listen to a short English podcast.", "options": ["听简短英语播客", "吃晚饭", "买车票", "找药店"], "answer": "听简短英语播客", "explanation": "listen to a short English podcast。" },
+        { "id": "a2-m-3", "kind": "dictation", "prompt": "听写短句（允许标点差异）", "audio_text": "Even ten minutes a day is enough.", "options": [], "answer": "Even ten minutes a day is enough.", "explanation": "注意 a day 与 is enough 的连读。" }
+      ],
+      "speaking_prompts": [
+        { "prompt_zh": "用 2–3 句话说说你工作日早上通常怎么过。", "prompt_en": "Describe your usual weekday morning in 2-3 sentences.", "template_a1": "I usually get up early. I have coffee and study English.", "keywords_a2": ["usually", "routine", "ten minutes"], "hint_b1": "加上时间点或交通方式会让表达更画面感。" }
+      ]
+    }
+  },
+  {
+    "slug": "a2-flight-delay",
+    "title": "应对航班延误与改签",
+    "cefr": "A2",
+    "goal_tag": "travel",
+    "ord": 2,
+    "est_minutes": 10,
+    "summary": "掌握询问延误原因、改签航班与确认登机口的核心表达。",
+    "payload": {
+      "lines": [
+        { "speaker": "Agent", "text": "Sorry, your flight has a thirty-minute delay due to weather.", "translation": "抱歉，由于天气原因您的航班延误三十分钟。" },
+        { "speaker": "You", "text": "Thank you for the update. Should I stay at the same gate?", "translation": "谢谢通知，我还是在这个登机口等吗？" },
+        { "speaker": "Agent", "text": "Yes, and please check the screen before boarding.", "translation": "是的，登机前请留意屏幕通知。" },
+        { "speaker": "You", "text": "Could I change to an earlier flight if there is a delay again?", "translation": "如果再次延误，我能改签到更早的航班吗？" }
+      ],
+      "key_vocab": [
+        { "lemma": "delay", "phrase": "have a thirty-minute delay", "meaning": "延误三十分钟", "note": "名词前复合形容词用单数" },
+        { "lemma": "confirm", "phrase": "check and confirm", "meaning": "核对确认", "note": "确认信息常用词" },
+        { "lemma": "change", "phrase": "change to an earlier flight", "meaning": "改签到更早航班", "note": "change to + 新方案" },
+        { "lemma": "forecast", "phrase": "weather forecast", "meaning": "天气预报", "note": "出行常用" }
+      ],
+      "exercises": [
+        { "id": "a2-f-1", "kind": "cloze", "prompt": "Our flight has a thirty-minute ____.", "audio_text": "Our flight has a thirty-minute delay.", "options": ["delay", "menu", "kitchen", "discount"], "answer": "delay", "explanation": "delay 表示延误。" },
+        { "id": "a2-f-2", "kind": "multiple_choice", "prompt": "询问是否留在同一登机口，最合适的是？", "audio_text": "Should I stay at the same gate?", "options": ["Should I stay at the same gate?", "May I buy this umbrella?", "Do you borrow books?", "Where is the bakery?"], "answer": "Should I stay at the same gate?", "explanation": "stay at the same gate 准确自然。" }
+      ],
+      "speaking_prompts": [
+        { "prompt_zh": "礼貌询问延误原因并确认是否需要换登机口。", "prompt_en": "Politely ask why the flight is delayed and confirm the gate.", "template_a1": "Sorry, why is the flight late? Same gate?", "keywords_a2": ["delay", "update", "confirm"], "hint_b1": "用 Could you confirm... 让语气更委婉。" }
+      ]
+    }
+  },
+  {
+    "slug": "a2-reschedule-call",
+    "title": "礼貌改期预约与邮件确认",
+    "cefr": "A2",
+    "goal_tag": "career",
+    "ord": 3,
+    "est_minutes": 10,
+    "summary": "学会取消或修改会议/预约，并用简短句子完成确认。",
+    "payload": {
+      "lines": [
+        { "speaker": "You", "text": "Hi, I have an appointment at three tomorrow, but my schedule changed.", "translation": "你好，我明天三点有预约，但日程有变动。" },
+        { "speaker": "Desk", "text": "No problem. Are you available on Friday morning?", "translation": "没问题，你周五早上有空吗？" },
+        { "speaker": "You", "text": "Friday at ten works well for me. Please send an email to confirm.", "translation": "周五十点很合适，请发一封邮件确认一下。" }
+      ],
+      "key_vocab": [
+        { "lemma": "appointment", "phrase": "have an appointment", "meaning": "有预约", "note": "正式预约比 meeting 常用" },
+        { "lemma": "available", "phrase": "Are you available?", "meaning": "你有空吗？", "note": "商务约时间最高频句" },
+        { "lemma": "schedule", "phrase": "my schedule changed", "meaning": "我的日程变了", "note": "礼貌说明原因" },
+        { "lemma": "confirm", "phrase": "send an email to confirm", "meaning": "发邮件确认", "note": "留文字记录" }
+      ],
+      "exercises": [
+        { "id": "a2-r-1", "kind": "cloze", "prompt": "Are you ____ on Friday morning?", "audio_text": "Are you available on Friday morning?", "options": ["available", "delicious", "spicy", "heavy"], "answer": "available", "explanation": "be available 表示有空/可约。" },
+        { "id": "a2-r-2", "kind": "word_order", "prompt": "组合成「周五十点我很合适」", "audio_text": "Friday at ten works for me.", "options": ["Friday", "at", "ten", "works", "for", "me."], "answer": "Friday at ten works for me.", "explanation": "... works for me 是超地道口语。" }
+      ],
+      "speaking_prompts": [
+        { "prompt_zh": "因日程变动把明天下午的会议改到周五上午。", "prompt_en": "Reschedule tomorrow's meeting to Friday morning.", "template_a1": "Sorry, can we change to Friday morning?", "keywords_a2": ["schedule changed", "available", "confirm"], "hint_b1": "结尾加上 works well for me。" }
+      ]
+    }
+  },
+  {
+    "slug": "b1-commute-input",
+    "title": "通勤二十分钟的高效习得",
+    "cefr": "B1",
+    "goal_tag": "immersion",
+    "ord": 1,
+    "est_minutes": 12,
+    "summary": "通过真实语境而非孤立词表建立长期记忆锚点。",
+    "payload": {
+      "lines": [
+        { "speaker": "Narrator", "text": "Every morning, Clara takes the commuter train across the old iron bridge.", "translation": "每天早上，克拉拉乘通勤火车驶过那座老铁桥。" },
+        { "speaker": "Narrator", "text": "Short, deliberate habits gradually outperform sporadic weekend marathons.", "translation": "简短而有意识的习惯会逐渐胜过零星的周末突击。" },
+        { "speaker": "Narrator", "text": "Whenever she encounters an unfamiliar word, she inspects the surrounding sentence.", "translation": "每当遇到生词，她会观察周围的整句话。" },
+        { "speaker": "Narrator", "text": "Although it feels slower at first, context builds vivid memory anchors.", "translation": "虽然起初感觉更慢，但语境能建立清晰的记忆锚点。" }
+      ],
+      "key_vocab": [
+        { "lemma": "deliberate", "phrase": "deliberate habits", "meaning": "有意识培养的习惯", "note": "强调刻意与稳定" },
+        { "lemma": "sporadic", "phrase": "sporadic marathons", "meaning": "断断续续的突击", "note": "反义词 consistent" },
+        { "lemma": "context", "phrase": "inspect the context", "meaning": "观察上下文语境", "note": "LingQ 核心方法" },
+        { "lemma": "anchor", "phrase": "memory anchors", "meaning": "记忆锚点", "note": "用画面/句型锁住词义" }
+      ],
+      "exercises": [
+        { "id": "b1-c-1", "kind": "cloze", "prompt": "Brief, ____ habits outperform sporadic bursts of effort.", "audio_text": "Brief, deliberate habits outperform sporadic bursts of effort.", "options": ["deliberate", "late", "sunny", "broken"], "answer": "deliberate", "explanation": "与 sporadic 形成鲜明对比。" },
+        { "id": "b1-c-2", "kind": "dictation", "prompt": "听写句子", "audio_text": "Context builds vivid memory anchors.", "options": [], "answer": "Context builds vivid memory anchors.", "explanation": "注意 builds 三单变化与 anchors 复数。" },
+        { "id": "b1-c-3", "kind": "multiple_choice", "prompt": "作者为什么不建议孤立背词？", "audio_text": "Whenever she encounters an unfamiliar word, she inspects the surrounding sentence.", "options": ["因为纸太贵", "因为语境能帮助记住真实搭配", "因为单词永远不会再出现", "因为字典都是错的"], "answer": "因为语境能帮助记住真实搭配", "explanation": "文章强调在句中观察介词搭配和用法。" }
+      ],
+      "speaking_prompts": [
+        { "prompt_zh": "分享一个你觉得最有效的英语学习小习惯。", "prompt_en": "Share one small English learning habit that works best for you.", "template_a1": "I like short daily reading. It helps me remember words.", "keywords_a2": ["consistent", "context", "daily"], "hint_b1": "可以对比“每天短练”和“周末突击”的区别。" }
+      ]
+    }
+  },
+  {
+    "slug": "b1-team-standup",
+    "title": "敏捷站会：同步进度与澄清阻塞",
+    "cefr": "B1",
+    "goal_tag": "career",
+    "ord": 2,
+    "est_minutes": 12,
+    "summary": "用简洁三段式在英文站会里同步进展、优先级和阻塞项。",
+    "payload": {
+      "lines": [
+        { "speaker": "You", "text": "Yesterday I resolved the playback issue and updated the test suite.", "translation": "昨天我解决了播放问题并更新了测试。" },
+        { "speaker": "You", "text": "Today my top priority is finishing the offline dictionary lookup.", "translation": "今天我的最高优先级是完成离线词典查询。" },
+        { "speaker": "Lead", "text": "Sounds great. Are there any blockers before Friday's demo?", "translation": "听起来不错，周五演示前有阻塞项吗？" },
+        { "speaker": "You", "text": "Just one question—could you clarify whether we need dark mode first?", "translation": "只有一个问题——能澄清一下是否需要先做深色模式吗？" }
+      ],
+      "key_vocab": [
+        { "lemma": "resolve", "phrase": "resolve the issue", "meaning": "解决问题", "note": "比 fix 更书面专业" },
+        { "lemma": "priority", "phrase": "top priority", "meaning": "最高优先级", "note": "站会高频表达" },
+        { "lemma": "clarify", "phrase": "could you clarify whether...", "meaning": "能否澄清是否……", "note": "礼貌追问需求" },
+        { "lemma": "blocker", "phrase": "flag any blocker", "meaning": "标出阻塞项", "note": "研发协作常用" }
+      ],
+      "exercises": [
+        { "id": "b1-s-1", "kind": "cloze", "prompt": "Today my top ____ is finishing the dictionary lookup.", "audio_text": "Today my top priority is finishing the dictionary lookup.", "options": ["priority", "umbrella", "receipt", "dessert"], "answer": "priority", "explanation": "top priority 表示首要任务。" },
+        { "id": "b1-s-2", "kind": "dictation", "prompt": "听写站会追问句", "audio_text": "Could you clarify the second point?", "options": [], "answer": "Could you clarify the second point?", "explanation": "clarify 为及物动词，直接接宾语。" }
+      ],
+      "speaking_prompts": [
+        { "prompt_zh": "用「昨天—今天—阻塞」三句做一次英文站会同步。", "prompt_en": "Give a three-sentence standup update.", "template_a1": "Yesterday I finished the report. Today I work on the design. No problem.", "keywords_a2": ["resolved", "priority", "clarify"], "hint_b1": "尽量把每句话控制在 15 词以内。" }
+      ]
+    }
+  },
+  {
+    "slug": "b1-exam-opinion",
+    "title": "雅思口语：有条理地表达观点",
+    "cefr": "B1",
+    "goal_tag": "exam",
+    "ord": 3,
+    "est_minutes": 12,
+    "summary": "用“观点 + 理由 + 个人例子”三步摆脱简短尬聊。",
+    "payload": {
+      "lines": [
+        { "speaker": "Examiner", "text": "Do you think daily practice beats long weekend classes?", "translation": "你认为每日练习胜过周末长课吗？" },
+        { "speaker": "You", "text": "From my opinion, short daily practice is far more practical.", "translation": "在我看来，每天短练实用得多。" },
+        { "speaker": "You", "text": "The main reason is that spaced repetition protects long-term memory.", "translation": "主要原因是间隔重复能保护长期记忆。" },
+        { "speaker": "You", "text": "For example, ten minutes of listening each morning improved my confidence.", "translation": "比如，每天早上听十分钟明显提升了我的自信。" }
+      ],
+      "key_vocab": [
+        { "lemma": "practical", "phrase": "far more practical", "meaning": "实用得多", "note": "far 修饰比较级加强语气" },
+        { "lemma": "reason", "phrase": "the main reason is that...", "meaning": "主要原因是……", "note": "展开论证句型" },
+        { "lemma": "memory", "phrase": "protect long-term memory", "meaning": "保护长期记忆", "note": "动词搭配 protect" },
+        { "lemma": "confident", "phrase": "improve my confidence", "meaning": "增强自信", "note": "形容词 confident / 名词 confidence" }
+      ],
+      "exercises": [
+        { "id": "b1-e-1", "kind": "multiple_choice", "prompt": "哪句更适合纠错“From my opinion”中的介词？", "audio_text": "In my opinion, short daily practice is far more practical.", "options": ["In my opinion", "At my opinion", "On my opinion", "By my opinion"], "answer": "In my opinion", "explanation": "固定搭配是 in my opinion。" },
+        { "id": "b1-e-2", "kind": "dictation", "prompt": "听写例证句", "audio_text": "Spaced repetition protects long-term memory.", "options": [], "answer": "Spaced repetition protects long-term memory.", "explanation": "注意 protects 三单与 long-term 连字符。" }
+      ],
+      "speaking_prompts": [
+        { "prompt_zh": "用「观点 + 理由 + 例子」回答：你喜欢阅读纸质书还是电子书？", "prompt_en": "Answer whether you prefer print or digital books using Opinion + Reason + Example.", "template_a1": "I like digital books. They are easy to carry.", "keywords_a2": ["opinion", "reason", "for example"], "hint_b1": "使用 in my opinion 替代 from my opinion。" }
+      ]
+    }
+  },
+  {
+    "slug": "b2-tradeoff-meeting",
+    "title": "跨团队评审：坦诚沟通权衡与排期",
+    "cefr": "B2",
+    "goal_tag": "career",
+    "ord": 1,
+    "est_minutes": 14,
+    "summary": "学会用客观、有说服力的语言协商范围缩减与风险应对。",
+    "payload": {
+      "lines": [
+        { "speaker": "Director", "text": "Can we guarantee all five features by next Friday?", "translation": "我们能保证下周五前交付全部五个功能吗？" },
+        { "speaker": "You", "text": "To keep quality reliable, I recommend shipping the core flow first.", "translation": "为保证质量可靠，我建议先上线核心流程。" },
+        { "speaker": "You", "text": "Skipping verification could lead to avoidable setbacks after launch.", "translation": "跳过验证可能在上线后导致本可避免的挫折。" },
+        { "speaker": "Director", "text": "That compromise sounds feasible. Please send a concise summary.", "translation": "这个折中方案看起来可行，请发一份简洁摘要。" }
+      ],
+      "key_vocab": [
+        { "lemma": "guarantee", "phrase": "guarantee delivery", "meaning": "保证交付", "note": "商务承诺常用词" },
+        { "lemma": "compromise", "phrase": "a feasible compromise", "meaning": "可行的折中方案", "note": "避免直接说 no" },
+        { "lemma": "setback", "phrase": "avoidable setbacks", "meaning": "可避免的挫折/故障", "note": "委婉指出风险" },
+        { "lemma": "concise", "phrase": "a concise summary", "meaning": "简洁摘要", "note": "对应汇报效率" }
+      ],
+      "exercises": [
+        { "id": "b2-t-1", "kind": "cloze", "prompt": "That ____ sounds feasible for this sprint.", "audio_text": "That compromise sounds feasible for this sprint.", "options": ["compromise", "luggage", "menu", "accent"], "answer": "compromise", "explanation": "compromise 表示各方接受的折中。" },
+        { "id": "b2-t-2", "kind": "dictation", "prompt": "听写风险提示句", "audio_text": "To keep quality reliable, ship the core flow first.", "options": [], "answer": "To keep quality reliable, ship the core flow first.", "explanation": "动词不定式放句首表目的。" }
+      ],
+      "speaking_prompts": [
+        { "prompt_zh": "模拟向老板解释为什么建议分两期上线而非一次全上。", "prompt_en": "Explain why you recommend a two-phase launch instead of shipping everything at once.", "template_a1": "Let us ship the main part first so we have fewer bugs.", "keywords_a2": ["compromise", "reliable", "feasible"], "hint_b1": "先承认目标一致，再给出 risk/trade-off 与分阶段计划。" }
+      ]
+    }
+  },
+  {
+    "slug": "b2-recognition-recall",
+    "title": "深度精读：识别与回忆的细微差距",
+    "cefr": "B2",
+    "goal_tag": "exam",
+    "ord": 2,
+    "est_minutes": 14,
+    "summary": "剖析被动阅读和主动输出间的差距，训练长难句抓主干。",
+    "payload": {
+      "lines": [
+        { "speaker": "Narrator", "text": "Missing an article reveals the subtle gap between recognition and accurate recall.", "translation": "漏掉一个冠词会暴露出“被动认出”与“准确回忆”间的细微差距。" },
+        { "speaker": "Narrator", "text": "Rather than treating mistakes as setbacks, learners turn them into review cards.", "translation": "学习者不把错误视为挫折，而是把它们转化为复习卡片。" },
+        { "speaker": "Narrator", "text": "Moreover, shadowing authentic rhythm sharpens perception under realistic speed.", "translation": "此外，模仿真实语流节奏能提升常速下的听觉感知。" },
+        { "speaker": "Narrator", "text": "Over several months, those calm sessions accumulate into spontaneous expression.", "translation": "数月之后，这些平静的练习终将积累成即兴表达。" }
+      ],
+      "key_vocab": [
+        { "lemma": "subtle", "phrase": "the subtle gap", "meaning": "细微的差距", "note": "b 不发音 /ˈsʌtəl/" },
+        { "lemma": "perception", "phrase": "sharpen perception", "meaning": "提升感知力", "note": "地道动宾搭配" },
+        { "lemma": "accumulate", "phrase": "accumulate into fluency", "meaning": "积累成流利度", "note": "常搭配 into" },
+        { "lemma": "spontaneous", "phrase": "spontaneous expression", "meaning": "即兴自然表达", "note": "对应口语最高目标" }
+      ],
+      "exercises": [
+        { "id": "b2-r-1", "kind": "dictation", "prompt": "听写长句主干", "audio_text": "Rather than treating mistakes as setbacks, turn them into cards.", "options": [], "answer": "Rather than treating mistakes as setbacks, turn them into cards.", "explanation": "rather than 后接动名词 treating。" },
+        { "id": "b2-r-2", "kind": "multiple_choice", "prompt": "本段核心论点是什么？", "audio_text": "Over several months, those calm sessions accumulate into spontaneous expression.", "options": ["错误说明不适合学英语", "稳定输入与纠错回流终会转化为自然输出", "必须只学高难语法", "听写没必要对比原文"], "answer": "稳定输入与纠错回流终会转化为自然输出", "explanation": "全段围绕输入-纠错-回流-积累展开。" }
+      ],
+      "speaking_prompts": [
+        { "prompt_zh": "用 3 句话总结你曾经把一个反复犯错的表达彻底改过来的经历。", "prompt_en": "Summarize how you fixed a recurring language mistake.", "template_a1": "I often forgot past tense. Then I wrote it down and practiced.", "keywords_a2": ["subtle", "reinforce", "accumulate"], "hint_b1": "使用 Rather than... 引出你的做法转变。" }
+      ]
+    }
+  },
+  {
+    "slug": "b2-remote-culture",
+    "title": "观点辩论：远程办公与深度专注",
+    "cefr": "B2",
+    "goal_tag": "immersion",
+    "ord": 3,
+    "est_minutes": 14,
+    "summary": "从正反两面构建连贯论证，练习衔接词与让步结构。",
+    "payload": {
+      "lines": [
+        { "speaker": "Host", "text": "Remote work sparks debate because teams value both flexibility and alignment.", "translation": "远程办公引发讨论，因为团队既看重灵活性也看重对齐效率。" },
+        { "speaker": "Guest", "text": "On one hand, quiet home blocks protect uninterrupted focus.", "translation": "一方面，安静的居家时间段保护了不被打断的专注。" },
+        { "speaker": "Guest", "text": "On the other hand, ambiguous decisions escalate faster without clear writing.", "translation": "另一方面，如果缺少清晰文档，模糊决策会更快恶化。" },
+        { "speaker": "Guest", "text": "Therefore, hybrid routines offer a sustainable compromise for most teams.", "translation": "因此，混合办公模式为大多数团队提供了可持续的折中。" }
+      ],
+      "key_vocab": [
+        { "lemma": "uninterrupted", "phrase": "uninterrupted focus", "meaning": "不被打断的专注", "note": "修饰时间或注意力" },
+        { "lemma": "ambiguous", "phrase": "ambiguous decisions", "meaning": "模棱两可的决定", "note": "反义词 unambiguous" },
+        { "lemma": "sustainable", "phrase": "a sustainable compromise", "meaning": "可持续的折中", "note": "议论文高频词" },
+        { "lemma": "therefore", "phrase": "Therefore, ...", "meaning": "因此……", "note": "收束结论" }
+      ],
+      "exercises": [
+        { "id": "b2-d-1", "kind": "cloze", "prompt": "Quiet blocks protect ____ focus.", "audio_text": "Quiet blocks protect uninterrupted focus.", "options": ["uninterrupted", "spicy", "late", "sporadic"], "answer": "uninterrupted", "explanation": "uninterrupted 表达连续不被打断。" },
+        { "id": "b2-d-2", "kind": "dictation", "prompt": "听写结论句", "audio_text": "Hybrid routines offer a sustainable compromise for most teams.", "options": [], "answer": "Hybrid routines offer a sustainable compromise for most teams.", "explanation": "注意 sustainable 与 compromise 的拼写。" }
+      ],
+      "speaking_prompts": [
+        { "prompt_zh": "用 On one hand / On the other hand / Therefore 发表你对混合办公的看法。", "prompt_en": "Share your view on hybrid work using balanced connectors.", "template_a1": "Working at home is quiet. Offices are good for talks.", "keywords_a2": ["uninterrupted", "alignment", "therefore"], "hint_b1": "结尾落到一个务实的折中结论。" }
+      ]
+    }
+  },
+  {
+    "slug": "c1-local-first-arch",
+    "title": "架构评审：本地优先与离线回退",
+    "cefr": "C1",
+    "goal_tag": "career",
+    "ord": 1,
+    "est_minutes": 15,
+    "summary": "练习在技术评审中言简意赅地表达架构权衡、延迟优势与可靠性策略。",
+    "payload": {
+      "lines": [
+        { "speaker": "Architect", "text": "Why avoid bundling the entire dictionary inside the initial desktop installer?", "translation": "为什么不在初始桌面安装包里直接打包完整词典？" },
+        { "speaker": "You", "text": "Bundling everything would undermine download speed and bloat startup persistence.", "translation": "全量打包会削弱下载体验并让启动数据臃肿。" },
+        { "speaker": "You", "text": "Instead, we pair a curated core lexicon with read-only external attachment.", "translation": "相反，我们将精选核心词典与只读外部挂载结合。" },
+        { "speaker": "You", "text": "That pragmatic compromise keeps lookup latency near zero while scaling to C1 depth.", "translation": "这一务实折中既让查词延迟接近于零，又兼顾了 C1 深度。" }
+      ],
+      "key_vocab": [
+        { "lemma": "undermine", "phrase": "undermine download speed", "meaning": "削弱下载速度", "note": "比 hurt 更书面" },
+        { "lemma": "pragmatic", "phrase": "a pragmatic compromise", "meaning": "务实的折中", "note": "工程决策高频词" },
+        { "lemma": "latency", "phrase": "near-zero latency", "meaning": "接近零的延迟", "note": "性能核心指标" },
+        { "lemma": "curate", "phrase": "curated core lexicon", "meaning": "精选核心词库", "note": "强调人工把关质量" }
+      ],
+      "exercises": [
+        { "id": "c1-a-1", "kind": "cloze", "prompt": "That ____ compromise keeps latency near zero.", "audio_text": "That pragmatic compromise keeps latency near zero.", "options": ["pragmatic", "sporadic", "redundant", "ambiguous"], "answer": "pragmatic", "explanation": "pragmatic compromise 是地道架构评审表达。" },
+        { "id": "c1-a-2", "kind": "dictation", "prompt": "听写架构陈述句", "audio_text": "We mitigate flaky networks through deterministic local caching.", "options": [], "answer": "We mitigate flaky networks through deterministic local caching.", "explanation": "注意 mitigate 与 deterministic。" }
+      ],
+      "speaking_prompts": [
+        { "prompt_zh": "用 90 秒向总监解释为什么你的方案采用“核心离线 + 可选增强”。", "prompt_en": "Pitch the 'offline-core plus optional enhancement' tradeoff in 90 seconds.", "template_a1": "Offline works everywhere, and online adds more options.", "keywords_a2": ["pragmatic", "latency", "mitigate"], "hint_b1": "先给出 succinct 结论，再列出两条量化/体验依据和一条 caveat。" }
+      ]
+    }
+  },
+  {
+    "slug": "c1-plateau-paradox",
+    "title": "深度思辨：破解中级高原期的悖论",
+    "cefr": "C1",
+    "goal_tag": "exam",
+    "ord": 2,
+    "est_minutes": 15,
+    "summary": "掌握表达细微差异、因果推论与前提限定的高阶学术论证词句。",
+    "payload": {
+      "lines": [
+        { "speaker": "Narrator", "text": "Many adults encounter the plateau phenomenon despite years of rigorous textbook study.", "translation": "尽管做了多年严谨的课本学习，许多成年人仍会遭遇高原期现象。" },
+        { "speaker": "Narrator", "text": "Explicit rules explain structure; nevertheless, implicit fluency demands rich input.", "translation": "显性规则能解释结构；然而，内隐流利度需要海量可理解输入。" },
+        { "speaker": "Narrator", "text": "Paradoxically, lowering the daily friction threshold accelerates long-term trajectory.", "translation": "看似矛盾的是，降低每日启动阻力门槛反而会加速长期成长轨迹。" },
+        { "speaker": "Narrator", "text": "One caveat remains: input must pair with low-stakes, deliberate output.", "translation": "仍有一个前提需要注意：输入必须搭配低压力的有意识输出。" }
+      ],
+      "key_vocab": [
+        { "lemma": "paradox", "phrase": "paradoxically", "meaning": "看似矛盾地", "note": "引出反直觉洞见" },
+        { "lemma": "nevertheless", "phrase": "nevertheless", "meaning": "尽管如此", "note": "高阶转折副词" },
+        { "lemma": "caveat", "phrase": "one caveat remains", "meaning": "仍有一个限制前提", "note": "体现思辨严谨性" },
+        { "lemma": "implicit", "phrase": "implicit fluency", "meaning": "内隐语感/流利度", "note": "对应 explicit" }
+      ],
+      "exercises": [
+        { "id": "c1-p-1", "kind": "dictation", "prompt": "听写思辨核心句", "audio_text": "Lowering the daily threshold accelerates your long-term trajectory.", "options": [], "answer": "Lowering the daily threshold accelerates your long-term trajectory.", "explanation": "注意 accelerates 三单及 trajectory 拼写。" },
+        { "id": "c1-p-2", "kind": "multiple_choice", "prompt": "文末提到的 caveat（前提条件）是什么？", "audio_text": "One caveat remains: input must pair with low-stakes, deliberate output.", "options": ["输入必须结合低压力的有意识输出", "彻底放弃任何口语练习", "每天只学语法表", "绝不使用词典"], "answer": "输入必须结合低压力的有意识输出", "explanation": "input + low-stakes output 缺一不可。" }
+      ],
+      "speaking_prompts": [
+        { "prompt_zh": "针对“学得越久越难突破”给出一个有层次（nuanced）的分析。", "prompt_en": "Offer a nuanced explanation for why intermediate learners stall.", "template_a1": "Reading rules is not enough. We need to listen and speak daily.", "keywords_a2": ["implicit", "nevertheless", "caveat"], "hint_b1": "先区分 explicit rules 与 implicit competence，再给出 caveat。" }
+      ]
+    }
+  },
+  {
+    "slug": "c1-nuanced-writing",
+    "title": "地道表达：告别生硬中式英语",
+    "cefr": "C1",
+    "goal_tag": "immersion",
+    "ord": 3,
+    "est_minutes": 15,
+    "summary": "对比直译与地道改写，体会动词选择、简洁度与语气层次。",
+    "payload": {
+      "lines": [
+        { "speaker": "Coach", "text": "Stiff sentences often hide simple meanings behind redundant nouns.", "translation": "生硬的句子常把简单意思藏在冗余的名词后面。" },
+        { "speaker": "Coach", "text": "Instead of 'make a big discuss', articulate it cleanly: 'have a thorough discussion'.", "translation": "与其说 make a big discuss，不如干脆表达为 have a thorough discussion。" },
+        { "speaker": "Coach", "text": "When you juxtapose your draft beside a native rewrite, nuance jumps off the page.", "translation": "当你把草稿与母语级改写并列对比时，细微差别会跃然纸上。" },
+        { "speaker": "Coach", "text": "Aim for succinct, idiomatic phrasing rather than exhaustive complexity.", "translation": "追求简明地道的表达，而非穷尽式的复杂句。" }
+      ],
+      "key_vocab": [
+        { "lemma": "juxtapose", "phrase": "juxtapose beside", "meaning": "并列对比", "note": "突出差异的高阶动词" },
+        { "lemma": "nuance", "phrase": "subtle nuance", "meaning": "细微差异", "note": "语言鉴赏高频词" },
+        { "lemma": "succinct", "phrase": "succinct phrasing", "meaning": "言简意赅的措辞", "note": "优于 wordy" },
+        { "lemma": "idiomatic", "phrase": "idiomatic English", "meaning": "地道英语", "note": "符合母语习惯" }
+      ],
+      "exercises": [
+        { "id": "c1-n-1", "kind": "cloze", "prompt": "Aim for ____, idiomatic phrasing.", "audio_text": "Aim for succinct, idiomatic phrasing.", "options": ["succinct", "exhaustive", "redundant", "ambiguous"], "answer": "succinct", "explanation": "succinct 与 redundant 相对。" },
+        { "id": "c1-n-2", "kind": "dictation", "prompt": "听写对比句", "audio_text": "Juxtapose your draft beside the native rewrite to spot nuance.", "options": [], "answer": "Juxtapose your draft beside the native rewrite to spot nuance.", "explanation": "注意 juxtapose 与 nuance 拼写。" }
+      ],
+      "speaking_prompts": [
+        { "prompt_zh": "对比“用大词堆砌”和“简明地道表达”，给出你的个人原则。", "prompt_en": "Contrast bloated vocabulary with succinct, idiomatic communication.", "template_a1": "Simple, clear words are easier to understand.", "keywords_a2": ["juxtapose", "nuance", "idiomatic"], "hint_b1": "用两个具体短语举例说明差异。" }
+      ]
+    }
+  }
+]

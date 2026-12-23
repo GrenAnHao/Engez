@@ -1,0 +1,461 @@
+use english_core::{
+    CefrLevel, CurriculumUnit, DialogueMode, DialogueRole, DialogueSession, DialogueTurn,
+    LearnerGoal, LearnerProfile, TtsMode, UnitOrigin, UnitPayload, UnitProgress, UnitStage,
+    UserWordState, WordFamiliarity,
+};
+use english_storage::{DatabaseExport, SCHEMA_VERSION, Storage, StorageError, schema};
+use rusqlite::Connection;
+use tempfile::tempdir;
+use uuid::Uuid;
+
+fn setup_seeded() -> (tempfile::TempDir, Storage) {
+    let dir = tempdir().unwrap();
+    let storage = Storage::open(&dir.path().join("studio.db")).unwrap();
+    storage.migrate().unwrap();
+    let report = storage.seed_builtin_assets(1_000).unwrap();
+    assert!(report.lexicon_inserted >= 350);
+    assert!(report.wordbooks_inserted >= 6);
+    assert!(report.units_inserted >= 15);
+    assert!(report.scenarios_available >= 30);
+    (dir, storage)
+}
+
+#[test]
+fn v1_to_v2_migration_preserves_rows_and_creates_one_time_backup() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("english-studio.db");
+    let mat_id = Uuid::new_v4().to_string();
+    let item_id = Uuid::new_v4().to_string();
+    let card_id = Uuid::new_v4().to_string();
+
+    // Seed a pure v1 database with user_version = 0.
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        raw.execute_batch(schema::MIGRATION_SQL_V1).unwrap();
+        raw.execute(
+            "INSERT INTO materials (id, title, source_type, raw_text, created_at, updated_at)
+             VALUES (?1, 'Legacy Article', 'article', 'Old data stays safe.', 100, 100)",
+            [&mat_id],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO items (id, kind, text, translation, source_material_id, created_at)
+             VALUES (?1, 'word', 'resilient', '有韧性的', ?2, 100)",
+            [&item_id, &mat_id],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO cards (id, item_id, card_type, front, back, due, stability, difficulty, reps, lapses, created_at)
+             VALUES (?1, ?2, 'word', 'resilient', '有韧性的', 200, 2.5, 5.0, 3, 0, 100)",
+            [&card_id, &item_id],
+        )
+        .unwrap();
+    }
+
+    let storage = Storage::open(&db_path).unwrap();
+    storage.migrate().unwrap();
+
+    assert_eq!(storage.schema_version().unwrap(), SCHEMA_VERSION);
+    let backup = dir.path().join("english-studio.db.v1.bak");
+    assert!(backup.is_file(), "expected one-time v1 backup at {backup:?}");
+
+    let mats = storage.list_materials().unwrap();
+    assert_eq!(mats.len(), 1);
+    assert_eq!(mats[0].title, "Legacy Article");
+
+    let item = storage
+        .find_item_by_text(english_core::ItemKind::Word, "resilient")
+        .unwrap()
+        .expect("v1 item must survive migration");
+    assert_eq!(item.translation.as_deref(), Some("有韧性的"));
+
+    // Repeated migrate is idempotent and does not fail or overwrite backup.
+    let backup_len = std::fs::metadata(&backup).unwrap().len();
+    storage.migrate().unwrap();
+    assert_eq!(std::fs::metadata(&backup).unwrap().len(), backup_len);
+}
+
+#[test]
+fn seeding_is_idempotent_preserves_progress_and_exports_v2_json() {
+    let (_dir, storage) = setup_seeded();
+    let initial_lex_count = storage.count_lexicon_entries().unwrap();
+    assert!(initial_lex_count >= 350);
+
+    let units = storage.list_curriculum_units(None, None).unwrap();
+    let first_unit = &units[0];
+    storage
+        .upsert_unit_progress(&UnitProgress {
+            unit_id: first_unit.id.clone(),
+            stage: UnitStage::Completed,
+            best_score: Some(92),
+            last_step_idx: 5,
+            completed_at: Some(2_000),
+            updated_at: 2_000,
+        })
+        .unwrap();
+
+    // Seed again: 0 new rows, existing progress untouched.
+    let second = storage.seed_builtin_assets(3_000).unwrap();
+    assert_eq!(second.lexicon_inserted, 0);
+    assert_eq!(second.wordbooks_inserted, 0);
+    assert_eq!(second.wordbook_words_inserted, 0);
+    assert_eq!(second.units_inserted, 0);
+    assert_eq!(storage.count_lexicon_entries().unwrap(), initial_lex_count);
+
+    let progress = storage
+        .get_unit_progress(&first_unit.id)
+        .unwrap()
+        .expect("progress must remain after re-seeding");
+    assert_eq!(progress.stage, UnitStage::Completed);
+    assert_eq!(progress.best_score, Some(92));
+
+    let profile = LearnerProfile {
+        goals: vec![LearnerGoal::Daily, LearnerGoal::Career],
+        cefr_level: CefrLevel::B1,
+        daily_minutes: 25,
+        active_wordbook_id: Some("b1-oxford".to_owned()),
+        daily_new_words: 20,
+        placement_vocab_est: Some(3100),
+        onboarding_completed: true,
+        tts_mode: TtsMode::Local,
+        tts_voice: Some("Microsoft David".to_owned()),
+        tts_rate: 1.0,
+        external_ecdict_path: None,
+        updated_at: 4_000,
+    };
+    storage.upsert_learner_profile(&profile).unwrap();
+
+    let json = storage.export_all_json(5_000).unwrap();
+    assert!(!json.contains("api_key"), "export must never contain secrets");
+    let decoded: DatabaseExport = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded.schema_version, SCHEMA_VERSION);
+    assert_eq!(decoded.exported_at_ms, 5_000);
+    assert_eq!(decoded.learner_profile, Some(profile));
+    assert_eq!(decoded.lexicon_entries.len(), initial_lex_count);
+    assert_eq!(decoded.wordbooks.len(), 6);
+    assert!(!decoded.wordbook_words.is_empty());
+    assert_eq!(decoded.curriculum_units.len(), units.len());
+    assert_eq!(decoded.unit_progress.len(), 1);
+}
+
+#[test]
+fn profile_word_states_wordbooks_and_ensure_word_card_crud() {
+    let (_dir, storage) = setup_seeded();
+    assert!(storage.get_learner_profile().unwrap().is_none());
+
+    let mut profile = LearnerProfile::default();
+    profile.onboarding_completed = true;
+    profile.cefr_level = CefrLevel::B1;
+    profile.updated_at = 100;
+    storage.upsert_learner_profile(&profile).unwrap();
+    assert_eq!(
+        storage.get_learner_profile().unwrap().unwrap().cefr_level,
+        CefrLevel::B1
+    );
+
+    // Exact + lemmatized lookup.
+    assert!(storage.lookup_lexicon_exact("study").unwrap().is_some());
+    assert!(storage.lookup_lexicon_exact("studies").unwrap().is_none());
+    let from_inflected = storage
+        .lookup_lexicon("Studies")
+        .unwrap()
+        .expect("lemmatized lookup should find study");
+    assert_eq!(from_inflected.lemma, "study");
+    assert!(storage.lookup_lexicon("nonexistentxyzword").unwrap().is_none());
+
+    // Word state upsert, familiarity update, filter, and batch map.
+    storage
+        .upsert_word_state(&UserWordState {
+            lemma: "anchor".to_owned(),
+            surface_sample: Some("anchored".to_owned()),
+            state: WordFamiliarity::Learning,
+            seen_count: 1,
+            lookup_count: 1,
+            updated_at: 200,
+        })
+        .unwrap();
+    let updated = storage
+        .set_word_familiarity(
+            "anchor",
+            None,
+            WordFamiliarity::Known,
+            true,
+            true,
+            300,
+        )
+        .unwrap();
+    assert_eq!(updated.state, WordFamiliarity::Known);
+    assert_eq!(updated.seen_count, 2);
+    assert_eq!(updated.lookup_count, 2);
+    assert_eq!(updated.surface_sample.as_deref(), Some("anchored"));
+
+    assert_eq!(
+        storage
+            .list_word_states(Some(WordFamiliarity::Known))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        storage
+            .list_word_states(Some(WordFamiliarity::Learning))
+            .unwrap()
+            .len(),
+        0
+    );
+    let map = storage
+        .word_states_map(&["anchor".to_owned(), "missing".to_owned()])
+        .unwrap();
+    assert_eq!(map.len(), 1);
+    assert_eq!(map["anchor"].state, WordFamiliarity::Known);
+
+    // Wordbooks listing, enrollment, daily new words, and progress.
+    let wbs = storage.list_wordbooks().unwrap();
+    assert_eq!(wbs.len(), 6);
+    let wb = storage.get_wordbook_by_slug("a1-survival").unwrap().unwrap();
+    storage.enroll_wordbook(&wb.slug, 400).unwrap();
+    assert_eq!(
+        storage
+            .get_learner_profile()
+            .unwrap()
+            .unwrap()
+            .active_wordbook_id
+            .as_deref(),
+        Some("a1-survival")
+    );
+    assert!(matches!(
+        storage.enroll_wordbook("missing-book", 400),
+        Err(StorageError::NotFound { .. })
+    ));
+
+    let before = storage.wordbook_progress(&wb.id).unwrap();
+    let batch = storage.wordbook_next_new_words(&wb.id, 3).unwrap();
+    assert_eq!(batch.len(), 3);
+    storage
+        .set_word_familiarity(
+            &batch[0].lemma,
+            Some(&batch[0].lemma),
+            WordFamiliarity::Known,
+            true,
+            false,
+            500,
+        )
+        .unwrap();
+    storage
+        .set_word_familiarity(
+            &batch[1].lemma,
+            Some(&batch[1].lemma),
+            WordFamiliarity::Learning,
+            true,
+            true,
+            501,
+        )
+        .unwrap();
+    let after = storage.wordbook_progress(&wb.id).unwrap();
+    assert_eq!(after.known, before.known + 1);
+    assert_eq!(after.learning, before.learning + 1);
+    assert_eq!(after.remaining, before.remaining - 2);
+    let next_batch = storage.wordbook_next_new_words(&wb.id, 3).unwrap();
+    assert!(!next_batch.iter().any(|e| e.lemma == batch[0].lemma));
+    assert!(!next_batch.iter().any(|e| e.lemma == batch[1].lemma));
+
+    // Deduplicated FSRS word card creation.
+    let (item1, card1, created1) = storage
+        .ensure_word_card("study", "学习；研究", Some("I study daily."), Some("a1"), 600)
+        .unwrap();
+    let (item2, card2, created2) = storage
+        .ensure_word_card("STUDY", "学习", None, None, 700)
+        .unwrap();
+    assert!(created1);
+    assert!(!created2);
+    assert_eq!(item1.id, item2.id);
+    assert_eq!(card1.id, card2.id);
+}
+
+#[test]
+fn curriculum_units_progress_and_dialogue_persistence() {
+    let (_dir, storage) = setup_seeded();
+    let b1_units = storage
+        .list_curriculum_units(Some(CefrLevel::B1), None)
+        .unwrap();
+    assert!(!b1_units.is_empty());
+    assert!(b1_units.iter().all(|u| u.cefr == CefrLevel::B1));
+
+    let career_units = storage
+        .list_curriculum_units(None, Some("career"))
+        .unwrap();
+    assert!(!career_units.is_empty());
+    assert!(career_units.iter().all(|u| u.goal_tag == "career"));
+
+    let custom_unit = CurriculumUnit {
+        id: "ai-custom-standup".to_owned(),
+        slug: "ai-custom-standup".to_owned(),
+        title: "Daily Standup Blocker".to_owned(),
+        cefr: CefrLevel::B2,
+        goal_tag: "career".to_owned(),
+        ord: 99,
+        est_minutes: 10,
+        origin: UnitOrigin::AiGenerated,
+        summary: "Explain a backend latency blocker concisely.".to_owned(),
+        payload: UnitPayload {
+            lines: vec![],
+            key_vocab: vec![],
+            exercises: vec![],
+            speaking_prompts: vec![],
+        },
+        created_at: 1000,
+    };
+    storage.insert_curriculum_unit(&custom_unit).unwrap();
+    let loaded = storage
+        .get_curriculum_unit("ai-custom-standup")
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.origin, UnitOrigin::AiGenerated);
+
+    // best_score keeps max; completed_at is preserved on later updates.
+    storage
+        .upsert_unit_progress(&UnitProgress {
+            unit_id: custom_unit.id.clone(),
+            stage: UnitStage::Completed,
+            best_score: Some(88),
+            last_step_idx: 5,
+            completed_at: Some(2_000),
+            updated_at: 2_000,
+        })
+        .unwrap();
+    storage
+        .upsert_unit_progress(&UnitProgress {
+            unit_id: custom_unit.id.clone(),
+            stage: UnitStage::Completed,
+            best_score: Some(74),
+            last_step_idx: 5,
+            completed_at: Some(3_000),
+            updated_at: 3_000,
+        })
+        .unwrap();
+    let list_prog = storage.list_unit_progress().unwrap();
+    assert_eq!(list_prog.len(), 1);
+    assert_eq!(list_prog[0].best_score, Some(88));
+    assert_eq!(list_prog[0].completed_at, Some(2_000));
+    assert_eq!(list_prog[0].updated_at, 3_000);
+
+    // Dialogue sessions and turns.
+    let session = DialogueSession {
+        id: Uuid::new_v4(),
+        scenario_id: "coffee-shop-order".to_owned(),
+        scenario_title: "Ordering Coffee".to_owned(),
+        cefr: CefrLevel::A2,
+        mode: DialogueMode::AiRoleplay,
+        created_at: 1_000,
+        updated_at: 1_000,
+    };
+    storage.insert_dialogue_session(&session).unwrap();
+    let turn0 = DialogueTurn {
+        id: Uuid::new_v4(),
+        session_id: session.id,
+        turn_idx: 0,
+        role: DialogueRole::Assistant,
+        text: "Hi, what can I get for you today?".to_owned(),
+        translation: Some("你好，今天想喝点什么？".to_owned()),
+        natural_rewrite: None,
+        issues_json: None,
+        hints_json: None,
+        audio_path: None,
+        created_at: 1_100,
+    };
+    let turn1 = DialogueTurn {
+        id: Uuid::new_v4(),
+        session_id: session.id,
+        turn_idx: 1,
+        role: DialogueRole::User,
+        text: "I want one oat latte please.".to_owned(),
+        translation: None,
+        natural_rewrite: Some("Could I get an oat latte, please?".to_owned()),
+        issues_json: Some("[]".to_owned()),
+        hints_json: Some("[\"hot or iced?\"]".to_owned()),
+        audio_path: None,
+        created_at: 1_500,
+    };
+    storage.insert_dialogue_turn(&turn1).unwrap();
+    storage.insert_dialogue_turn(&turn0).unwrap();
+
+    let turns = storage.dialogue_turns(session.id).unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].turn_idx, 0);
+    assert_eq!(turns[1].turn_idx, 1);
+    let sessions = storage.list_dialogue_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].updated_at, 1_100);
+}
+
+#[test]
+fn external_ecdict_attachment_validation_fallback_and_detach() {
+    let (dir, mut storage) = setup_seeded();
+
+    // Missing file rejected.
+    assert!(matches!(
+        storage.attach_external_ecdict(&dir.path().join("nope.sqlite")),
+        Err(StorageError::InvalidExternalDict(_))
+    ));
+    assert!(!storage.has_external_ecdict());
+
+    // Invalid schema rejected.
+    let bad_path = dir.path().join("bad.sqlite");
+    {
+        let conn = Connection::open(&bad_path).unwrap();
+        conn.execute("CREATE TABLE other (id INTEGER)", []).unwrap();
+    }
+    assert!(matches!(
+        storage.attach_external_ecdict(&bad_path),
+        Err(StorageError::InvalidExternalDict(_))
+    ));
+    assert!(!storage.has_external_ecdict());
+
+    // Valid mock stardict DB.
+    let dict_path = dir.path().join("ecdict.sqlite");
+    {
+        let conn = Connection::open(&dict_path).unwrap();
+        conn.execute(
+            "CREATE TABLE stardict (
+                word TEXT PRIMARY KEY,
+                phonetic TEXT,
+                definition TEXT,
+                translation TEXT,
+                pos TEXT,
+                frq INTEGER
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stardict (word, phonetic, definition, translation, pos, frq)
+             VALUES ('serendipity', 'ˌserənˈdɪpəti', 'happy chance discovery', 'n. 意外发现珍奇事物的本领', 'n', 28000)",
+            [],
+        )
+        .unwrap();
+    }
+
+    assert!(storage.lookup_lexicon("serendipity").unwrap().is_none());
+    storage.attach_external_ecdict(&dict_path).unwrap();
+    assert!(storage.has_external_ecdict());
+
+    let entry = storage
+        .lookup_lexicon("Serendipity")
+        .unwrap()
+        .expect("external stardict fallback should resolve word");
+    assert_eq!(entry.lemma, "serendipity");
+    assert_eq!(entry.phonetic.as_deref(), Some("ˌserənˈdɪpəti"));
+    assert_eq!(entry.zh_meaning, "n. 意外发现珍奇事物的本领");
+    assert_eq!(entry.freq_rank, Some(28000));
+
+    // Re-attaching an invalid DB keeps the working attachment intact.
+    assert!(storage.attach_external_ecdict(&bad_path).is_err());
+    assert!(storage.has_external_ecdict());
+
+    // Detach cleanly falls back to bundled-only lookup.
+    storage.detach_external_ecdict();
+    assert!(!storage.has_external_ecdict());
+    assert!(storage.lookup_lexicon("serendipity").unwrap().is_none());
+    assert!(storage.lookup_lexicon("study").unwrap().is_some());
+}

@@ -1,0 +1,3191 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use antd_rune::desktop::DesktopLocale;
+use antd_rune::prelude::*;
+use chrono::Utc;
+use english_ai::{
+    AiClient, AiConfig, AiConfigSources, SentenceAnalysis, SpeakingFeedback, WordExplanation,
+};
+use english_audio::{HybridAudioPlayer, TtsEngine};
+use english_core::{
+    Card, CardType, CefrLevel, CurriculumUnit, DailyPlan, DailyPlanInput, DialogueSession,
+    DictationDiff, Item, ItemKind, LearnerProfile, LexiconEntry, ListeningCardFront, Material,
+    MaterialSourceType, Mistake, MistakeSource, PlacementQuestion, Review, RoleplayScenario,
+    Segment, SpeakingSession, StudyStats, UnitProgress, UserWordState, WordFamiliarity, Wordbook,
+    build_daily_plan, compare_dictation, compute_study_stats, infer_card_type, parse_subtitles,
+    schedule, utc_date_from_ms, utc_day_start_ms, DEFAULT_DESIRED_RETENTION,
+};
+use english_storage::{Storage, WordbookProgress, seeds};
+use rune::{FakeMicrophone, TextEdit, Tx, Waker};
+use uuid::Uuid;
+
+use crate::events::{AppEvent, AppSnapshot, AsyncStatus, ErrorScope};
+use crate::paths::{AppPaths, wav_duration_ms};
+use crate::state_v2::{
+    GradedListeningState, GuidedSessionState, OnboardingState, RoleplayState, SettingsDraft,
+    TtsRuntimeState, WordLookupState,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PracticeTab {
+    Wordbook,
+    GradedReader,
+    Listening,
+    Speaking,
+    MyMaterials,
+}
+
+impl PracticeTab {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Wordbook => "wordbook",
+            Self::GradedReader => "graded_reader",
+            Self::Listening => "listening",
+            Self::Speaking => "speaking",
+            Self::MyMaterials => "my_materials",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryTab {
+    WordStates,
+    SavedItems,
+    Mistakes,
+}
+
+impl LibraryTab {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::WordStates => "word_states",
+            Self::SavedItems => "saved_items",
+            Self::Mistakes => "mistakes",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrowthTab {
+    Overview,
+    Settings,
+}
+
+impl GrowthTab {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Settings => "settings",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MyMaterialsTab {
+    Reader,
+    Listening,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavRoute {
+    Onboarding,
+    Learn,
+    GuidedSession,
+    Practice(PracticeTab),
+    Library,
+    GrowthSettings,
+    ReviewQueue,
+}
+
+impl NavRoute {
+    pub const fn menu_key(self) -> &'static str {
+        match self {
+            Self::Learn | Self::Onboarding | Self::GuidedSession | Self::ReviewQueue => "learn",
+            Self::Practice(_) => "practice",
+            Self::Library => "library",
+            Self::GrowthSettings => "growth",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Onboarding => "学习画像引导",
+            Self::Learn => "学习",
+            Self::GuidedSession => "今日引导课",
+            Self::Practice(PracticeTab::Wordbook) => "背词书",
+            Self::Practice(PracticeTab::GradedReader) => "分级精读",
+            Self::Practice(PracticeTab::Listening) => "阶梯精听",
+            Self::Practice(PracticeTab::Speaking) => "情景口语",
+            Self::Practice(PracticeTab::MyMaterials) => "我的素材",
+            Self::Library => "词库与错题",
+            Self::GrowthSettings => "成长与设置",
+            Self::ReviewQueue => "复习队列",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum AiExplainResult {
+    Word {
+        word: String,
+        context: String,
+        data: WordExplanation,
+    },
+    Sentence {
+        sentence: String,
+        data: SentenceAnalysis,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SegmentPracticeStatus {
+    Unpracticed,
+    Passed,
+    Failed(DictationDiff),
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingAiRetry {
+    pub is_word: bool,
+    pub text: String,
+    pub context: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingSpeakingRetry {
+    pub item_id: Option<Uuid>,
+    pub target_text: String,
+    pub audio_path: PathBuf,
+    pub existing_transcript: Option<String>,
+}
+
+pub struct AppState {
+    // Core §8 fields (audio upgraded to HybridAudioPlayer for v2 offline+cached TTS)
+    pub storage: Arc<Mutex<Storage>>,
+    pub ai: Arc<AiClient>,
+    pub hybrid_audio: Arc<Mutex<HybridAudioPlayer>>,
+    pub plan: DailyPlan,
+    pub current_review: Option<Card>,
+
+    // Async / host / UI infrastructure
+    pub runtime: Arc<tokio::runtime::Runtime>,
+    pub paths: AppPaths,
+    pub event_tx: mpsc::Sender<AppEvent>,
+    event_rx: mpsc::Receiver<AppEvent>,
+    pub waker: Option<Waker>,
+    pub host: Rc<dyn DesktopHost>,
+    native_host: Option<Rc<RuneNativeHost<AppState>>>,
+    pub store: WidgetStore,
+    pub locale: AntLocale,
+    pub messages: MessageState,
+    pub notifications: NotificationState,
+    pub seeded_once: Arc<AtomicBool>,
+
+    // AI config & sources (never stored in SQLite)
+    pub ai_config: AiConfig,
+    pub ai_config_sources: AiConfigSources,
+
+    // Navigation & shell state
+    pub route: NavRoute,
+    pub library_tab: LibraryTab,
+    pub growth_tab: GrowthTab,
+    pub my_materials_tab: MyMaterialsTab,
+    pub ai_draft_open: bool,
+    pub reader_import_open: bool,
+    pub listening_import_open: bool,
+    pub speaking_source_open: bool,
+    pub speaking_seed_attempted: bool,
+    pub last_error: Option<(ErrorScope, String, bool)>,
+    pub loading_hint: Option<String>,
+
+    // v2 profile & onboarding
+    pub profile: LearnerProfile,
+    pub onboarding_completed: bool,
+    pub v1_upgrade_banner: bool,
+    pub initial_route_resolved: bool,
+    pub onboarding: OnboardingState,
+
+    // v2 bundled read-only seeds & cached snapshots
+    pub placement_bank: Vec<PlacementQuestion>,
+    pub builtin_lexicon: Vec<LexiconEntry>,
+    pub roleplay_scenarios: Vec<RoleplayScenario>,
+    pub wordbooks: Vec<Wordbook>,
+    pub active_wordbook_progress: Option<WordbookProgress>,
+    pub active_wordbook_batch: Vec<LexiconEntry>,
+    pub curriculum_units: Vec<CurriculumUnit>,
+    pub unit_progress: HashMap<String, UnitProgress>,
+    pub word_states: HashMap<String, UserWordState>,
+    pub dialogue_sessions: Vec<DialogueSession>,
+    pub ecdict_attached: bool,
+    pub lexicon_count: usize,
+
+    // v2 Learn roadmap & AI custom lesson generator
+    pub roadmap_cefr_filter: Option<CefrLevel>,
+    pub custom_unit_prompt_edit: TextEdit,
+    pub custom_unit_status: AsyncStatus<CurriculumUnit>,
+
+    // v2 Guided 15-min session
+    pub guided: Option<GuidedSessionState>,
+
+    // v2 Graded Reader (LingQ clickable tokens)
+    pub graded_reader_unit_id: Option<String>,
+    pub graded_reader_show_translation: bool,
+    pub reader_lookup_popover: Option<WordLookupState>,
+
+    // v2 Graded Listening & Roleplay
+    pub graded_listening: GradedListeningState,
+    pub roleplay: RoleplayState,
+
+    // v2 Library & Mistakes filters
+    pub word_state_filter: Option<WordFamiliarity>,
+    pub word_state_search_edit: TextEdit,
+    pub show_resolved_mistakes: bool,
+
+    // v2 Settings draft & TTS runtime
+    pub settings_draft: SettingsDraft,
+    pub tts_state: TtsRuntimeState,
+
+    // Cached v1 snapshots (populated asynchronously via spawn_blocking)
+    pub materials: Vec<Material>,
+    pub items: Vec<Item>,
+    pub cards: Vec<Card>,
+    pub card_counts_by_item: HashMap<Uuid, usize>,
+    pub reviews: Vec<Review>,
+    pub mistakes: Vec<Mistake>,
+    pub speaking_sessions: Vec<SpeakingSession>,
+    pub segments_by_material: HashMap<Uuid, Vec<Segment>>,
+    pub stats: StudyStats,
+
+    // Reader / Materials state
+    pub material_title_edit: TextEdit,
+    pub material_paste_edit: TextEdit,
+    pub active_material_id: Option<Uuid>,
+    pub selected_text: String,
+    pub selected_context: String,
+    pub selection_popover_open: bool,
+
+    // AI explanation & editable card draft (edit-before-save; never auto-writes)
+    pub ai_status: AsyncStatus<AiExplainResult>,
+    pub pending_ai_retry: Option<PendingAiRetry>,
+    pub draft_front_edit: TextEdit,
+    pub draft_back_edit: TextEdit,
+    pub draft_translation_edit: TextEdit,
+    pub draft_note_edit: TextEdit,
+    pub draft_card_type: CardType,
+    pub draft_source_material_id: Option<Uuid>,
+
+    // Review Queue state
+    pub review_queue: Vec<Card>,
+    pub review_answer_shown: bool,
+    pub review_session_done: usize,
+    pub review_dictation_edit: TextEdit,
+    pub review_dictation_diff: Option<DictationDiff>,
+
+    // Vocabulary Library state
+    pub vocab_kind_filter: Option<ItemKind>,
+    pub vocab_tag_edit: TextEdit,
+    pub selected_vocab_item_id: Option<Uuid>,
+    pub vocab_translation_edit: TextEdit,
+    pub vocab_note_edit: TextEdit,
+    pub vocab_manual_card_type: CardType,
+
+    // Listening state
+    pub listening_material_id: Option<Uuid>,
+    pub listening_segments: Vec<Segment>,
+    pub listening_active_segment_id: Option<Uuid>,
+    pub listening_dictating_segment_id: Option<Uuid>,
+    pub listening_dictation_edit: TextEdit,
+    pub listening_segment_status: HashMap<Uuid, SegmentPracticeStatus>,
+    pub listening_loop: bool,
+    pub listening_rate: f32,
+    pub listening_position_ms: u64,
+    pub listening_duration_ms: u64,
+    pub listening_is_playing: bool,
+    pub listening_import_title_edit: TextEdit,
+    pub listening_import_audio_path: Option<PathBuf>,
+    pub listening_import_sub_path: Option<PathBuf>,
+
+    // Speaking shadowing & mistake feedback state
+    pub speaking_selected_item_id: Option<Uuid>,
+    pub speaking_selected_segment_id: Option<Uuid>,
+    pub speaking_target_text: String,
+    pub speaking_custom_prompt_edit: TextEdit,
+    pub speaking_is_recording: bool,
+    pub speaking_recording_elapsed_ms: u64,
+    pub speaking_last_audio_path: Option<PathBuf>,
+    pub speaking_transcript: Option<String>,
+    pub speaking_status: AsyncStatus<SpeakingFeedback>,
+    pub speaking_create_card_with_mistakes: bool,
+    pub pending_speaking_retry: Option<PendingSpeakingRetry>,
+
+    // Review queue speaking card recording state
+    pub review_is_recording: bool,
+    pub review_recording_elapsed_ms: u64,
+    pub review_last_recording_path: Option<PathBuf>,
+
+    // JSON export state
+    pub export_status: AsyncStatus<PathBuf>,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        let paths = AppPaths::default_app_dirs();
+        let (ai_config, ai_config_sources) = AiConfig::load_with_sources(Some(&paths.config_path));
+        let native_host = Rc::new(RuneNativeHost::<AppState>::new());
+        let host: Rc<dyn DesktopHost> = native_host.clone();
+        Self::build(paths, ai_config, ai_config_sources, host, Some(native_host))
+    }
+
+    pub fn new_with_paths(
+        paths: AppPaths,
+        ai_config: AiConfig,
+        host: Rc<dyn DesktopHost>,
+    ) -> Self {
+        let (_, sources) = AiConfig::load_with_sources(Some(&paths.config_path));
+        Self::build(paths, ai_config, sources, host, None)
+    }
+
+    pub fn new_with_paths_and_sources(
+        paths: AppPaths,
+        ai_config: AiConfig,
+        ai_config_sources: AiConfigSources,
+        host: Rc<dyn DesktopHost>,
+    ) -> Self {
+        Self::build(paths, ai_config, ai_config_sources, host, None)
+    }
+
+    pub fn set_tts_engine(&mut self, tts: TtsEngine) {
+        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+            *hybrid.tts_mut() = tts;
+        }
+    }
+
+    fn build(
+        paths: AppPaths,
+        ai_config: AiConfig,
+        ai_config_sources: AiConfigSources,
+        host: Rc<dyn DesktopHost>,
+        native_host: Option<Rc<RuneNativeHost<AppState>>>,
+    ) -> Self {
+        let _ = paths.ensure_dirs();
+        let storage = Storage::open(&paths.db_path).expect("failed to open sqlite database");
+        storage.migrate().expect("failed to migrate sqlite schema");
+        let ai = AiClient::from_config(ai_config.clone()).expect("failed to initialize AI client");
+        let settings_draft = SettingsDraft::from_config(&ai_config);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("failed to create tokio runtime");
+        let (event_tx, event_rx) = mpsc::channel();
+        let now_ms = now_utc_ms();
+        let placement_bank = seeds::load_builtin_placement_bank().unwrap_or_default();
+        let builtin_lexicon = seeds::load_builtin_lexicon().unwrap_or_default();
+        let roleplay_scenarios = seeds::load_builtin_scenarios().unwrap_or_default();
+        let default_profile = LearnerProfile::default();
+
+        Self {
+            storage: Arc::new(Mutex::new(storage)),
+            ai: Arc::new(ai),
+            hybrid_audio: Arc::new(Mutex::new(HybridAudioPlayer::new())),
+            plan: DailyPlan {
+                due_cards: Vec::new(),
+                new_cards: Vec::new(),
+                listening_segments: Vec::new(),
+                speaking_prompts: Vec::new(),
+            },
+            current_review: None,
+            runtime: Arc::new(runtime),
+            paths,
+            event_tx,
+            event_rx,
+            waker: None,
+            host,
+            native_host,
+            store: WidgetStore::new(),
+            locale: {
+                let mut dl = DesktopLocale::zh_cn();
+                dl.time_bar.zoom_hint = "点击时间轴跳转".to_owned();
+                dl.time_bar.no_hotspots = String::new();
+                AntLocale::zh_cn().with_ext(dl)
+            },
+            messages: MessageState::default().with_max_count(3),
+            notifications: NotificationState::default(),
+            seeded_once: Arc::new(AtomicBool::new(false)),
+            ai_config,
+            ai_config_sources,
+            route: NavRoute::Learn,
+            library_tab: LibraryTab::WordStates,
+            growth_tab: GrowthTab::Overview,
+            my_materials_tab: MyMaterialsTab::Reader,
+            ai_draft_open: false,
+            reader_import_open: false,
+            listening_import_open: false,
+            speaking_source_open: false,
+            speaking_seed_attempted: false,
+            last_error: None,
+            loading_hint: None,
+            profile: default_profile,
+            onboarding_completed: false,
+            v1_upgrade_banner: false,
+            initial_route_resolved: false,
+            onboarding: OnboardingState::default(),
+            placement_bank,
+            builtin_lexicon,
+            roleplay_scenarios,
+            wordbooks: Vec::new(),
+            active_wordbook_progress: None,
+            active_wordbook_batch: Vec::new(),
+            curriculum_units: Vec::new(),
+            unit_progress: HashMap::new(),
+            word_states: HashMap::new(),
+            dialogue_sessions: Vec::new(),
+            ecdict_attached: false,
+            lexicon_count: 0,
+            roadmap_cefr_filter: None,
+            custom_unit_prompt_edit: TextEdit::default(),
+            custom_unit_status: AsyncStatus::Idle,
+            guided: None,
+            graded_reader_unit_id: None,
+            graded_reader_show_translation: true,
+            reader_lookup_popover: None,
+            graded_listening: GradedListeningState::default(),
+            roleplay: RoleplayState::default(),
+            word_state_filter: None,
+            word_state_search_edit: TextEdit::default(),
+            show_resolved_mistakes: false,
+            settings_draft,
+            tts_state: TtsRuntimeState::default(),
+            materials: Vec::new(),
+            items: Vec::new(),
+            cards: Vec::new(),
+            card_counts_by_item: HashMap::new(),
+            reviews: Vec::new(),
+            mistakes: Vec::new(),
+            speaking_sessions: Vec::new(),
+            segments_by_material: HashMap::new(),
+            stats: compute_study_stats(now_ms, &[], &[], &[], &[], &HashMap::new()),
+            material_title_edit: TextEdit::default(),
+            material_paste_edit: TextEdit::default(),
+            active_material_id: None,
+            selected_text: String::new(),
+            selected_context: String::new(),
+            selection_popover_open: false,
+            ai_status: AsyncStatus::Idle,
+            pending_ai_retry: None,
+            draft_front_edit: TextEdit::default(),
+            draft_back_edit: TextEdit::default(),
+            draft_translation_edit: TextEdit::default(),
+            draft_note_edit: TextEdit::default(),
+            draft_card_type: CardType::Word,
+            draft_source_material_id: None,
+            review_queue: Vec::new(),
+            review_answer_shown: false,
+            review_session_done: 0,
+            review_dictation_edit: TextEdit::default(),
+            review_dictation_diff: None,
+            vocab_kind_filter: None,
+            vocab_tag_edit: TextEdit::default(),
+            selected_vocab_item_id: None,
+            vocab_translation_edit: TextEdit::default(),
+            vocab_note_edit: TextEdit::default(),
+            vocab_manual_card_type: CardType::Word,
+            listening_material_id: None,
+            listening_segments: Vec::new(),
+            listening_active_segment_id: None,
+            listening_dictating_segment_id: None,
+            listening_dictation_edit: TextEdit::default(),
+            listening_segment_status: HashMap::new(),
+            listening_loop: false,
+            listening_rate: 1.0,
+            listening_position_ms: 0,
+            listening_duration_ms: 0,
+            listening_is_playing: false,
+            listening_import_title_edit: TextEdit::default(),
+            listening_import_audio_path: None,
+            listening_import_sub_path: None,
+            speaking_selected_item_id: None,
+            speaking_selected_segment_id: None,
+            speaking_target_text: String::new(),
+            speaking_custom_prompt_edit: TextEdit::default(),
+            speaking_is_recording: false,
+            speaking_recording_elapsed_ms: 0,
+            speaking_last_audio_path: None,
+            speaking_transcript: None,
+            speaking_status: AsyncStatus::Idle,
+            speaking_create_card_with_mistakes: false,
+            pending_speaking_retry: None,
+            review_is_recording: false,
+            review_recording_elapsed_ms: 0,
+            review_last_recording_path: None,
+            export_status: AsyncStatus::Idle,
+        }
+    }
+
+    pub fn theme(&self) -> AntTheme {
+        ConfigProvider::new()
+            .primary(hex(0x3B5BDB))
+            .density(DensityProfile::Standard)
+            .border_radius(10.0)
+            .components(|c| {
+                c.card_padding_lg = Some(24.0);
+                c.menu_item_height = Some(42.0);
+                c.table_header_bg = Some(hex(0xF8F9FC));
+            })
+            .resolve()
+    }
+
+    pub fn on_setup(&mut self, waker: Waker) {
+        self.waker = Some(waker.clone());
+        if let Some(nh) = &self.native_host {
+            nh.set_waker(waker.clone());
+        }
+        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+            hybrid.audio_mut().set_waker(waker);
+        }
+        self.refresh_all();
+    }
+
+    pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut dirty = false;
+        while let Ok(ev) = self.event_rx.try_recv() {
+            self.apply_event(ev);
+            dirty = true;
+        }
+
+        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+            let (audio_changed, tts_update) = hybrid.tick();
+            if audio_changed {
+                dirty = true;
+            }
+            if !tts_update.events.is_empty()
+                || tts_update.active_line_idx != self.tts_state.active_line_idx
+                || tts_update.active_word != self.tts_state.active_word
+            {
+                self.tts_state.active_line_idx = tts_update.active_line_idx;
+                self.tts_state.active_word = tts_update.active_word;
+                self.tts_state.active_sentence = tts_update.active_sentence;
+                if let Some(err) = tts_update.failed_message {
+                    self.tts_state.notice = Some(format!("语音播报异常：{err}"));
+                }
+                dirty = true;
+            }
+            let tts_active = hybrid.tts().is_active();
+            let audio = hybrid.audio();
+            let pos = audio.position_ms();
+            let dur = audio.duration_ms();
+            let playing = audio.is_playing();
+            let recording = audio.is_recording();
+            let elapsed = audio.recording_elapsed_ms();
+            if pos != self.listening_position_ms
+                || dur != self.listening_duration_ms
+                || playing != self.listening_is_playing
+            {
+                self.listening_position_ms = pos;
+                self.listening_duration_ms = dur;
+                self.listening_is_playing = playing;
+                dirty = true;
+            }
+            if self.route == NavRoute::ReviewQueue {
+                if recording != self.review_is_recording
+                    || elapsed != self.review_recording_elapsed_ms
+                {
+                    self.review_is_recording = recording;
+                    self.review_recording_elapsed_ms = elapsed;
+                    dirty = true;
+                }
+            } else if recording != self.speaking_is_recording
+                || elapsed != self.speaking_recording_elapsed_ms
+            {
+                self.speaking_is_recording = recording;
+                self.speaking_recording_elapsed_ms = elapsed;
+                dirty = true;
+            }
+            if playing || recording || tts_active {
+                tx.wake_after(Duration::from_millis(50));
+            }
+        }
+
+        dirty |= self.messages.tick(now, tx);
+        dirty |= self.notifications.tick(now, tx);
+        dirty
+    }
+
+    /// Inserts or updates a keyed toast in-place so rapid actions never stack duplicate banners.
+    pub fn toast_keyed(&mut self, key: &str, kind: NoticeKind, content: impl Into<String>) {
+        let content_str = content.into();
+        if let Some(existing) = self
+            .messages
+            .items
+            .iter_mut()
+            .find(|m| m.key.as_deref() == Some(key))
+        {
+            existing.kind = kind;
+            existing.content = content_str;
+            existing.duration = MessageState::DEFAULT_DURATION_SECS;
+            existing.expires_at = None;
+            return;
+        }
+        self.messages.push(kind, content_str);
+        if let Some(last) = self.messages.items.last_mut() {
+            last.key = Some(key.to_owned());
+        }
+    }
+
+    /// Test helper: drains all currently queued async events without needing a `Tx`.
+    pub fn drain_events(&mut self) -> usize {
+        let mut count = 0;
+        while let Ok(ev) = self.event_rx.try_recv() {
+            self.apply_event(ev);
+            count += 1;
+        }
+        count
+    }
+
+    fn apply_event(&mut self, ev: AppEvent) {
+        match ev {
+            AppEvent::SnapshotLoaded(snap) => {
+                self.loading_hint = None;
+                self.materials = snap.materials;
+                self.items = snap.items;
+                self.cards = snap.cards;
+                self.card_counts_by_item = snap.card_counts_by_item;
+                self.reviews = snap.reviews;
+                self.mistakes = snap.mistakes;
+                self.speaking_sessions = snap.speaking_sessions;
+                self.segments_by_material = snap.segments_by_material;
+                self.plan = snap.plan;
+                self.stats = snap.stats;
+
+                // v2 snapshot fields
+                self.wordbooks = snap.wordbooks;
+                self.active_wordbook_progress = snap.active_wordbook_progress;
+                self.active_wordbook_batch = snap.active_wordbook_batch;
+                self.curriculum_units = snap.curriculum_units;
+                self.unit_progress = snap.unit_progress;
+                self.word_states = snap.word_states;
+                self.dialogue_sessions = snap.dialogue_sessions;
+                self.ecdict_attached = snap.ecdict_attached;
+                self.lexicon_count = snap.lexicon_count;
+                if let Some(note) = snap.ecdict_notice {
+                    self.settings_draft.ecdict_notice = Some((false, note));
+                }
+
+                if let Some(prof) = snap.profile {
+                    self.onboarding_completed = prof.onboarding_completed;
+                    let stage = english_core::StageProfile::for_level(prof.cefr_level);
+                    let level_changed = prof.cefr_level != self.profile.cefr_level;
+                    let voice_changed = prof.tts_voice != self.profile.tts_voice;
+                    if self.roadmap_cefr_filter.is_none() {
+                        self.roadmap_cefr_filter = Some(prof.cefr_level);
+                    }
+                    if !self.initial_route_resolved || level_changed {
+                        self.graded_reader_show_translation = stage.show_translation_default;
+                        self.graded_listening.drill_mode = stage.listening_drill;
+                        self.listening_rate = prof.tts_rate.clamp(0.5, 1.5) as f32;
+                        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+                            hybrid.set_rate(prof.tts_rate.clamp(0.5, 1.5));
+                        }
+                    }
+                    if (!self.initial_route_resolved || voice_changed)
+                        && let Ok(mut hybrid) = self.hybrid_audio.lock()
+                    {
+                        hybrid.tts_mut().set_voice(prof.tts_voice.clone());
+                    }
+                    self.profile = prof;
+                } else {
+                    self.onboarding_completed = false;
+                }
+
+                if !self.initial_route_resolved {
+                    self.initial_route_resolved = true;
+                    if !self.onboarding_completed && self.route == NavRoute::Learn {
+                        self.route = NavRoute::Onboarding;
+                        self.v1_upgrade_banner = snap.has_v1_history;
+                    }
+                }
+
+                if self.graded_reader_unit_id.is_none() {
+                    self.graded_reader_unit_id = self.recommended_unit().map(|u| u.id.clone());
+                }
+                if self.graded_listening.unit_id.is_none() {
+                    self.graded_listening.unit_id = self.recommended_unit().map(|u| u.id.clone());
+                }
+                if self.roleplay.active_scenario_id.is_none()
+                    && let Some(sc) = self
+                        .roleplay_scenarios
+                        .iter()
+                        .find(|sc| sc.cefr == self.profile.cefr_level)
+                        .or_else(|| self.roleplay_scenarios.first())
+                {
+                    self.roleplay.active_scenario_id = Some(sc.id.clone());
+                }
+
+                if self.active_material_id.is_none() {
+                    self.active_material_id = self
+                        .materials
+                        .iter()
+                        .find(|m| m.raw_text.is_some())
+                        .or_else(|| self.materials.first())
+                        .map(|m| m.id);
+                }
+                if let Some(lid) = self.listening_material_id
+                    && let Some(segs) = self.segments_by_material.get(&lid)
+                {
+                    self.listening_segments = segs.clone();
+                }
+                if self.speaking_selected_item_id.is_none()
+                    && self.speaking_target_text.is_empty()
+                    && let Some(first_prompt) = self
+                        .items
+                        .iter()
+                        .find(|i| i.kind == ItemKind::SpeakingPrompt)
+                {
+                    self.speaking_selected_item_id = Some(first_prompt.id);
+                    self.speaking_selected_segment_id = first_prompt.source_segment_id;
+                    self.speaking_target_text = first_prompt.text.clone();
+                }
+                if !self.speaking_seed_attempted
+                    && !self.items.iter().any(|i| i.kind == ItemKind::SpeakingPrompt)
+                {
+                    self.speaking_seed_attempted = true;
+                    self.seed_speaking_prompts();
+                }
+                self.rebuild_review_queue_if_idle();
+            }
+            AppEvent::MaterialCreated(mat) => {
+                self.loading_hint = None;
+                self.active_material_id = Some(mat.id);
+                self.reader_import_open = false;
+                self.materials.insert(0, mat.clone());
+                self.material_title_edit = TextEdit::default();
+                self.material_paste_edit = TextEdit::default();
+                self.messages.success(format!("已创建材料：{}", mat.title));
+                self.refresh_all();
+            }
+            AppEvent::SegmentsLoaded {
+                material_id,
+                segments,
+            } => {
+                self.segments_by_material.insert(material_id, segments.clone());
+                if self.listening_material_id == Some(material_id) {
+                    self.listening_segments = segments;
+                }
+            }
+            AppEvent::AiWordExplained {
+                word,
+                context,
+                result,
+            } => {
+                let meanings = result.meanings.join("；");
+                let note = format!(
+                    "{}{}",
+                    result
+                        .phonetic
+                        .as_deref()
+                        .map(|p| format!("{p}\n"))
+                        .unwrap_or_default(),
+                    if result.collocations.is_empty() {
+                        String::new()
+                    } else {
+                        format!("搭配：{}", result.collocations.join(", "))
+                    }
+                );
+                self.draft_front_edit = TextEdit::new(&word);
+                self.draft_back_edit = TextEdit::new(&meanings);
+                self.draft_translation_edit = TextEdit::new(&meanings);
+                self.draft_note_edit = TextEdit::new(note.trim());
+                self.draft_card_type = CardType::Word;
+                self.ai_status = AsyncStatus::Ready(AiExplainResult::Word {
+                    word,
+                    context,
+                    data: result,
+                });
+                self.ai_draft_open = true;
+            }
+            AppEvent::AiSentenceSplit { sentence, result } => {
+                let trans = result.translation.clone();
+                let clause_summary = result
+                    .clauses
+                    .iter()
+                    .map(|c| format!("[{}] {}", c.role, c.text))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.draft_front_edit = TextEdit::new(&trans);
+                self.draft_back_edit = TextEdit::new(&sentence);
+                self.draft_translation_edit = TextEdit::new(&trans);
+                self.draft_note_edit = TextEdit::new(&clause_summary);
+                self.draft_card_type = CardType::Sentence;
+                self.ai_status = AsyncStatus::Ready(AiExplainResult::Sentence {
+                    sentence,
+                    data: result,
+                });
+                self.ai_draft_open = true;
+            }
+            AppEvent::ItemSaved { item: _, message } => {
+                self.messages.success(message);
+                self.refresh_all();
+            }
+            AppEvent::CardSaved { item: _, card } => {
+                self.ai_draft_open = false;
+                self.messages
+                    .success(format!("已保存词句并生成 {} 卡片", card.card_type));
+                self.refresh_all();
+            }
+            AppEvent::CardRated {
+                card_id,
+                next_due_ms: _,
+            } => {
+                self.review_queue.retain(|c| c.id != card_id);
+                self.review_answer_shown = false;
+                self.review_dictation_edit = TextEdit::default();
+                self.review_dictation_diff = None;
+                self.review_is_recording = false;
+                self.review_recording_elapsed_ms = 0;
+                self.review_last_recording_path = None;
+                self.review_session_done = self.review_session_done.saturating_add(1);
+                self.current_review = self.review_queue.first().cloned();
+                self.refresh_all();
+            }
+            AppEvent::VocabUpdated {
+                item_id,
+                translation,
+                note,
+            } => {
+                if let Some(it) = self.items.iter_mut().find(|i| i.id == item_id) {
+                    it.translation = translation;
+                    it.note = note;
+                }
+                self.messages.success("已更新词句详情");
+            }
+            AppEvent::ListeningImported {
+                material,
+                segments,
+                copied_audio: _,
+            } => {
+                self.loading_hint = None;
+                self.listening_import_open = false;
+                self.listening_material_id = Some(material.id);
+                self.listening_segments = segments.clone();
+                self.segments_by_material.insert(material.id, segments);
+                self.listening_import_title_edit = TextEdit::default();
+                self.listening_import_audio_path = None;
+                self.listening_import_sub_path = None;
+                self.listening_active_segment_id = None;
+                self.listening_dictating_segment_id = None;
+                self.listening_duration_ms = material.duration_ms.unwrap_or(0).max(0) as u64;
+                self.messages
+                    .success(format!("已导入听力材料：{}", material.title));
+                self.refresh_all();
+            }
+            AppEvent::DictationCardCreated {
+                segment_id,
+                card: _,
+                diff,
+            } => {
+                self.listening_segment_status
+                    .insert(segment_id, SegmentPracticeStatus::Failed(diff));
+                self.messages.warning("听写有误，已自动生成 listening 复习卡片");
+                self.refresh_all();
+            }
+            AppEvent::SpeakingPromptsSeeded(count) => {
+                if count > 0 {
+                    self.messages
+                        .success(format!("已加载 {count} 条示例口语话题"));
+                } else {
+                    self.messages.info("示例口语话题已存在");
+                }
+                self.refresh_all();
+            }
+            AppEvent::SpeakingTargetReady(item) => {
+                self.speaking_selected_item_id = Some(item.id);
+                self.speaking_selected_segment_id = item.source_segment_id;
+                self.speaking_target_text = item.text;
+                self.speaking_source_open = false;
+                self.speaking_custom_prompt_edit = TextEdit::default();
+                self.speaking_transcript = None;
+                self.speaking_status = AsyncStatus::Idle;
+                self.pending_speaking_retry = None;
+                self.messages.success("已设置口语目标句");
+                self.refresh_all();
+            }
+            AppEvent::SpeakingTranscribed {
+                audio_path: _,
+                transcript,
+            } => {
+                self.speaking_transcript = Some(transcript.clone());
+                if let Some(pending) = &mut self.pending_speaking_retry {
+                    pending.existing_transcript = Some(transcript);
+                }
+                self.speaking_status =
+                    AsyncStatus::Loading("正在分析口语表达与语法...".to_owned());
+            }
+            AppEvent::SpeakingFeedbackReady { session, feedback } => {
+                self.speaking_selected_item_id = Some(session.item_id);
+                self.speaking_status = AsyncStatus::Ready(feedback);
+                self.messages.success("口语转写与纠错分析完成");
+                self.refresh_all();
+            }
+            AppEvent::MistakesSaved {
+                mistake_count,
+                card_created,
+            } => {
+                let msg = if card_created {
+                    format!("已保存 {mistake_count} 条错误记录并生成 speaking 卡片")
+                } else {
+                    format!("已保存 {mistake_count} 条错误记录到错误本")
+                };
+                self.messages.success(msg);
+                self.refresh_all();
+            }
+            AppEvent::MistakeResolved(_) => {
+                self.messages.success("已标记错误为已解决");
+                self.refresh_all();
+            }
+            AppEvent::DataExported(path) => {
+                self.export_status = AsyncStatus::Ready(path.clone());
+                self.messages
+                    .success(format!("数据已导出至 {}", path.display()));
+            }
+            AppEvent::ProfileSaved {
+                profile,
+                toast,
+                refresh,
+            } => {
+                self.onboarding_completed = profile.onboarding_completed;
+                self.v1_upgrade_banner = false;
+                self.roadmap_cefr_filter = Some(profile.cefr_level);
+                self.profile = profile;
+                if let Some(msg) = toast {
+                    self.toast_keyed("profile-saved", NoticeKind::Success, msg);
+                }
+                if refresh {
+                    self.refresh_all();
+                }
+            }
+            AppEvent::WordbookBatchLoaded {
+                wordbook_id: _,
+                progress,
+                batch,
+            } => {
+                self.active_wordbook_progress = Some(progress);
+                self.active_wordbook_batch = batch;
+            }
+            AppEvent::WordStateUpdated(state) => {
+                self.word_states.insert(state.lemma.clone(), state);
+                if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
+                    let limit = self.profile.daily_new_words.max(1) as usize;
+                    self.load_wordbook_batch(wb_id, limit);
+                }
+            }
+            AppEvent::WordAddedToReview {
+                lemma,
+                created_new,
+                word_state,
+            } => {
+                self.word_states.insert(word_state.lemma.clone(), word_state);
+                if created_new {
+                    self.toast_keyed(
+                        "word-review",
+                        NoticeKind::Success,
+                        format!("已将 \"{lemma}\" 加入 FSRS 复习队列"),
+                    );
+                } else {
+                    self.toast_keyed(
+                        "word-review",
+                        NoticeKind::Info,
+                        format!("\"{lemma}\" 已在复习队列中，未重复创建"),
+                    );
+                }
+                self.refresh_all();
+            }
+            AppEvent::LexiconLookupReady {
+                surface,
+                context,
+                line_idx,
+                tok_idx,
+                entry,
+                state,
+            } => {
+                let lookup = WordLookupState {
+                    surface,
+                    context,
+                    line_idx,
+                    tok_idx,
+                    entry,
+                    state,
+                };
+                if self.route == NavRoute::GuidedSession {
+                    if let Some(gs) = self.guided.as_mut() {
+                        gs.lookup_popover = Some(lookup);
+                    }
+                } else {
+                    self.reader_lookup_popover = Some(lookup);
+                }
+            }
+            AppEvent::UnitProgressSaved(p) => {
+                self.unit_progress.insert(p.unit_id.clone(), p);
+            }
+            AppEvent::CustomUnitGenerated(unit) => {
+                self.custom_unit_status = AsyncStatus::Ready(unit.clone());
+                self.custom_unit_prompt_edit = TextEdit::default();
+                let title = unit.title.clone();
+                self.roadmap_cefr_filter = Some(unit.cefr);
+                self.curriculum_units.push(unit);
+                self.messages.success(format!("已生成 AI 定制课：{title}"));
+            }
+            AppEvent::RoleplaySessionStarted { session, turns } => {
+                self.roleplay.session = Some(session.clone());
+                self.roleplay.turns = turns;
+                self.dialogue_sessions.insert(0, session);
+            }
+            AppEvent::RoleplayReplyReady {
+                session_id,
+                user_turn,
+                assistant_turn,
+                reply,
+            } => {
+                if self.roleplay.session.as_ref().map(|s| s.id) == Some(session_id) {
+                    self.roleplay.turns.push(user_turn);
+                    self.roleplay.turns.push(assistant_turn);
+                }
+                self.roleplay.reply_status = AsyncStatus::Ready(reply);
+            }
+            AppEvent::RoleplayTranscribed { transcript } => {
+                self.roleplay.input_edit = TextEdit::new(&transcript);
+                self.send_roleplay_turn(transcript);
+            }
+            AppEvent::EcdictStatusChanged {
+                attached,
+                path,
+                message,
+            } => {
+                self.ecdict_attached = attached;
+                self.profile.external_ecdict_path = path;
+                self.settings_draft.ecdict_notice = Some((attached, message.clone()));
+                if attached {
+                    self.toast_keyed("ecdict-status", NoticeKind::Success, message);
+                } else {
+                    self.toast_keyed("ecdict-status", NoticeKind::Info, message);
+                }
+            }
+            AppEvent::AiConfigSaved { config, sources } => {
+                self.ai_config = config;
+                self.ai_config_sources = sources;
+                self.toast_keyed(
+                    "ai-config-saved",
+                    NoticeKind::Success,
+                    "已保存 AI 配置至 config.toml",
+                );
+            }
+            AppEvent::AiConnectionTested(res) => {
+                self.settings_draft.test_status = AsyncStatus::Ready(res.clone());
+                self.messages
+                    .success(format!("连接成功：{}（{} ms）", res.model, res.latency_ms));
+            }
+            AppEvent::TtsAudioCached {
+                path,
+                text,
+                line_idx,
+            } => {
+                let rate = f64::from(self.listening_rate).clamp(0.5, 1.5);
+                if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+                    hybrid.set_rate(rate);
+                    let _ = hybrid.play_text_or_cache_with_line(&text, Some(&path), line_idx);
+                    self.listening_is_playing = true;
+                }
+                self.tts_state.active_line_idx = line_idx;
+            }
+            AppEvent::TtsFallbackLocal {
+                text,
+                reason,
+                line_idx,
+            } => {
+                self.tts_state.notice = Some(reason.clone());
+                self.toast_keyed("tts-fallback", NoticeKind::Warning, reason);
+                let rate = f64::from(self.listening_rate).clamp(0.5, 1.5);
+                self.speak_local_now(&text, rate, line_idx);
+            }
+            AppEvent::MistakeQueueReady { cards } => {
+                self.review_queue = cards;
+                self.current_review = self.review_queue.first().cloned();
+                self.review_answer_shown = false;
+                self.review_session_done = 0;
+                self.navigate(NavRoute::ReviewQueue);
+                self.messages.success("已加载未解决错题专项复习队列");
+            }
+            AppEvent::WarmupVoiceTranscribed {
+                card_id,
+                audio_path,
+                transcript,
+            } => {
+                self.apply_warmup_voice_transcript(card_id, audio_path, transcript);
+            }
+            AppEvent::Error {
+                scope,
+                message,
+                retryable,
+            } => {
+                self.loading_hint = None;
+                if scope == ErrorScope::Guided
+                    && let Some(gs) = self.guided.as_mut()
+                    && gs.warmup_voice_status.is_loading()
+                {
+                    gs.warmup_voice_status = AsyncStatus::Error {
+                        message: message.clone(),
+                        retryable,
+                    };
+                }
+                if scope == ErrorScope::Ai {
+                    self.ai_status = AsyncStatus::Error {
+                        message: message.clone(),
+                        retryable,
+                    };
+                    self.custom_unit_status = AsyncStatus::Error {
+                        message: message.clone(),
+                        retryable,
+                    };
+                    if self.route == NavRoute::Practice(PracticeTab::MyMaterials) {
+                        self.ai_draft_open = true;
+                    }
+                } else if scope == ErrorScope::Speaking {
+                    self.speaking_status = AsyncStatus::Error {
+                        message: message.clone(),
+                        retryable,
+                    };
+                } else if scope == ErrorScope::Roleplay {
+                    self.roleplay.reply_status = AsyncStatus::Error {
+                        message: message.clone(),
+                        retryable,
+                    };
+                } else if scope == ErrorScope::Settings {
+                    self.settings_draft.test_status = AsyncStatus::Error {
+                        message: message.clone(),
+                        retryable,
+                    };
+                } else if scope == ErrorScope::Stats {
+                    self.export_status = AsyncStatus::Error {
+                        message: message.clone(),
+                        retryable,
+                    };
+                }
+                self.last_error = Some((scope, message.clone(), retryable));
+                self.messages.error(message);
+            }
+        }
+    }
+
+    pub fn refresh_all(&mut self) {
+        let storage = Arc::clone(&self.storage);
+        let seeded_once = Arc::clone(&self.seeded_once);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+        if !self.initial_route_resolved {
+            self.loading_hint = Some("正在加载数据...".to_owned());
+        }
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> Result<AppSnapshot, String> {
+                let mut st = storage.lock().map_err(|e| e.to_string())?;
+                let now_ms = now_utc_ms();
+
+                if !seeded_once.swap(true, Ordering::SeqCst) {
+                    st.seed_builtin_assets(now_ms).map_err(|e| e.to_string())?;
+                }
+
+                let profile = st.get_learner_profile().map_err(|e| e.to_string())?;
+                let mut ecdict_notice = None;
+                if let Some(ref p) = profile
+                    && let Some(ref dict_path) = p.external_ecdict_path
+                    && !st.has_external_ecdict()
+                    && let Err(e) = st.attach_external_ecdict(Path::new(dict_path))
+                {
+                    ecdict_notice = Some(format!("外接 ECDICT 加载失败（已继续使用内置词典）：{e}"));
+                }
+                let ecdict_attached = st.has_external_ecdict();
+                let lexicon_count = st.count_lexicon_entries().map_err(|e| e.to_string())?;
+
+                let materials = st.list_materials().map_err(|e| e.to_string())?;
+                let items = st.list_items(None, None).map_err(|e| e.to_string())?;
+                let cards = st.list_cards().map_err(|e| e.to_string())?;
+                let reviews = st.list_all_reviews().map_err(|e| e.to_string())?;
+                let mistakes = st.list_mistakes().map_err(|e| e.to_string())?;
+                let speaking_sessions = st.list_speaking_sessions().map_err(|e| e.to_string())?;
+                let has_v1_history = !materials.is_empty()
+                    || !cards.is_empty()
+                    || !reviews.is_empty()
+                    || !mistakes.is_empty()
+                    || items.iter().any(|i| i.kind != ItemKind::SpeakingPrompt);
+
+                let wordbooks = st.list_wordbooks().map_err(|e| e.to_string())?;
+                let active_wb_id = profile
+                    .as_ref()
+                    .and_then(|p| p.active_wordbook_id.clone())
+                    .or_else(|| wordbooks.first().map(|w| w.id.clone()));
+                let daily_new = profile
+                    .as_ref()
+                    .map(|p| p.daily_new_words.max(1) as usize)
+                    .unwrap_or(15);
+                let (active_wordbook_progress, active_wordbook_batch) = match active_wb_id {
+                    Some(wb_id) => (
+                        st.wordbook_progress(&wb_id).ok(),
+                        st.wordbook_next_new_words(&wb_id, daily_new)
+                            .unwrap_or_default(),
+                    ),
+                    None => (None, Vec::new()),
+                };
+
+                let curriculum_units = st
+                    .list_curriculum_units(None, None)
+                    .map_err(|e| e.to_string())?;
+                let unit_progress: HashMap<String, UnitProgress> = st
+                    .list_unit_progress()
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|p| (p.unit_id.clone(), p))
+                    .collect();
+                let word_states: HashMap<String, UserWordState> = st
+                    .list_word_states(None)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|ws| (ws.lemma.clone(), ws))
+                    .collect();
+                let dialogue_sessions = st
+                    .list_dialogue_sessions()
+                    .map_err(|e| e.to_string())?;
+
+                let mut card_counts_by_item = HashMap::new();
+                for c in &cards {
+                    *card_counts_by_item.entry(c.item_id).or_insert(0) += 1;
+                }
+
+                let mut segments_by_material = HashMap::new();
+                let mut ordered_segs = Vec::new();
+                for m in &materials {
+                    let segs = st.segments_by_material(m.id).map_err(|e| e.to_string())?;
+                    if !segs.is_empty() {
+                        ordered_segs.push((m.id, segs.clone()));
+                    }
+                    segments_by_material.insert(m.id, segs);
+                }
+
+                let due_cards = st.due_cards(now_ms, 50).map_err(|e| e.to_string())?;
+                let new_cards = st.new_cards(20).map_err(|e| e.to_string())?;
+
+                let today_start = utc_date_from_ms(now_ms)
+                    .map(utc_day_start_ms)
+                    .unwrap_or(0);
+                let completed_speaking_item_ids_today: HashSet<Uuid> = speaking_sessions
+                    .iter()
+                    .filter(|s| s.created_at >= today_start)
+                    .map(|s| s.item_id)
+                    .collect();
+
+                let reviewed_card_ids_today: HashSet<Uuid> = reviews
+                    .iter()
+                    .filter(|r| r.reviewed_at >= today_start)
+                    .map(|r| r.card_id)
+                    .collect();
+                let completed_segment_ids: HashSet<Uuid> = cards
+                    .iter()
+                    .filter(|c| {
+                        c.card_type == CardType::Listening && reviewed_card_ids_today.contains(&c.id)
+                    })
+                    .filter_map(|c| ListeningCardFront::from_json(&c.front).ok()?.segment_id)
+                    .collect();
+
+                let speaking_prompts: Vec<Item> = items
+                    .iter()
+                    .filter(|i| i.kind == ItemKind::SpeakingPrompt)
+                    .cloned()
+                    .collect();
+
+                let plan = build_daily_plan(DailyPlanInput {
+                    now_ms,
+                    due_cards,
+                    new_cards,
+                    segments_by_material: ordered_segs,
+                    completed_segment_ids,
+                    speaking_prompts,
+                    completed_speaking_item_ids_today,
+                });
+                let mut session_durations_ms = HashMap::new();
+                for s in &speaking_sessions {
+                    if s.created_at >= today_start
+                        && let Some(dur) = wav_duration_ms(Path::new(&s.audio_path))
+                    {
+                        session_durations_ms.insert(s.id, dur);
+                    }
+                }
+                let stats = compute_study_stats(
+                    now_ms,
+                    &cards,
+                    &reviews,
+                    &mistakes,
+                    &speaking_sessions,
+                    &session_durations_ms,
+                );
+
+                Ok(AppSnapshot {
+                    materials,
+                    items,
+                    cards,
+                    card_counts_by_item,
+                    reviews,
+                    mistakes,
+                    speaking_sessions,
+                    segments_by_material,
+                    plan,
+                    stats,
+                    profile,
+                    has_v1_history,
+                    wordbooks,
+                    active_wordbook_progress,
+                    active_wordbook_batch,
+                    curriculum_units,
+                    unit_progress,
+                    word_states,
+                    dialogue_sessions,
+                    ecdict_attached,
+                    ecdict_notice,
+                    lexicon_count,
+                })
+            })
+            .await;
+
+            match res {
+                Ok(Ok(snap)) => {
+                    let _ = tx.send(AppEvent::SnapshotLoaded(Box::new(snap)));
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Global,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Global,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn create_text_material(&mut self, title: String, raw_text: String) {
+        let title = title.trim().to_owned();
+        let raw_text = raw_text.trim().to_owned();
+        if raw_text.is_empty() {
+            self.last_error = Some((ErrorScope::Reader, "正文内容不能为空".to_owned(), false));
+            self.messages.warning("请先输入或粘贴文章正文");
+            return;
+        }
+        let title = if title.is_empty() {
+            "未命名文章".to_owned()
+        } else {
+            title
+        };
+        let now_ms = now_utc_ms();
+        let mat = Material {
+            id: Uuid::new_v4(),
+            title,
+            source_type: MaterialSourceType::Article,
+            source_uri: None,
+            raw_text: Some(raw_text),
+            audio_path: None,
+            duration_ms: None,
+            created_at: now_ms,
+            updated_at: now_ms,
+        };
+        self.insert_material_async(mat);
+    }
+
+    pub fn import_text_file(&mut self, path: &Path) {
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+        let path = path.to_path_buf();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> Result<Material, String> {
+                let raw_text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("读取文件失败 {}: {e}", path.display()))?;
+                let title = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("导入文章")
+                    .to_owned();
+                let now_ms = now_utc_ms();
+                let mat = Material {
+                    id: Uuid::new_v4(),
+                    title,
+                    source_type: MaterialSourceType::Article,
+                    source_uri: Some(path.to_string_lossy().into_owned()),
+                    raw_text: Some(raw_text),
+                    audio_path: None,
+                    duration_ms: None,
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                };
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                st.insert_material(&mat).map_err(|e| e.to_string())?;
+                Ok(mat)
+            })
+            .await;
+
+            match res {
+                Ok(Ok(mat)) => {
+                    let _ = tx.send(AppEvent::MaterialCreated(mat));
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Reader,
+                        message,
+                        retryable: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Reader,
+                        message: e.to_string(),
+                        retryable: false,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    fn insert_material_async(&self, mat: Material) {
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> Result<Material, String> {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                st.insert_material(&mat).map_err(|e| e.to_string())?;
+                Ok(mat)
+            })
+            .await;
+            match res {
+                Ok(Ok(mat)) => {
+                    let _ = tx.send(AppEvent::MaterialCreated(mat));
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Reader,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Reader,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn set_reader_selection(&mut self, text: String, context: String) {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            self.selection_popover_open = false;
+            return;
+        }
+        let ctx = if context.trim().is_empty() {
+            trimmed.clone()
+        } else {
+            context.trim().to_owned()
+        };
+        self.selected_text = trimmed.clone();
+        self.selected_context = ctx;
+        self.draft_source_material_id = self.active_material_id;
+        self.draft_card_type = infer_card_type(&trimmed);
+        self.selection_popover_open = true;
+    }
+
+    pub fn add_selected_to_vocab(&mut self) {
+        let text = self.selected_text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let card_type = infer_card_type(&text);
+        let kind = match card_type {
+            CardType::Word => ItemKind::Word,
+            _ => ItemKind::Sentence,
+        };
+        let item = Item {
+            id: Uuid::new_v4(),
+            kind,
+            text,
+            translation: None,
+            note: Some(self.selected_context.clone()).filter(|s| !s.is_empty()),
+            source_material_id: self.active_material_id,
+            source_segment_id: None,
+            tags: Some("reader".to_owned()),
+            created_at: now_utc_ms(),
+        };
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+        self.selection_popover_open = false;
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> Result<Item, String> {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                st.insert_item(&item).map_err(|e| e.to_string())?;
+                Ok(item)
+            })
+            .await;
+            match res {
+                Ok(Ok(item)) => {
+                    let _ = tx.send(AppEvent::ItemSaved {
+                        item,
+                        message: "已加入词句库".to_owned(),
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Reader,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Reader,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn prepare_draft_from_selection(&mut self) {
+        let text = self.selected_text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let ct = infer_card_type(&text);
+        self.draft_card_type = ct;
+        self.draft_source_material_id = self.active_material_id;
+        match ct {
+            CardType::Word => {
+                self.draft_front_edit = TextEdit::new(&text);
+                self.draft_back_edit = TextEdit::default();
+            }
+            _ => {
+                self.draft_front_edit = TextEdit::default();
+                self.draft_back_edit = TextEdit::new(&text);
+            }
+        }
+        self.draft_translation_edit = TextEdit::default();
+        self.draft_note_edit = TextEdit::new(&self.selected_context);
+        self.ai_draft_open = true;
+        self.selection_popover_open = false;
+    }
+
+    pub fn close_ai_explain_panel(&mut self) {
+        self.ai_draft_open = false;
+        self.ai_status = AsyncStatus::Idle;
+        self.pending_ai_retry = None;
+    }
+
+    pub fn request_ai_for_selection(&mut self) {
+        let text = self.selected_text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let ctx = if self.selected_context.trim().is_empty() {
+            text.clone()
+        } else {
+            self.selected_context.trim().to_owned()
+        };
+        let is_word = infer_card_type(&text) == CardType::Word;
+        self.selection_popover_open = false;
+        if is_word {
+            self.request_ai_explain_word(text, ctx);
+        } else {
+            self.request_ai_split_sentence(text);
+        }
+    }
+
+    pub fn request_ai_explain_word(&mut self, word: String, context: String) {
+        self.pending_ai_retry = Some(PendingAiRetry {
+            is_word: true,
+            text: word.clone(),
+            context: context.clone(),
+        });
+        self.ai_status = AsyncStatus::Loading(format!("正在解释单词 \"{word}\"..."));
+        self.ai_draft_open = true;
+
+        let ai = Arc::clone(&self.ai);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            match ai.explain_word(&word, &context).await {
+                Ok(result) => {
+                    let _ = tx.send(AppEvent::AiWordExplained {
+                        word,
+                        context,
+                        result,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Ai,
+                        message: err.to_string(),
+                        retryable: err.is_retryable(),
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn request_ai_split_sentence(&mut self, sentence: String) {
+        self.pending_ai_retry = Some(PendingAiRetry {
+            is_word: false,
+            text: sentence.clone(),
+            context: sentence.clone(),
+        });
+        self.ai_status = AsyncStatus::Loading("正在拆分句子...".to_owned());
+        self.ai_draft_open = true;
+
+        let ai = Arc::clone(&self.ai);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            match ai.split_sentence(&sentence).await {
+                Ok(result) => {
+                    let _ = tx.send(AppEvent::AiSentenceSplit { sentence, result });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Ai,
+                        message: err.to_string(),
+                        retryable: err.is_retryable(),
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn retry_last_ai(&mut self) {
+        if let Some(req) = self.pending_ai_retry.clone() {
+            if req.is_word {
+                self.request_ai_explain_word(req.text, req.context);
+            } else {
+                self.request_ai_split_sentence(req.text);
+            }
+        }
+    }
+
+    /// Explicitly persists the user-edited draft as an `Item` and `Card` (edit-before-save).
+    pub fn save_draft_as_item_and_card(&mut self) {
+        let front = self.draft_front_edit.text.trim().to_owned();
+        let back = self.draft_back_edit.text.trim().to_owned();
+        let translation = {
+            let t = self.draft_translation_edit.text.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        };
+        let note = {
+            let n = self.draft_note_edit.text.trim();
+            (!n.is_empty()).then(|| n.to_owned())
+        };
+        let item_text = if !self.selected_text.trim().is_empty() {
+            self.selected_text.trim().to_owned()
+        } else if !front.is_empty() {
+            front.clone()
+        } else {
+            back.clone()
+        };
+        if item_text.is_empty() || (front.is_empty() && back.is_empty()) {
+            self.messages.warning("请填写卡片正面和背面内容后再保存");
+            return;
+        }
+        let card_type = self.draft_card_type;
+        let kind = match card_type {
+            CardType::Word => ItemKind::Word,
+            CardType::Sentence => ItemKind::Sentence,
+            CardType::Listening => ItemKind::ListeningClip,
+            CardType::Speaking => ItemKind::SpeakingPrompt,
+        };
+        let now_ms = now_utc_ms();
+        let item = Item {
+            id: Uuid::new_v4(),
+            kind,
+            text: item_text,
+            translation,
+            note,
+            source_material_id: self.draft_source_material_id.or(self.active_material_id),
+            source_segment_id: None,
+            tags: Some("reader".to_owned()),
+            created_at: now_ms,
+        };
+        let card = Card {
+            id: Uuid::new_v4(),
+            item_id: item.id,
+            card_type,
+            front,
+            back,
+            due: now_ms,
+            stability: 0.0,
+            difficulty: 0.0,
+            reps: 0,
+            lapses: 0,
+            last_review: None,
+            created_at: now_ms,
+        };
+
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> Result<(Item, Card), String> {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                st.insert_item(&item).map_err(|e| e.to_string())?;
+                st.insert_card(&card).map_err(|e| e.to_string())?;
+                Ok((item, card))
+            })
+            .await;
+            match res {
+                Ok(Ok((item, card))) => {
+                    let _ = tx.send(AppEvent::CardSaved { item, card });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Reader,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Reader,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn navigate(&mut self, route: NavRoute) {
+        self.route = route;
+    }
+
+    pub fn start_review_queue(&mut self) {
+        self.navigate(NavRoute::ReviewQueue);
+        self.review_answer_shown = false;
+        self.review_dictation_edit = TextEdit::default();
+        self.review_dictation_diff = None;
+        self.review_is_recording = false;
+        self.review_recording_elapsed_ms = 0;
+        self.review_last_recording_path = None;
+        self.review_session_done = 0;
+
+        let mut seen = HashSet::new();
+        let mut queue = Vec::new();
+        for c in self.plan.due_cards.iter().chain(self.plan.new_cards.iter()) {
+            if seen.insert(c.id) {
+                queue.push(c.clone());
+            }
+        }
+        if queue.is_empty() {
+            let now_ms = now_utc_ms();
+            for c in &self.cards {
+                if (c.due <= now_ms || c.reps == 0) && seen.insert(c.id) {
+                    queue.push(c.clone());
+                }
+            }
+        }
+        self.review_queue = queue;
+        self.current_review = self.review_queue.first().cloned();
+    }
+
+    fn rebuild_review_queue_if_idle(&mut self) {
+        if self.route != NavRoute::ReviewQueue && self.current_review.is_none() {
+            let mut seen = HashSet::new();
+            let mut queue = Vec::new();
+            for c in self.plan.due_cards.iter().chain(self.plan.new_cards.iter()) {
+                if seen.insert(c.id) {
+                    queue.push(c.clone());
+                }
+            }
+            self.review_queue = queue;
+            self.current_review = self.review_queue.first().cloned();
+        }
+    }
+
+    pub fn rate_current_card(&mut self, rating: english_core::Rating) {
+        let Some(card) = self.current_review.clone() else {
+            return;
+        };
+        let now_ms = now_utc_ms();
+        let outcome = match schedule(&card, rating, now_ms, DEFAULT_DESIRED_RETENTION) {
+            Ok(out) => out,
+            Err(e) => {
+                self.last_error = Some((ErrorScope::Review, e.to_string(), false));
+                self.messages.error(e.to_string());
+                return;
+            }
+        };
+        let review = Review {
+            id: Uuid::new_v4(),
+            card_id: card.id,
+            rating,
+            reviewed_at: now_ms,
+            elapsed_ms: None,
+        };
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> Result<i64, String> {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                st.update_card_schedule_full(
+                    outcome.card_id,
+                    outcome.next_due_ms,
+                    outcome.stability,
+                    outcome.difficulty,
+                    outcome.reps,
+                    outcome.lapses,
+                    outcome.last_review,
+                )
+                .map_err(|e| e.to_string())?;
+                st.insert_review(&review).map_err(|e| e.to_string())?;
+                Ok(outcome.next_due_ms)
+            })
+            .await;
+
+            match res {
+                Ok(Ok(next_due_ms)) => {
+                    let _ = tx.send(AppEvent::CardRated {
+                        card_id: card.id,
+                        next_due_ms,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Review,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Review,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn select_vocab_item(&mut self, item_id: Uuid) {
+        self.selected_vocab_item_id = Some(item_id);
+        if let Some(item) = self.items.iter().find(|i| i.id == item_id) {
+            self.vocab_translation_edit =
+                TextEdit::new(item.translation.as_deref().unwrap_or_default());
+            self.vocab_note_edit = TextEdit::new(item.note.as_deref().unwrap_or_default());
+            self.vocab_manual_card_type = match item.kind {
+                ItemKind::Word => CardType::Word,
+                ItemKind::Sentence => CardType::Sentence,
+                ItemKind::ListeningClip => CardType::Listening,
+                ItemKind::SpeakingPrompt => CardType::Speaking,
+            };
+        }
+    }
+
+    pub fn save_selected_vocab_annotation(&mut self) {
+        let Some(item_id) = self.selected_vocab_item_id else {
+            return;
+        };
+        let translation = {
+            let t = self.vocab_translation_edit.text.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        };
+        let note = {
+            let n = self.vocab_note_edit.text.trim();
+            (!n.is_empty()).then(|| n.to_owned())
+        };
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let t_clone = translation.clone();
+            let n_clone = note.clone();
+            let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                st.update_item_annotation(item_id, t_clone.as_deref(), n_clone.as_deref())
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {
+                    let _ = tx.send(AppEvent::VocabUpdated {
+                        item_id,
+                        translation,
+                        note,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Vocabulary,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Vocabulary,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn create_card_for_selected_vocab(&mut self) {
+        let Some(item) = self
+            .selected_vocab_item_id
+            .and_then(|id| self.items.iter().find(|i| i.id == id))
+            .cloned()
+        else {
+            return;
+        };
+        let card_type = self.vocab_manual_card_type;
+        let now_ms = now_utc_ms();
+        let (front, back) = match card_type {
+            CardType::Sentence => (
+                item.translation
+                    .clone()
+                    .unwrap_or_else(|| "请回忆英文表达".to_owned()),
+                item.text.clone(),
+            ),
+            _ => (
+                item.text.clone(),
+                item.translation
+                    .clone()
+                    .or_else(|| item.note.clone())
+                    .unwrap_or_else(|| item.text.clone()),
+            ),
+        };
+        let card = Card {
+            id: Uuid::new_v4(),
+            item_id: item.id,
+            card_type,
+            front,
+            back,
+            due: now_ms,
+            stability: 0.0,
+            difficulty: 0.0,
+            reps: 0,
+            lapses: 0,
+            last_review: None,
+            created_at: now_ms,
+        };
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> Result<(Item, Card), String> {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                st.insert_card(&card).map_err(|e| e.to_string())?;
+                Ok((item, card))
+            })
+            .await;
+            match res {
+                Ok(Ok((item, card))) => {
+                    let _ = tx.send(AppEvent::CardSaved { item, card });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Vocabulary,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Vocabulary,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn filtered_vocab_items(&self) -> Vec<Item> {
+        let needle = self.vocab_tag_edit.text.trim().to_ascii_lowercase();
+        self.items
+            .iter()
+            .filter(|item| {
+                let kind_ok = self.vocab_kind_filter.is_none_or(|k| item.kind == k);
+                let tag_ok = needle.is_empty()
+                    || item
+                        .tags
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&needle));
+                kind_ok && tag_ok
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn import_audio_and_subtitles(
+        &mut self,
+        title: String,
+        audio_src: PathBuf,
+        subtitle_src: PathBuf,
+    ) {
+        let storage = Arc::clone(&self.storage);
+        let paths = self.paths.clone();
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+        self.loading_hint = Some("正在导入音频与字幕...".to_owned());
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(
+                move || -> Result<(Material, Vec<Segment>, PathBuf), String> {
+                    let sub_raw = std::fs::read_to_string(&subtitle_src)
+                        .map_err(|e| format!("读取字幕失败 {}: {e}", subtitle_src.display()))?;
+                    let mat_id = Uuid::new_v4();
+                    let segments = parse_subtitles(mat_id, &sub_raw)
+                        .map_err(|e| format!("字幕解析失败: {e}"))?;
+                    let copied_audio = paths
+                        .copy_audio_into_app_dir(&audio_src)
+                        .map_err(|e| format!("复制音频失败 {}: {e}", audio_src.display()))?;
+                    let duration_ms = segments.last().map(|s| s.end_ms).unwrap_or(0);
+                    let final_title = if title.trim().is_empty() {
+                        audio_src
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("听力材料")
+                            .to_owned()
+                    } else {
+                        title.trim().to_owned()
+                    };
+                    let now_ms = now_utc_ms();
+                    let mat = Material {
+                        id: mat_id,
+                        title: final_title,
+                        source_type: MaterialSourceType::Audio,
+                        source_uri: Some(audio_src.to_string_lossy().into_owned()),
+                        raw_text: None,
+                        audio_path: Some(copied_audio.to_string_lossy().into_owned()),
+                        duration_ms: Some(duration_ms),
+                        created_at: now_ms,
+                        updated_at: now_ms,
+                    };
+
+                    let st = storage.lock().map_err(|e| e.to_string())?;
+                    st.insert_material(&mat).map_err(|e| e.to_string())?;
+                    st.replace_segments(mat_id, &segments)
+                        .map_err(|e| e.to_string())?;
+                    Ok((mat, segments, copied_audio))
+                },
+            )
+            .await;
+
+            match res {
+                Ok(Ok((material, segments, copied_audio))) => {
+                    let _ = tx.send(AppEvent::ListeningImported {
+                        material,
+                        segments,
+                        copied_audio,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Listening,
+                        message,
+                        retryable: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Listening,
+                        message: e.to_string(),
+                        retryable: false,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn select_listening_material(&mut self, material_id: Uuid) {
+        // Never autoplay on selection; playback is strictly user-triggered.
+        self.listening_material_id = Some(material_id);
+        self.listening_active_segment_id = None;
+        self.listening_dictating_segment_id = None;
+        self.listening_position_ms = 0;
+        self.listening_is_playing = false;
+        if let Some(mat) = self.materials.iter().find(|m| m.id == material_id) {
+            self.listening_duration_ms = mat.duration_ms.unwrap_or(0).max(0) as u64;
+        }
+        if let Some(segs) = self.segments_by_material.get(&material_id) {
+            self.listening_segments = segs.clone();
+        } else {
+            self.listening_segments.clear();
+            let storage = Arc::clone(&self.storage);
+            let tx = self.event_tx.clone();
+            let waker = self.waker.clone();
+            self.runtime.spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    let st = storage.lock().map_err(|e| e.to_string())?;
+                    st.segments_by_material(material_id)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+                if let Ok(Ok(segments)) = res {
+                    let _ = tx.send(AppEvent::SegmentsLoaded {
+                        material_id,
+                        segments,
+                    });
+                    if let Some(w) = waker {
+                        w();
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn play_listening_segment(&mut self, segment_id: Uuid) {
+        let Some(mat_id) = self.listening_material_id else {
+            return;
+        };
+        let Some(mat) = self.materials.iter().find(|m| m.id == mat_id) else {
+            return;
+        };
+        let Some(audio_path) = mat.audio_path.as_deref() else {
+            self.messages.warning("当前材料未关联音频文件");
+            return;
+        };
+        let Some(seg) = self
+            .listening_segments
+            .iter()
+            .find(|s| s.id == segment_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        self.listening_active_segment_id = Some(segment_id);
+        let path = PathBuf::from(audio_path);
+        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+            let audio = hybrid.audio_mut();
+            let need_load = audio.current_path() != Some(path.as_path());
+            if need_load
+                && let Err(e) = audio.load_audio(&path)
+            {
+                self.last_error = Some((ErrorScope::Listening, e.to_string(), false));
+                self.messages.error(e.to_string());
+                return;
+            }
+            audio.set_rate(f64::from(self.listening_rate));
+            audio.play_segment(
+                seg.start_ms.max(0) as u64,
+                seg.end_ms.max(0) as u64,
+                self.listening_loop,
+            );
+            self.listening_is_playing = true;
+            self.listening_position_ms = seg.start_ms.max(0) as u64;
+        }
+    }
+
+    pub fn toggle_listening_play_pause(&mut self) {
+        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+            let audio = hybrid.audio_mut();
+            if audio.is_playing() {
+                audio.pause();
+                self.listening_is_playing = false;
+            } else if audio.current_path().is_some() {
+                audio.play();
+                self.listening_is_playing = true;
+            }
+        }
+    }
+
+    pub fn set_listening_rate(&mut self, rate: f32) {
+        let clamped = rate.clamp(0.5, 1.5);
+        self.listening_rate = clamped;
+        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+            hybrid.set_rate(f64::from(clamped));
+        }
+    }
+
+    pub fn set_listening_loop(&mut self, looping: bool) {
+        self.listening_loop = looping;
+        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+            hybrid.audio_mut().set_loop_segment(looping);
+        }
+    }
+
+    pub fn seek_listening_ms(&mut self, ms: i64) {
+        let target = ms.max(0) as u64;
+        self.listening_position_ms = target;
+        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+            hybrid.audio_mut().seek(target);
+        }
+    }
+
+    pub fn submit_listening_dictation(&mut self, segment_id: Uuid, attempt: String) {
+        let Some(mat_id) = self.listening_material_id else {
+            return;
+        };
+        let Some(mat) = self.materials.iter().find(|m| m.id == mat_id).cloned() else {
+            return;
+        };
+        let Some(seg) = self
+            .listening_segments
+            .iter()
+            .find(|s| s.id == segment_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        let diff = compare_dictation(&seg.text, &attempt);
+        if diff.passed {
+            self.listening_segment_status
+                .insert(segment_id, SegmentPracticeStatus::Passed);
+            self.messages.success("听写正确！");
+            return;
+        }
+
+        let audio_path = mat.audio_path.clone().unwrap_or_default();
+        let front_json = match (ListeningCardFront {
+            material_id: mat.id,
+            segment_id: Some(seg.id),
+            audio_path,
+            start_ms: seg.start_ms.max(0) as u64,
+            end_ms: seg.end_ms.max(0) as u64,
+        })
+        .to_json()
+        {
+            Ok(j) => j,
+            Err(e) => {
+                self.messages.error(e.to_string());
+                return;
+            }
+        };
+
+        let now_ms = now_utc_ms();
+        let item = Item {
+            id: Uuid::new_v4(),
+            kind: ItemKind::ListeningClip,
+            text: seg.text.clone(),
+            translation: seg.translation.clone(),
+            note: Some(format!("听写缺失: {}", diff.missing_words.join(", "))),
+            source_material_id: Some(mat.id),
+            source_segment_id: Some(seg.id),
+            tags: Some("listening".to_owned()),
+            created_at: now_ms,
+        };
+        let card = Card {
+            id: Uuid::new_v4(),
+            item_id: item.id,
+            card_type: CardType::Listening,
+            front: front_json,
+            back: seg.text,
+            due: now_ms,
+            stability: 0.0,
+            difficulty: 0.0,
+            reps: 0,
+            lapses: 0,
+            last_review: None,
+            created_at: now_ms,
+        };
+
+        self.listening_segment_status
+            .insert(segment_id, SegmentPracticeStatus::Failed(diff.clone()));
+
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> Result<Card, String> {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                st.insert_item(&item).map_err(|e| e.to_string())?;
+                st.insert_card(&card).map_err(|e| e.to_string())?;
+                Ok(card)
+            })
+            .await;
+            match res {
+                Ok(Ok(card)) => {
+                    let _ = tx.send(AppEvent::DictationCardCreated {
+                        segment_id,
+                        card,
+                        diff,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Listening,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Listening,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn play_review_listening_card(&mut self) -> Result<(), String> {
+        let Some(card) = self.current_review.as_ref() else {
+            return Err("当前无复习卡片".to_owned());
+        };
+        let slice = ListeningCardFront::from_json(&card.front).map_err(|e| e.to_string())?;
+        let path = PathBuf::from(&slice.audio_path);
+        let mut hybrid = self.hybrid_audio.lock().map_err(|e| e.to_string())?;
+        let audio = hybrid.audio_mut();
+        audio.load_audio(&path).map_err(|e| e.to_string())?;
+        audio.set_rate(f64::from(self.listening_rate));
+        audio.play_segment(slice.start_ms, slice.end_ms, false);
+        self.listening_is_playing = true;
+        Ok(())
+    }
+
+    pub fn check_review_dictation(&mut self) {
+        let Some(card) = self.current_review.as_ref() else {
+            return;
+        };
+        let diff = compare_dictation(&card.back, &self.review_dictation_edit.text);
+        self.review_dictation_diff = Some(diff);
+    }
+
+    pub fn seed_speaking_prompts(&mut self) {
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+                let raw = include_str!("../../../assets/seed/speaking_prompts.json");
+                let entries: Vec<serde_json::Value> =
+                    serde_json::from_str(raw).map_err(|e| format!("解析口语种子失败: {e}"))?;
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                let now_ms = now_utc_ms();
+                let mut inserted = 0usize;
+                for entry in entries {
+                    let Some(text) = entry.get("text").and_then(|v| v.as_str()).map(str::trim)
+                    else {
+                        continue;
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if st
+                        .find_item_by_text(ItemKind::SpeakingPrompt, text)
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    let translation = entry
+                        .get("translation")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    let tags = entry
+                        .get("tags")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    let item = Item {
+                        id: Uuid::new_v4(),
+                        kind: ItemKind::SpeakingPrompt,
+                        text: text.to_owned(),
+                        translation,
+                        note: None,
+                        source_material_id: None,
+                        source_segment_id: None,
+                        tags,
+                        created_at: now_ms,
+                    };
+                    st.insert_item(&item).map_err(|e| e.to_string())?;
+                    inserted += 1;
+                }
+                Ok(inserted)
+            })
+            .await;
+
+            match res {
+                Ok(Ok(count)) => {
+                    let _ = tx.send(AppEvent::SpeakingPromptsSeeded(count));
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Speaking,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Speaking,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn select_speaking_prompt_item(&mut self, item_id: Uuid) {
+        // Never autoplay on selection; playback is strictly user-triggered.
+        if let Some(item) = self.items.iter().find(|i| i.id == item_id) {
+            self.speaking_selected_item_id = Some(item.id);
+            self.speaking_selected_segment_id = item.source_segment_id;
+            self.speaking_target_text = item.text.clone();
+            self.speaking_transcript = None;
+            self.speaking_status = AsyncStatus::Idle;
+            self.pending_speaking_retry = None;
+        }
+    }
+
+    pub fn select_speaking_from_segment(&mut self, material_id: Uuid, segment_id: Uuid) {
+        let Some(seg) = self
+            .segments_by_material
+            .get(&material_id)
+            .and_then(|segs| segs.iter().find(|s| s.id == segment_id))
+            .cloned()
+        else {
+            self.messages.warning("未找到对应片段");
+            return;
+        };
+
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> Result<Item, String> {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                if let Some(existing) = st
+                    .find_item_by_text(ItemKind::SpeakingPrompt, &seg.text)
+                    .map_err(|e| e.to_string())?
+                {
+                    return Ok(existing);
+                }
+                let item = Item {
+                    id: Uuid::new_v4(),
+                    kind: ItemKind::SpeakingPrompt,
+                    text: seg.text,
+                    translation: seg.translation,
+                    note: None,
+                    source_material_id: Some(material_id),
+                    source_segment_id: Some(segment_id),
+                    tags: Some("speaking".to_owned()),
+                    created_at: now_utc_ms(),
+                };
+                st.insert_item(&item).map_err(|e| e.to_string())?;
+                Ok(item)
+            })
+            .await;
+
+            match res {
+                Ok(Ok(item)) => {
+                    let _ = tx.send(AppEvent::SpeakingTargetReady(item));
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Speaking,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Speaking,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn add_custom_speaking_prompt(&mut self, text: String) {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            self.messages.warning("请先输入口语目标句");
+            return;
+        }
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> Result<Item, String> {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                if let Some(existing) = st
+                    .find_item_by_text(ItemKind::SpeakingPrompt, &trimmed)
+                    .map_err(|e| e.to_string())?
+                {
+                    return Ok(existing);
+                }
+                let item = Item {
+                    id: Uuid::new_v4(),
+                    kind: ItemKind::SpeakingPrompt,
+                    text: trimmed,
+                    translation: None,
+                    note: None,
+                    source_material_id: None,
+                    source_segment_id: None,
+                    tags: Some("speaking,custom".to_owned()),
+                    created_at: now_utc_ms(),
+                };
+                st.insert_item(&item).map_err(|e| e.to_string())?;
+                Ok(item)
+            })
+            .await;
+
+            match res {
+                Ok(Ok(item)) => {
+                    let _ = tx.send(AppEvent::SpeakingTargetReady(item));
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Speaking,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Speaking,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn play_speaking_demo(&mut self) {
+        if let Some(seg_id) = self.speaking_selected_segment_id {
+            for mat in &self.materials {
+                if let Some(audio_path) = mat.audio_path.as_deref()
+                    && let Some(seg) = self
+                        .segments_by_material
+                        .get(&mat.id)
+                        .and_then(|segs| segs.iter().find(|s| s.id == seg_id))
+                {
+                    let path = PathBuf::from(audio_path);
+                    if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+                        let audio = hybrid.audio_mut();
+                        if let Err(e) = audio.load_audio(&path) {
+                            self.last_error =
+                                Some((ErrorScope::Speaking, e.to_string(), false));
+                            self.messages.error(e.to_string());
+                            return;
+                        }
+                        audio.set_rate(f64::from(self.listening_rate));
+                        audio.play_segment(
+                            seg.start_ms.max(0) as u64,
+                            seg.end_ms.max(0) as u64,
+                            false,
+                        );
+                        self.listening_is_playing = true;
+                        return;
+                    }
+                }
+            }
+        }
+        let target = self.speaking_target_text.clone();
+        self.play_demo_for_text(&target);
+    }
+
+    pub fn play_demo_for_text(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            self.messages.warning("请先选择目标句");
+            return;
+        }
+        self.speak_english(text);
+    }
+
+    pub fn play_last_speaking_recording(&mut self) {
+        let Some(path) = self.speaking_last_audio_path.clone() else {
+            return;
+        };
+        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+            let audio = hybrid.audio_mut();
+            if let Err(e) = audio.load_audio(&path) {
+                self.last_error = Some((ErrorScope::Speaking, e.to_string(), false));
+                self.messages.error(e.to_string());
+                return;
+            }
+            audio.set_rate(1.0);
+            audio.play();
+            self.listening_is_playing = true;
+        }
+    }
+
+    pub fn start_speaking_recording(&mut self) -> Result<PathBuf, String> {
+        self.start_speaking_recording_inner(None)
+    }
+
+    pub fn start_speaking_recording_with_fake(
+        &mut self,
+        mic: FakeMicrophone,
+    ) -> Result<PathBuf, String> {
+        self.start_speaking_recording_inner(Some(mic))
+    }
+
+    fn start_speaking_recording_inner(
+        &mut self,
+        fake: Option<FakeMicrophone>,
+    ) -> Result<PathBuf, String> {
+        if self.speaking_target_text.trim().is_empty() {
+            return Err("请先选择或输入口语目标句".to_owned());
+        }
+        self.paths.ensure_dirs().map_err(|e| e.to_string())?;
+        let out = self.paths.next_recording_path();
+        let mut hybrid = self.hybrid_audio.lock().map_err(|e| e.to_string())?;
+        let audio = hybrid.audio_mut();
+        let res = match fake {
+            Some(mic) => audio.start_recording_with_fake(&out, mic),
+            None => audio.start_recording(&out),
+        };
+        res.map_err(|e| e.to_string())?;
+        self.speaking_is_recording = true;
+        self.speaking_recording_elapsed_ms = 0;
+        self.speaking_last_audio_path = Some(out.clone());
+        self.speaking_transcript = None;
+        Ok(out)
+    }
+
+    pub fn stop_speaking_recording(&mut self) -> Result<PathBuf, String> {
+        let path = {
+            let mut hybrid = self.hybrid_audio.lock().map_err(|e| e.to_string())?;
+            hybrid.audio_mut().stop_recording().map_err(|e| e.to_string())?
+        };
+        self.speaking_is_recording = false;
+        self.speaking_last_audio_path = Some(path.clone());
+        let item_id = self.speaking_selected_item_id;
+        let target = self.speaking_target_text.clone();
+        self.run_speaking_pipeline(item_id, target, path.clone(), None);
+        Ok(path)
+    }
+
+    pub fn run_speaking_pipeline(
+        &mut self,
+        item_id: Option<Uuid>,
+        target_text: String,
+        audio_path: PathBuf,
+        existing_transcript: Option<String>,
+    ) {
+        self.pending_speaking_retry = Some(PendingSpeakingRetry {
+            item_id,
+            target_text: target_text.clone(),
+            audio_path: audio_path.clone(),
+            existing_transcript: existing_transcript.clone(),
+        });
+        let tip = if existing_transcript.is_some() {
+            "正在分析口语表达与语法..."
+        } else {
+            "正在转写口语音频..."
+        };
+        self.speaking_status = AsyncStatus::Loading(tip.to_owned());
+
+        let ai = Arc::clone(&self.ai);
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let transcript = match existing_transcript {
+                Some(t) => t,
+                None => match ai.transcribe(&audio_path).await {
+                    Ok(t) => {
+                        let _ = tx.send(AppEvent::SpeakingTranscribed {
+                            audio_path: audio_path.clone(),
+                            transcript: t.clone(),
+                        });
+                        if let Some(w) = &waker {
+                            w();
+                        }
+                        t
+                    }
+                    Err(err) => {
+                        let _ = tx.send(AppEvent::Error {
+                            scope: ErrorScope::Speaking,
+                            message: err.to_string(),
+                            retryable: err.is_retryable(),
+                        });
+                        if let Some(w) = waker {
+                            w();
+                        }
+                        return;
+                    }
+                },
+            };
+
+            let mut feedback = match ai.correct_speaking(&target_text, &transcript).await {
+                Ok(fb) => fb,
+                Err(err) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Speaking,
+                        message: err.to_string(),
+                        retryable: err.is_retryable(),
+                    });
+                    if let Some(w) = waker {
+                        w();
+                    }
+                    return;
+                }
+            };
+            feedback.issues.truncate(3);
+
+            let feedback_for_db = feedback.clone();
+            let transcript_for_db = transcript.clone();
+            let audio_str = audio_path.to_string_lossy().into_owned();
+            let persist = tokio::task::spawn_blocking(move || -> Result<SpeakingSession, String> {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                let now_ms = now_utc_ms();
+                let resolved_item_id = match item_id {
+                    Some(id) => id,
+                    None => {
+                        if let Some(existing) = st
+                            .find_item_by_text(ItemKind::SpeakingPrompt, &target_text)
+                            .map_err(|e| e.to_string())?
+                        {
+                            existing.id
+                        } else {
+                            let new_item = Item {
+                                id: Uuid::new_v4(),
+                                kind: ItemKind::SpeakingPrompt,
+                                text: target_text,
+                                translation: None,
+                                note: None,
+                                source_material_id: None,
+                                source_segment_id: None,
+                                tags: Some("speaking".to_owned()),
+                                created_at: now_ms,
+                            };
+                            st.insert_item(&new_item).map_err(|e| e.to_string())?;
+                            new_item.id
+                        }
+                    }
+                };
+                let session = SpeakingSession {
+                    id: Uuid::new_v4(),
+                    item_id: resolved_item_id,
+                    audio_path: audio_str,
+                    transcript: Some(transcript_for_db),
+                    feedback_json: serde_json::to_string(&feedback_for_db).ok(),
+                    created_at: now_ms,
+                };
+                st.insert_speaking_session(&session)
+                    .map_err(|e| e.to_string())?;
+                Ok(session)
+            })
+            .await;
+
+            match persist {
+                Ok(Ok(session)) => {
+                    let _ = tx.send(AppEvent::SpeakingFeedbackReady { session, feedback });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Speaking,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Speaking,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn retry_last_speaking(&mut self) {
+        if let Some(req) = self.pending_speaking_retry.clone() {
+            self.run_speaking_pipeline(
+                req.item_id,
+                req.target_text,
+                req.audio_path,
+                req.existing_transcript,
+            );
+        }
+    }
+
+    pub fn save_speaking_issues_to_mistakes(&mut self) {
+        let AsyncStatus::Ready(fb) = &self.speaking_status else {
+            self.messages.warning("暂无可保存的口语纠错结果");
+            return;
+        };
+        let issues: Vec<_> = fb.issues.iter().take(3).cloned().collect();
+        if issues.is_empty() {
+            self.messages.info("本次表达没有需要保存的错误项");
+            return;
+        }
+        let create_card = self.speaking_create_card_with_mistakes;
+        let selected_item_id = self.speaking_selected_item_id;
+        let target_text = self.speaking_target_text.clone();
+        let material_id = selected_item_id.and_then(|id| {
+            self.items
+                .iter()
+                .find(|i| i.id == id)
+                .and_then(|i| i.source_material_id)
+        });
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res =
+                tokio::task::spawn_blocking(move || -> Result<(usize, bool), String> {
+                    let st = storage.lock().map_err(|e| e.to_string())?;
+                    let now_ms = now_utc_ms();
+                    for issue in &issues {
+                        let mistake = Mistake {
+                            id: Uuid::new_v4(),
+                            original: issue.original.clone(),
+                            corrected: issue.corrected.clone(),
+                            error_type: Some(issue.error_type.clone()),
+                            source: Some(MistakeSource::Speaking),
+                            material_id,
+                            created_at: now_ms,
+                            resolved: false,
+                        };
+                        st.insert_mistake(&mistake).map_err(|e| e.to_string())?;
+                    }
+                    let mut card_created = false;
+                    if create_card {
+                        let item_id = match selected_item_id {
+                            Some(id) => id,
+                            None => {
+                                let text = if target_text.trim().is_empty() {
+                                    issues[0].corrected.clone()
+                                } else {
+                                    target_text.clone()
+                                };
+                                if let Some(existing) = st
+                                    .find_item_by_text(ItemKind::SpeakingPrompt, &text)
+                                    .map_err(|e| e.to_string())?
+                                {
+                                    existing.id
+                                } else {
+                                    let item = Item {
+                                        id: Uuid::new_v4(),
+                                        kind: ItemKind::SpeakingPrompt,
+                                        text,
+                                        translation: None,
+                                        note: None,
+                                        source_material_id: material_id,
+                                        source_segment_id: None,
+                                        tags: Some("speaking".to_owned()),
+                                        created_at: now_ms,
+                                    };
+                                    st.insert_item(&item).map_err(|e| e.to_string())?;
+                                    item.id
+                                }
+                            }
+                        };
+                        let summary = issues
+                            .iter()
+                            .map(|i| format!("{} → {}", i.original, i.corrected))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let card = Card {
+                            id: Uuid::new_v4(),
+                            item_id,
+                            card_type: CardType::Speaking,
+                            front: if target_text.trim().is_empty() {
+                                issues[0].original.clone()
+                            } else {
+                                target_text
+                            },
+                            back: summary,
+                            due: now_ms,
+                            stability: 0.0,
+                            difficulty: 0.0,
+                            reps: 0,
+                            lapses: 0,
+                            last_review: None,
+                            created_at: now_ms,
+                        };
+                        st.insert_card(&card).map_err(|e| e.to_string())?;
+                        card_created = true;
+                    }
+                    Ok((issues.len(), card_created))
+                })
+                .await;
+
+            match res {
+                Ok(Ok((mistake_count, card_created))) => {
+                    let _ = tx.send(AppEvent::MistakesSaved {
+                        mistake_count,
+                        card_created,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Speaking,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Speaking,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn resolve_mistake(&mut self, mistake_id: Uuid) {
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                st.resolve_mistake(mistake_id).map_err(|e| e.to_string())
+            })
+            .await;
+
+            match res {
+                Ok(Ok(())) => {
+                    let _ = tx.send(AppEvent::MistakeResolved(mistake_id));
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Stats,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Stats,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn toggle_review_speaking_recording(&mut self) {
+        if self.review_is_recording {
+            let res = self
+                .hybrid_audio
+                .lock()
+                .map_err(|e| e.to_string())
+                .and_then(|mut h| h.audio_mut().stop_recording().map_err(|e| e.to_string()));
+            match res {
+                Ok(path) => {
+                    self.review_is_recording = false;
+                    self.review_last_recording_path = Some(path);
+                    self.messages.success("口语复习录音已保存");
+                }
+                Err(e) => {
+                    self.review_is_recording = false;
+                    self.last_error = Some((ErrorScope::Review, e.clone(), false));
+                    self.messages.error(e);
+                }
+            }
+        } else {
+            if let Err(e) = self.paths.ensure_dirs() {
+                self.messages.error(e.to_string());
+                return;
+            }
+            let out = self.paths.next_recording_path();
+            let res = self
+                .hybrid_audio
+                .lock()
+                .map_err(|e| e.to_string())
+                .and_then(|mut h| h.audio_mut().start_recording(&out).map_err(|e| e.to_string()));
+            match res {
+                Ok(()) => {
+                    self.review_is_recording = true;
+                    self.review_recording_elapsed_ms = 0;
+                    self.review_last_recording_path = Some(out);
+                }
+                Err(e) => {
+                    self.last_error = Some((ErrorScope::Review, e.clone(), false));
+                    self.messages.error(e);
+                }
+            }
+        }
+    }
+
+    pub fn play_review_speaking_recording(&mut self) {
+        let Some(path) = self.review_last_recording_path.clone() else {
+            return;
+        };
+        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+            let audio = hybrid.audio_mut();
+            if let Err(e) = audio.load_audio(&path) {
+                self.last_error = Some((ErrorScope::Review, e.to_string(), false));
+                self.messages.error(e.to_string());
+                return;
+            }
+            audio.set_rate(1.0);
+            audio.play();
+            self.listening_is_playing = true;
+        }
+    }
+
+    pub fn open_listening_from_plan(&mut self, material_id: Uuid, segment_id: Uuid) {
+        self.my_materials_tab = MyMaterialsTab::Listening;
+        self.navigate(NavRoute::Practice(PracticeTab::MyMaterials));
+        self.select_listening_material(material_id);
+        self.listening_active_segment_id = Some(segment_id);
+    }
+
+    pub fn open_speaking_from_plan(&mut self, item_id: Uuid) {
+        self.navigate(NavRoute::Practice(PracticeTab::Speaking));
+        self.select_speaking_prompt_item(item_id);
+    }
+
+    pub fn export_all_data_to_path(&mut self, out_path: PathBuf) {
+        self.export_status = AsyncStatus::Loading("正在导出全部数据...".to_owned());
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+                let json = {
+                    let st = storage.lock().map_err(|e| e.to_string())?;
+                    st.export_all_json(now_utc_ms()).map_err(|e| e.to_string())?
+                };
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(&out_path, json).map_err(|e| e.to_string())?;
+                Ok(out_path)
+            })
+            .await;
+
+            match res {
+                Ok(Ok(path)) => {
+                    let _ = tx.send(AppEvent::DataExported(path));
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Stats,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Stats,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+}
+
+pub fn now_utc_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+pub fn format_mm_ss(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins:02}:{secs:02}")
+}

@@ -1,0 +1,211 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use english_ai::{
+    AiConfig, AiConfigSources, ConnectionTestResult, RoleplayReply, SentenceAnalysis,
+    SpeakingFeedback, WordExplanation,
+};
+use english_core::{
+    Card, CurriculumUnit, DailyPlan, DialogueSession, DialogueTurn, DictationDiff, Item,
+    LearnerProfile, LexiconEntry, Material, Mistake, Review, Segment, SpeakingSession, StudyStats,
+    UnitProgress, UserWordState, Wordbook,
+};
+use english_storage::WordbookProgress;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub enum AsyncStatus<T> {
+    Idle,
+    Loading(String),
+    Ready(T),
+    Error { message: String, retryable: bool },
+}
+
+impl<T> AsyncStatus<T> {
+    pub fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading(_))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppSnapshot {
+    // v1 tables & aggregates
+    pub materials: Vec<Material>,
+    pub items: Vec<Item>,
+    pub cards: Vec<Card>,
+    pub card_counts_by_item: HashMap<Uuid, usize>,
+    pub reviews: Vec<Review>,
+    pub mistakes: Vec<Mistake>,
+    pub speaking_sessions: Vec<SpeakingSession>,
+    pub segments_by_material: HashMap<Uuid, Vec<Segment>>,
+    pub plan: DailyPlan,
+    pub stats: StudyStats,
+    // v2 tables & aggregates
+    pub profile: Option<LearnerProfile>,
+    pub has_v1_history: bool,
+    pub wordbooks: Vec<Wordbook>,
+    pub active_wordbook_progress: Option<WordbookProgress>,
+    pub active_wordbook_batch: Vec<LexiconEntry>,
+    pub curriculum_units: Vec<CurriculumUnit>,
+    pub unit_progress: HashMap<String, UnitProgress>,
+    pub word_states: HashMap<String, UserWordState>,
+    pub dialogue_sessions: Vec<DialogueSession>,
+    pub ecdict_attached: bool,
+    pub ecdict_notice: Option<String>,
+    pub lexicon_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    SnapshotLoaded(Box<AppSnapshot>),
+    MaterialCreated(Material),
+    SegmentsLoaded {
+        material_id: Uuid,
+        segments: Vec<Segment>,
+    },
+    AiWordExplained {
+        word: String,
+        context: String,
+        result: WordExplanation,
+    },
+    AiSentenceSplit {
+        sentence: String,
+        result: SentenceAnalysis,
+    },
+    ItemSaved {
+        item: Item,
+        message: String,
+    },
+    CardSaved {
+        item: Item,
+        card: Card,
+    },
+    CardRated {
+        card_id: Uuid,
+        next_due_ms: i64,
+    },
+    VocabUpdated {
+        item_id: Uuid,
+        translation: Option<String>,
+        note: Option<String>,
+    },
+    ListeningImported {
+        material: Material,
+        segments: Vec<Segment>,
+        copied_audio: PathBuf,
+    },
+    DictationCardCreated {
+        segment_id: Uuid,
+        card: Card,
+        diff: DictationDiff,
+    },
+    SpeakingPromptsSeeded(usize),
+    SpeakingTargetReady(Item),
+    SpeakingTranscribed {
+        audio_path: PathBuf,
+        transcript: String,
+    },
+    SpeakingFeedbackReady {
+        session: SpeakingSession,
+        feedback: SpeakingFeedback,
+    },
+    MistakesSaved {
+        mistake_count: usize,
+        card_created: bool,
+    },
+    MistakeResolved(Uuid),
+    DataExported(PathBuf),
+
+    // v2 events
+    ProfileSaved {
+        profile: LearnerProfile,
+        toast: Option<String>,
+        refresh: bool,
+    },
+    WordbookBatchLoaded {
+        wordbook_id: String,
+        progress: WordbookProgress,
+        batch: Vec<LexiconEntry>,
+    },
+    WordStateUpdated(UserWordState),
+    WordAddedToReview {
+        lemma: String,
+        created_new: bool,
+        word_state: UserWordState,
+    },
+    LexiconLookupReady {
+        surface: String,
+        context: String,
+        line_idx: usize,
+        tok_idx: usize,
+        entry: Option<LexiconEntry>,
+        state: Option<UserWordState>,
+    },
+    UnitProgressSaved(UnitProgress),
+    CustomUnitGenerated(CurriculumUnit),
+    RoleplaySessionStarted {
+        session: DialogueSession,
+        turns: Vec<DialogueTurn>,
+    },
+    RoleplayReplyReady {
+        session_id: Uuid,
+        user_turn: DialogueTurn,
+        assistant_turn: DialogueTurn,
+        reply: RoleplayReply,
+    },
+    RoleplayTranscribed {
+        transcript: String,
+    },
+    EcdictStatusChanged {
+        attached: bool,
+        path: Option<String>,
+        message: String,
+    },
+    AiConfigSaved {
+        config: AiConfig,
+        sources: AiConfigSources,
+    },
+    AiConnectionTested(ConnectionTestResult),
+    TtsAudioCached {
+        path: PathBuf,
+        text: String,
+        line_idx: Option<usize>,
+    },
+    TtsFallbackLocal {
+        text: String,
+        reason: String,
+        line_idx: Option<usize>,
+    },
+    MistakeQueueReady {
+        cards: Vec<Card>,
+    },
+    WarmupVoiceTranscribed {
+        card_id: Uuid,
+        audio_path: PathBuf,
+        transcript: String,
+    },
+    Error {
+        scope: ErrorScope,
+        message: String,
+        retryable: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorScope {
+    Global,
+    Ai,
+    Listening,
+    Speaking,
+    Review,
+    Vocabulary,
+    Reader,
+    Stats,
+    // v2 scopes
+    Onboarding,
+    Guided,
+    Wordbook,
+    Roleplay,
+    Tts,
+    Settings,
+}

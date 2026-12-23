@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/storage",
+    "crates/ai",
+    "crates/audio",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+english-core = { path = "crates/core" }
+english-storage = { path = "crates/storage" }
+english-ai = { path = "crates/ai" }
+english-audio = { path = "crates/audio" }
+antd-rune = { path = "../antd-rune/crates/antd-rune", features = ["native-host"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "2f12e32251a2828fcb62d2ac955e03d8eb1ee891", features = ["speech"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+fsrs = "6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "net", "io-util"] }
+reqwest = { version = "0.12", features = ["json", "multipart"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+toml = "0.8"
+dirs = "6"
+rand = "0.8"
+sha2 = "0.10"
+tempfile = "3"
+
+# Prevent multi-GB debug info link spikes on Windows debug/test builds.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.test]
+opt-level = 2
+
+[profile.test.package."*"]
+opt-level = 2
