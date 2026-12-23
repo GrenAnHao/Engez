@@ -673,11 +673,54 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
         }
     };
 
+    let total_prompts = gs.unit.payload.speaking_prompts.len();
+    let cur_prompt_idx = gs.speaking_idx.min(total_prompts.saturating_sub(1));
+    let prompt_switcher = (total_prompts > 1).then(|| {
+        row()
+            .w_full()
+            .justify_between()
+            .center_y()
+            .child(
+                Tag::new(format!("口语任务 {} / {total_prompts}", cur_prompt_idx + 1))
+                    .color(TagColor::Processing)
+                    .build(ui),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        Button::new("上一题")
+                            .key("guided-speak-prev")
+                            .size(ComponentSize::Small)
+                            .disabled(cur_prompt_idx == 0)
+                            .on_press(move |st: &mut AppState| {
+                                if cur_prompt_idx > 0 {
+                                    st.guided_switch_speaking_prompt(cur_prompt_idx - 1);
+                                }
+                            })
+                            .build(ui),
+                    )
+                    .child(
+                        Button::new("下一题")
+                            .key("guided-speak-next")
+                            .size(ComponentSize::Small)
+                            .disabled(cur_prompt_idx + 1 >= total_prompts)
+                            .on_press(move |st: &mut AppState| {
+                                if cur_prompt_idx + 1 < total_prompts {
+                                    st.guided_switch_speaking_prompt(cur_prompt_idx + 1);
+                                }
+                            })
+                            .build(ui),
+                    ),
+            )
+    });
+
     let demo_text = sp.template_a1.clone();
     let prompt_en = sp.prompt_en.clone();
     col()
         .w_full()
         .gap(16.0)
+        .children(prompt_switcher)
         .child(
             text(&sp.prompt_zh)
                 .font(TextStyle::new(18.0, 600.0).lh(26.0))

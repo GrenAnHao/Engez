@@ -5,7 +5,7 @@ use english_core::{
 };
 use rune::{Cursor, El, TextStyle, col, el, row, text};
 
-use crate::state::{AppState, GrowthTab};
+use crate::state::{AppState, GrowthTab, NavRoute};
 use crate::state_v2::WordLookupState;
 use crate::views::common::soft_shadow;
 
@@ -266,6 +266,120 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
     let ai_ctx = lookup.context.clone();
     let has_ai = s.ai.has_api_key();
 
+    let unit_exprs: &[english_core::UnitKeyExpression] = if s.route == NavRoute::GuidedSession {
+        s.guided
+            .as_ref()
+            .map(|g| g.unit.payload.key_vocab.as_slice())
+            .unwrap_or(&[])
+    } else {
+        s.graded_reader_unit_id
+            .as_deref()
+            .and_then(|id| s.curriculum_units.iter().find(|u| u.id == id))
+            .or_else(|| s.recommended_unit())
+            .or_else(|| s.curriculum_units.first())
+            .map(|u| u.payload.key_vocab.as_slice())
+            .unwrap_or(&[])
+    };
+    let detected_phrases =
+        english_core::detect_phrases_at_token(&lookup.context, &lookup.surface, unit_exprs);
+    let phrases_panel = (!detected_phrases.is_empty()).then(|| {
+        let theme = ui.theme();
+        let mut items_col = col().w_full().gap(6.0).child(
+            text("语境固定搭配")
+                .font(theme.font_sm())
+                .color(theme.primary.text),
+        );
+        for (pi, dp) in detected_phrases.into_iter().enumerate() {
+            let speak_p = dp.phrase.clone();
+            let add_p = dp.phrase.clone();
+            let add_m = dp.meaning_zh.clone();
+            let add_ctx = lookup.context.clone();
+            let badge_label = if dp.from_unit { "本课词组" } else { "高频搭配" };
+            let badge_color = if dp.from_unit {
+                TagColor::Processing
+            } else {
+                TagColor::Success
+            };
+            items_col = items_col.child(
+                el().w_full()
+                    .radius(6.0)
+                    .fill(theme.color_bg_container)
+                    .border(1.0, theme.color_border_secondary)
+                    .padding(8.0)
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(4.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .center_y()
+                                    .gap(6.0)
+                                    .child(
+                                        row()
+                                            .gap(6.0)
+                                            .center_y()
+                                            .child(
+                                                text(&dp.phrase)
+                                                    .font(theme.font_strong())
+                                                    .color(theme.color_text),
+                                            )
+                                            .child(Tag::new(badge_label).color(badge_color).build(ui)),
+                                    )
+                                    .child(
+                                        row()
+                                            .gap(4.0)
+                                            .child(
+                                                Button::new("朗读")
+                                                    .key(format!("pop-phrase-tts-{lemma}-{pi}"))
+                                                    .size(ComponentSize::Small)
+                                                    .text_btn()
+                                                    .icon(&icons::PLAY_CIRCLE)
+                                                    .on_press(move |st: &mut AppState| {
+                                                        st.speak_english(&speak_p);
+                                                    })
+                                                    .build(ui),
+                                            )
+                                            .child(
+                                                Button::new("短语入复习")
+                                                    .key(format!("pop-phrase-rev-{lemma}-{pi}"))
+                                                    .size(ComponentSize::Small)
+                                                    .on_press(move |st: &mut AppState| {
+                                                        st.add_word_to_review(
+                                                            add_p.clone(),
+                                                            add_m.clone(),
+                                                            Some(add_ctx.clone()),
+                                                            Some("phrase".to_owned()),
+                                                        );
+                                                    })
+                                                    .build(ui),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                text(&dp.meaning_zh)
+                                    .font(theme.font_sm())
+                                    .color(theme.color_text)
+                                    .wrap(),
+                            )
+                            .children(dp.note.as_deref().map(|n| {
+                                text(n)
+                                    .font(theme.font_sm())
+                                    .color(theme.color_text_secondary)
+                                    .wrap()
+                            })),
+                    ),
+            );
+        }
+        el().w_full()
+            .radius(8.0)
+            .fill(theme.primary.bg)
+            .border(1.0, theme.primary.border)
+            .padding(8.0)
+            .child(items_col)
+    });
+
     col()
         .w_full()
         .gap(10.0)
@@ -287,6 +401,7 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
                 ),
         )
         .child(Paragraph::new(&meaning).build(ui))
+        .children(phrases_panel)
         .children(example.map(|ex| {
             let speak_ex = ex.clone();
             row()

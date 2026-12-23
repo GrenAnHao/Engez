@@ -527,3 +527,63 @@ fn expanded_wordbooks_have_real_scale_and_resolve_extended_entries() {
     assert_eq!(second.wordbooks_inserted, 0);
     assert_eq!(second.wordbook_words_inserted, 0);
 }
+
+#[test]
+fn builtin_units_have_rich_depth_and_in_place_upgrade_preserves_progress() {
+    let (_dir, storage) = setup_seeded();
+    let units = storage.list_curriculum_units(None, None).unwrap();
+    assert_eq!(units.len(), 15);
+    for u in &units {
+        assert!(u.payload.lines.len() >= 6, "{} lines={}", u.slug, u.payload.lines.len());
+        assert!(u.payload.key_vocab.len() >= 5, "{} vocab={}", u.slug, u.payload.key_vocab.len());
+        assert!(u.payload.exercises.len() >= 4, "{} ex={}", u.slug, u.payload.exercises.len());
+        assert!(
+            u.payload.speaking_prompts.len() >= 2,
+            "{} speaking_prompts={}",
+            u.slug,
+            u.payload.speaking_prompts.len()
+        );
+    }
+
+    // Simulate an older DB containing a stale builtin unit payload plus saved user progress.
+    let target = units[0].clone();
+    storage
+        .upsert_unit_progress(&UnitProgress {
+            unit_id: target.id.clone(),
+            stage: UnitStage::Completed,
+            best_score: Some(88),
+            last_step_idx: 4,
+            completed_at: Some(1234),
+            updated_at: 1234,
+        })
+        .unwrap();
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("upgrade.db");
+    let st2 = Storage::open(&db_path).unwrap();
+    st2.migrate().unwrap();
+    st2.seed_builtin_assets(1_000).unwrap();
+    st2.upsert_unit_progress(&UnitProgress {
+        unit_id: target.id.clone(),
+        stage: UnitStage::Completed,
+        best_score: Some(88),
+        last_step_idx: 4,
+        completed_at: Some(1234),
+        updated_at: 1234,
+    })
+    .unwrap();
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute(
+            "UPDATE curriculum_units SET payload_json = '{\"lines\":[],\"key_vocab\":[],\"exercises\":[],\"speaking_prompts\":[]}' WHERE id = ?1",
+            [&target.id],
+        )
+        .unwrap();
+    }
+    let report = st2.seed_builtin_assets(2_000).unwrap();
+    assert_eq!(report.units_inserted, 0);
+    let upgraded = st2.get_curriculum_unit(&target.id).unwrap().unwrap();
+    assert!(upgraded.payload.lines.len() >= 6);
+    let prog = st2.get_unit_progress(&target.id).unwrap().expect("unit_progress must survive upgrade");
+    assert_eq!(prog.stage, UnitStage::Completed);
+    assert_eq!(prog.best_score, Some(88));
+}

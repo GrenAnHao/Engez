@@ -409,3 +409,90 @@ fn deepseek_reports_no_remote_asr_and_settings_saves_whisper_cpp_model() {
     state.growth_tab = GrowthTab::Settings;
     let _ = build_shell(&state, &ui);
 }
+
+#[test]
+fn daily_goals_persist_and_ecdict_download_cancels_cleanly() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    let mut state = AppState::new_with_paths(
+        paths,
+        AiConfig::default(),
+        Rc::new(antd_rune::NoopHost),
+    );
+    state.speaking_seed_attempted = true;
+    state.refresh_all();
+    wait_for_events(&mut state, 1);
+
+    // 1. Daily goal updates persist and clamp.
+    state.set_daily_goals(30, 25);
+    wait_for_events(&mut state, 1);
+    assert_eq!(state.profile.daily_minutes, 30);
+    assert_eq!(state.profile.daily_new_words, 25);
+    let stored = state.storage.lock().unwrap().get_learner_profile().unwrap().unwrap();
+    assert_eq!(stored.daily_minutes, 30);
+    assert_eq!(stored.daily_new_words, 25);
+
+    // 2. Cancelling an in-flight download stops cleanly and deletes temp files.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let url = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = socket.read(&mut req_buf).await;
+                let chunk = vec![b'x'; 64 * 1024];
+                let total = chunk.len() * 50;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                for _ in 0..50 {
+                    if socket.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            }
+        });
+        format!("http://{addr}/slow-ecdict.zip")
+    });
+
+    state.download_and_attach_ecdict_from_url(url);
+    assert!(state.settings_draft.ecdict_downloading);
+    std::thread::sleep(Duration::from_millis(60));
+    state.cancel_ecdict_download();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while state.settings_draft.ecdict_downloading && std::time::Instant::now() < deadline {
+        state.drain_events();
+        if state.settings_draft.ecdict_downloading {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    state.drain_events();
+    assert!(!state.settings_draft.ecdict_downloading);
+    assert!(!state.ecdict_attached);
+    assert!(
+        state
+            .settings_draft
+            .ecdict_notice
+            .as_ref()
+            .is_some_and(|(ok, msg)| !ok && msg.contains("已取消")),
+        "expected cancellation notice, got {:?}",
+        state.settings_draft.ecdict_notice
+    );
+    assert!(!state.paths.dict_dir.join("ecdict.download.tmp").exists());
+    assert!(!state.paths.dict_dir.join("ecdict.sqlite.tmp").exists());
+
+    let theme = state.theme();
+    let ui = UiCtx::new(
+        theme,
+        state.locale.clone(),
+        state.store.clone(),
+        Rc::clone(&state.host),
+    );
+    state.route = NavRoute::GrowthSettings;
+    state.growth_tab = GrowthTab::Settings;
+    let _ = build_shell(&state, &ui);
+}

@@ -225,6 +225,7 @@ pub struct AppState {
     pub dialogue_sessions: Vec<DialogueSession>,
     pub ecdict_attached: bool,
     pub ecdict_entry_count: Option<usize>,
+    pub ecdict_cancel_flag: Option<Arc<AtomicBool>>,
     pub lexicon_count: usize,
 
     // v2 Learn roadmap & AI custom lesson generator
@@ -455,6 +456,7 @@ impl AppState {
             dialogue_sessions: Vec::new(),
             ecdict_attached: false,
             ecdict_entry_count: None,
+            ecdict_cancel_flag: None,
             lexicon_count: 0,
             roadmap_cefr_filter: None,
             custom_unit_prompt_edit: TextEdit::default(),
@@ -1158,6 +1160,7 @@ impl AppState {
                 entry_count,
                 message,
             } => {
+                self.ecdict_cancel_flag = None;
                 self.settings_draft.ecdict_downloading = false;
                 self.settings_draft.ecdict_download_stage = None;
                 self.settings_draft.ecdict_download_pct = if attached { 100.0 } else { 0.0 };

@@ -770,12 +770,19 @@ fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
         .find(|u| u.slug == "a2-morning-habit")
         .unwrap()
         .clone();
-    assert_eq!(a2_unit.payload.exercises.len(), 3);
+    assert!(a2_unit.payload.exercises.len() >= 4);
+    let expected_non_dictation = a2_unit
+        .payload
+        .exercises
+        .iter()
+        .filter(|e| e.kind != ExerciseKind::Dictation)
+        .count();
     state.start_guided_session(&a2_unit.id);
     {
         let gs = state.guided.as_ref().unwrap();
         let active = gs.active_drill_indices();
-        assert_eq!(active.len(), 2, "A2 should exclude dictation exercise");
+        assert_eq!(active.len(), expected_non_dictation);
+        assert!(active.len() < a2_unit.payload.exercises.len(), "A2 should exclude dictation exercise");
         assert!(active.iter().all(|&i| a2_unit.payload.exercises[i].kind != ExerciseKind::Dictation));
         let ch = gs.warmup_challenge.as_ref().unwrap();
         assert_eq!(ch.meta.english_target, "algorithm");

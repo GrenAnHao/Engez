@@ -6,6 +6,7 @@ pub mod dictation;
 pub mod error;
 pub mod lexicon;
 pub mod model;
+pub mod phrases;
 pub mod profile;
 pub mod scheduler;
 pub mod session;
@@ -33,6 +34,7 @@ pub use model::{
     Mistake, MistakeSource, Rating, Review, ReviewOutcome, Segment, Skill, SpeakingSession,
     infer_card_type,
 };
+pub use phrases::{DetectedPhrase, detect_phrases_at_token};
 pub use profile::{
     CefrLevel, LearnerGoal, LearnerProfile, ListeningDrillKind, PLACEMENT_TOTAL_QUESTIONS,
     PlacementEngine, PlacementQuestion, PlacementQuestionKind, PlacementResult,

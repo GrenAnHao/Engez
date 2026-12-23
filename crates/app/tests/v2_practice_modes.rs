@@ -582,3 +582,71 @@ fn wordbook_quiz_first_choice_spelling_browse_and_shortcuts() {
     assert!(state.handle_global_key(&enter_ev, &mut tx));
     assert!(state.wordbook_study.revealed);
 }
+
+#[test]
+fn reader_popover_detects_phrase_collocations_and_guided_speaking_switches_prompts() {
+    use english_app::state_v2::WordLookupState;
+    use english_core::GuidedStep;
+
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    let mut state = AppState::new_with_paths(
+        paths,
+        AiConfig::default(),
+        Rc::new(antd_rune::NoopHost),
+    );
+    state.speaking_seed_attempted = true;
+    state.refresh_all();
+    wait_for_events(&mut state, 1);
+
+    // 1. Reader popover detects unit & built-in collocation "pay by card".
+    let cafe = state
+        .curriculum_units
+        .iter()
+        .find(|u| u.slug == "a1-first-cafe")
+        .unwrap()
+        .clone();
+    state.graded_reader_unit_id = Some(cafe.id.clone());
+    state.reader_lookup_popover = Some(WordLookupState {
+        surface: "card".to_owned(),
+        context: "No, thank you. Can I pay by card?".to_owned(),
+        line_idx: 3,
+        tok_idx: 6,
+        entry: None,
+        state: None,
+    });
+    let hits = english_core::detect_phrases_at_token(
+        "No, thank you. Can I pay by card?",
+        "card",
+        &cafe.payload.key_vocab,
+    );
+    assert!(hits.iter().any(|p| p.phrase == "pay by card" && p.from_unit));
+
+    let theme = state.theme();
+    let ui = UiCtx::new(
+        theme,
+        state.locale.clone(),
+        state.store.clone(),
+        Rc::clone(&state.host),
+    );
+    state.route = NavRoute::Practice(PracticeTab::GradedReader);
+    let _ = build_shell(&state, &ui);
+
+    // 2. Guided speaking switches between prompt 0 and prompt 1 cleanly.
+    state.start_guided_session(&cafe.id);
+    while state
+        .guided
+        .as_ref()
+        .and_then(|g| g.session.current_step())
+        != Some(&GuidedStep::UnitSpeaking)
+    {
+        state.guided_next_step();
+    }
+    assert!(state.guided.as_ref().unwrap().unit.payload.speaking_prompts.len() >= 2);
+    state.guided.as_mut().unwrap().speaking_user_edit = rune::TextEdit::new("draft answer");
+    state.guided_switch_speaking_prompt(1);
+    let gs = state.guided.as_ref().unwrap();
+    assert_eq!(gs.speaking_idx, 1);
+    assert!(gs.speaking_user_edit.text.is_empty());
+    let _ = build_shell(&state, &ui);
+}

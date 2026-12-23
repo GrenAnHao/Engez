@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use english_ai::{
     AiClient, AiConfig, ConnectionTestResult, DEFAULT_TTS_MODEL, DEFAULT_TTS_VOICE, GeneratedUnit,
@@ -395,6 +396,8 @@ impl Default for RoleplayState {
 
 pub const DEFAULT_ECDICT_DOWNLOAD_URL: &str =
     "https://github.com/skywind3000/ECDICT/releases/download/1.0.28/ecdict-sqlite-28.zip";
+pub const MIRROR_ECDICT_DOWNLOAD_URL: &str =
+    "https://gh-proxy.com/https://github.com/skywind3000/ECDICT/releases/download/1.0.28/ecdict-sqlite-28.zip";
 
 #[derive(Debug, Clone)]
 pub struct SettingsDraft {
@@ -1178,6 +1181,20 @@ impl AppState {
                 .position(|st| *st == GuidedStep::UnitDrill)
         {
             gs.session.current_step_idx = pos;
+        }
+    }
+
+    pub fn guided_switch_speaking_prompt(&mut self, next_idx: usize) {
+        self.stop_warmup_recording_if_active();
+        if let Some(gs) = self.guided.as_mut()
+            && next_idx < gs.unit.payload.speaking_prompts.len()
+        {
+            gs.speaking_idx = next_idx;
+            gs.speaking_user_edit = TextEdit::default();
+            gs.speaking_last_audio_path = None;
+            gs.speaking_check = None;
+            gs.speaking_asr_status = AsyncStatus::Idle;
+            gs.speaking_ai_status = AsyncStatus::Idle;
         }
     }
 
@@ -3000,6 +3017,39 @@ impl AppState {
         });
     }
 
+    pub fn set_daily_goals(&mut self, daily_minutes: i32, daily_new_words: i32) {
+        let mins = daily_minutes.clamp(5, 120);
+        let words = daily_new_words.clamp(5, 100);
+        let words_changed = self.profile.daily_new_words != words;
+        if self.profile.daily_minutes == mins && !words_changed {
+            return;
+        }
+        let mut updated = self.profile.clone();
+        updated.daily_minutes = mins;
+        updated.daily_new_words = words;
+        updated.updated_at = now_utc_ms();
+        self.profile.daily_minutes = mins;
+        self.profile.daily_new_words = words;
+        self.save_learner_profile_opts(
+            updated,
+            false,
+            Some(format!("已更新每日目标：{mins} 分钟 / {words} 词")),
+            false,
+        );
+        if words_changed
+            && let Some(wb_id) = self.profile.active_wordbook_id.clone()
+        {
+            self.load_wordbook_batch(wb_id, words as usize);
+        }
+    }
+
+    pub fn cancel_ecdict_download(&mut self) {
+        if let Some(flag) = self.ecdict_cancel_flag.as_ref() {
+            flag.store(true, Ordering::SeqCst);
+            self.settings_draft.ecdict_download_stage = Some("正在取消下载...".to_owned());
+        }
+    }
+
     pub fn download_and_attach_ecdict(&mut self) {
         let raw = self.settings_draft.ecdict_url_edit.text.trim().to_owned();
         let url = if raw.is_empty() {
@@ -3029,6 +3079,8 @@ impl AppState {
         self.settings_draft.ecdict_download_pct = 0.0;
         self.settings_draft.ecdict_download_stage = Some("正在连接下载源...".to_owned());
         self.settings_draft.ecdict_notice = None;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.ecdict_cancel_flag = Some(Arc::clone(&cancel_flag));
 
         let storage = Arc::clone(&self.storage);
         let mut profile = self.profile.clone();
@@ -3040,6 +3092,7 @@ impl AppState {
         self.runtime.spawn(async move {
             let zip_tmp = dict_dir.join("ecdict.download.tmp");
             let sqlite_tmp = dict_dir.join("ecdict.sqlite.tmp");
+            const CANCELLED: &str = "__CANCELLED__";
 
             let run = async {
                 use tokio::io::AsyncWriteExt as _;
@@ -3074,6 +3127,9 @@ impl AppState {
                     .await
                     .map_err(|e| format!("读取下载流失败：{e}"))?
                 {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Err(CANCELLED.to_owned());
+                    }
                     file.write_all(&chunk)
                         .await
                         .map_err(|e| format!("写入下载文件失败：{e}"))?;
@@ -3119,8 +3175,12 @@ impl AppState {
                 let dest_c = dest.clone();
                 let tx_c = tx.clone();
                 let waker_c = waker.clone();
+                let cancel_flag_c = Arc::clone(&cancel_flag);
                 let res = tokio::task::spawn_blocking(
                     move || -> Result<(String, Option<usize>), String> {
+                        if cancel_flag_c.load(Ordering::SeqCst) {
+                            return Err(CANCELLED.to_owned());
+                        }
                         let zfile = std::fs::File::open(&zip_tmp_c)
                             .map_err(|e| format!("打开下载压缩包失败：{e}"))?;
                         let mut archive = zip::ZipArchive::new(zfile)
@@ -3168,6 +3228,9 @@ impl AppState {
                             w();
                         }
 
+                        if cancel_flag_c.load(Ordering::SeqCst) {
+                            return Err(CANCELLED.to_owned());
+                        }
                         let mut st = storage.lock().map_err(|e| e.to_string())?;
                         // Detach before replacing on Windows so SQLite releases the file handle.
                         st.detach_external_ecdict();
@@ -3209,11 +3272,16 @@ impl AppState {
                 Err(message) => {
                     let _ = std::fs::remove_file(&zip_tmp);
                     let _ = std::fs::remove_file(&sqlite_tmp);
+                    let display_msg = if message == CANCELLED {
+                        "已取消完整 ECDICT 下载，继续使用内置离线词典。".to_owned()
+                    } else {
+                        format!("下载或挂载失败：{message}")
+                    };
                     let _ = tx.send(AppEvent::EcdictStatusChanged {
                         attached: prev_attached,
                         path: prev_path,
                         entry_count: prev_count,
-                        message: format!("下载或挂载失败：{message}"),
+                        message: display_msg,
                     });
                 }
             }

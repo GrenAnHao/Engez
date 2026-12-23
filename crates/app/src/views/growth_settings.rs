@@ -196,8 +196,47 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                         st.select_wordbook(val.to_owned());
                                     })
                                     .build(ui),
-                            )
-                            .child(Text::new(format!("每日目标 {} 分钟 / {} 词", s.profile.daily_minutes, s.profile.daily_new_words)).secondary().build(ui)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(Text::new("每日学习时长：").secondary().build(ui))
+                            .children([10, 15, 20, 30, 45].into_iter().map(|mins| {
+                                let active = s.profile.daily_minutes == mins;
+                                let cur_words = s.profile.daily_new_words;
+                                let mut btn = Button::new(format!("{mins} 分钟"))
+                                    .key(format!("set-daily-min-{mins}"))
+                                    .size(ComponentSize::Small)
+                                    .on_press(move |st: &mut AppState| {
+                                        st.set_daily_goals(mins, cur_words);
+                                    });
+                                if active {
+                                    btn = btn.primary();
+                                }
+                                btn.build(ui)
+                            })),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(Text::new("每日新词目标：").secondary().build(ui))
+                            .children([10, 15, 20, 30, 50].into_iter().map(|words| {
+                                let active = s.profile.daily_new_words == words;
+                                let cur_mins = s.profile.daily_minutes;
+                                let mut btn = Button::new(format!("{words} 词"))
+                                    .key(format!("set-daily-words-{words}"))
+                                    .size(ComponentSize::Small)
+                                    .on_press(move |st: &mut AppState| {
+                                        st.set_daily_goals(cur_mins, words);
+                                    });
+                                if active {
+                                    btn = btn.primary();
+                                }
+                                btn.build(ui)
+                            })),
                     ),
             ),
         ui,
@@ -241,7 +280,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             ),
                     )
                     .child(
-                        Text::new("内置覆盖牛津 3000、柯林斯星级、中高考、四六级、考研、雅思、托福、GRE 及高频词；也可一键下载官方完整版 ECDICT（约 340 万词条，MIT 协议）作为离线兜底词库。")
+                        Text::new("内置覆盖牛津 3000、柯林斯星级、中高考、四六级、考研、雅思、托福、GRE 及高频词；也可一键下载官方完整版 ECDICT（约 340 万词条，MIT 协议）作为离线兜底词库。压缩包约 207 MB，解压后约 600 MB，请预留至少 900 MB 临时磁盘空间（挂载后自动清理临时包）。")
                             .secondary()
                             .build(ui),
                     )
@@ -268,6 +307,13 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                 .on_press(|st: &mut AppState| st.download_and_attach_ecdict())
                                 .build(ui),
                             )
+                            .children(s.settings_draft.ecdict_downloading.then(|| {
+                                Button::new("取消下载")
+                                    .key("set-ecdict-cancel-btn")
+                                    .danger(true)
+                                    .on_press(|st: &mut AppState| st.cancel_ecdict_download())
+                                    .build(ui)
+                            }))
                             .child(
                                 FilePicker::new("set-ecdict-picker")
                                     .label("手动选择 ecdict.sqlite")
@@ -304,6 +350,19 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                         })
                                         .build(ui),
                                 ),
+                            )
+                            .child(
+                                Button::new("国内加速镜像")
+                                    .key("set-ecdict-url-mirror")
+                                    .text_btn()
+                                    .size(ComponentSize::Small)
+                                    .disabled(s.settings_draft.ecdict_downloading)
+                                    .on_press(|st: &mut AppState| {
+                                        st.settings_draft.ecdict_url_edit = rune::TextEdit::new(
+                                            crate::state_v2::MIRROR_ECDICT_DOWNLOAD_URL,
+                                        );
+                                    })
+                                    .build(ui),
                             )
                             .child(
                                 Button::new("恢复官方源")

@@ -127,6 +127,12 @@ impl Storage {
                  (id, slug, title, cefr, goal_tag, ord, est_minutes, origin, summary, payload_json, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
+            // Targeted UPDATE preserves unit_progress rows (avoids ON DELETE CASCADE).
+            let mut unit_update_stmt = tx.prepare(
+                "UPDATE curriculum_units
+                 SET title = ?2, summary = ?3, est_minutes = ?4, payload_json = ?5
+                 WHERE id = ?1 AND origin = 'builtin' AND payload_json != ?5",
+            )?;
             for u in &units {
                 let payload_json = serde_json::to_string(&u.payload)?;
                 let inserted = unit_stmt.execute(params![
@@ -142,6 +148,15 @@ impl Storage {
                     payload_json,
                     now_ms,
                 ])?;
+                if inserted == 0 {
+                    unit_update_stmt.execute(params![
+                        u.slug,
+                        u.title,
+                        u.summary,
+                        u.est_minutes,
+                        payload_json,
+                    ])?;
+                }
                 report.units_inserted += inserted;
             }
         }
