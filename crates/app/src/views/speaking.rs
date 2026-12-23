@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::events::{AsyncStatus, ErrorScope};
 use crate::state::{AppState, format_mm_ss};
-use crate::views::common::{elevated_card_pad, empty_block, page};
+use crate::views::common::{elevated_card_pad, empty_block, page, render_recording_level_meter};
 use crate::views::right_panel;
 
 pub fn view(s: &AppState, ui: &UiCtx) -> El {
@@ -282,6 +282,9 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         ),
                     ),
             )
+            .children(s.speaking_is_recording.then(|| {
+                render_recording_level_meter(ui, s.recording_level, s.speaking_recording_elapsed_ms)
+            }))
             .child(status_block)
     } else {
         empty_block(ui, "正在加载示例话题，或展开上方输入自定义目标句", None)

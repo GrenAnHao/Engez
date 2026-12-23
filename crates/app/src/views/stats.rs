@@ -26,7 +26,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         AsyncStatus::Idle => None,
         AsyncStatus::Loading(tip) => Some(Spin::new().spinning(true).tip(tip).build(ui)),
         AsyncStatus::Ready(path) => Some(
-            Alert::new(format!("已成功导出 7 表 JSON 备份：{}", path.display()))
+            Alert::new(format!("已成功导出完整 v2 JSON 备份（16 张表）：{}", path.display()))
                 .key("stats-export-ok")
                 .alert_type(AlertType::Success)
                 .show_icon(true)

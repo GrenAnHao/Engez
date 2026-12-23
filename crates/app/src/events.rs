@@ -51,13 +51,37 @@ pub struct AppSnapshot {
     pub word_states: HashMap<String, UserWordState>,
     pub dialogue_sessions: Vec<DialogueSession>,
     pub ecdict_attached: bool,
+    pub ecdict_entry_count: Option<usize>,
     pub ecdict_notice: Option<String>,
     pub lexicon_count: usize,
 }
 
 #[derive(Debug, Clone)]
+pub struct CardsAndStatsSnapshot {
+    pub items: Vec<Item>,
+    pub cards: Vec<Card>,
+    pub card_counts_by_item: HashMap<Uuid, usize>,
+    pub reviews: Vec<Review>,
+    pub speaking_sessions: Vec<SpeakingSession>,
+    pub plan: DailyPlan,
+    pub stats: StudyStats,
+}
+
+#[derive(Debug, Clone)]
+pub struct MistakesSnapshot {
+    pub mistakes: Vec<Mistake>,
+    pub items: Vec<Item>,
+    pub cards: Vec<Card>,
+    pub card_counts_by_item: HashMap<Uuid, usize>,
+    pub plan: DailyPlan,
+    pub stats: StudyStats,
+}
+
+#[derive(Debug, Clone)]
 pub enum AppEvent {
     SnapshotLoaded(Box<AppSnapshot>),
+    CardsAndStatsRefreshed(Box<CardsAndStatsSnapshot>),
+    MistakesRefreshed(Box<MistakesSnapshot>),
     MaterialCreated(Material),
     SegmentsLoaded {
         material_id: Uuid,
@@ -83,6 +107,8 @@ pub enum AppEvent {
     CardRated {
         card_id: Uuid,
         next_due_ms: i64,
+        requeue_card: Option<Card>,
+        from_review_queue: bool,
     },
     VocabUpdated {
         item_id: Uuid,
@@ -156,9 +182,15 @@ pub enum AppEvent {
     RoleplayTranscribed {
         transcript: String,
     },
+    EcdictDownloadProgress {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        stage: String,
+    },
     EcdictStatusChanged {
         attached: bool,
         path: Option<String>,
+        entry_count: Option<usize>,
         message: String,
     },
     AiConfigSaved {
@@ -183,6 +215,19 @@ pub enum AppEvent {
         card_id: Uuid,
         audio_path: PathBuf,
         transcript: String,
+    },
+    ReviewVoiceTranscribed {
+        card_id: Uuid,
+        audio_path: PathBuf,
+        transcript: String,
+    },
+    GuidedSpeakingTranscribed {
+        unit_id: String,
+        transcript: String,
+    },
+    GuidedSpeakingFeedbackReady {
+        unit_id: String,
+        feedback: SpeakingFeedback,
     },
     Error {
         scope: ErrorScope,

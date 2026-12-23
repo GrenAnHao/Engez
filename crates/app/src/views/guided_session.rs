@@ -1,18 +1,19 @@
 use antd_rune::icons;
 use antd_rune::prelude::*;
 use english_core::{
-    CardType, ExerciseKind, GuidedStep, Rating, SpeakingHintLevel, WarmupDrillKind,
-    WarmupEvalOutcome, WarmupModePreference, WordFamiliarity, build_typing_hint, compare_dictation,
+    ExerciseKind, GuidedStep, SpeakingHintLevel, WordFamiliarity, compare_dictation,
 };
-use rune::{Cursor, El, TextStyle, col, el, row, text};
+use rune::{El, TextStyle, col, el, row, text};
 
 use crate::events::AsyncStatus;
-use crate::state::{AppState, format_mm_ss};
+use crate::state::AppState;
 use crate::state_v2::{
     GuidedSessionState, resolve_exercise_compare_target, shuffled_exercise_options,
 };
+use crate::views::active_recall::{RecallHost, render_active_recall_body};
 use crate::views::common::{
-    card_type_label, elevated_card_pad, render_wavy_diff_panel, soft_shadow, wavy_error_input,
+    elevated_card_pad, render_recording_level_meter, render_wavy_diff_panel, soft_shadow,
+    wavy_error_input,
 };
 use crate::views::right_panel;
 use crate::views::word_lookup::{cefr_tag_color, render_clickable_line};
@@ -131,739 +132,19 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
 }
 
 fn render_warmup(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
-    let theme = ui.theme();
-    let Some(card) = gs.warmup_queue.first() else {
+    if gs.warmup_queue.is_empty() {
         return col()
             .w_full()
             .gap(12.0)
             .child(Text::new("热身复习已完成，继续进入本节内容。").build(ui));
-    };
-    let Some(challenge) = gs.warmup_challenge.as_ref() else {
+    }
+    if gs.warmup_challenge.is_none() {
         return col()
             .w_full()
             .gap(12.0)
             .child(Text::new("正在准备热身复习题...").secondary().build(ui));
-    };
-
-    let meta = &challenge.meta;
-    let total = gs.warmup_done + gs.warmup_queue.len();
-    let current_num = (gs.warmup_done + 1).min(total.max(1));
-    let pct = if total == 0 {
-        100.0
-    } else {
-        (gs.warmup_done as f32 / total as f32) * 100.0
-    };
-    let evaluated = gs.warmup_attempt.is_some() || gs.warmup_answer_shown;
-
-    let mode_segmented = Segmented::new(
-        "guided-warmup-mode",
-        vec![
-            SegmentedOption::new(WarmupModePreference::Auto.as_str(), "智能混合"),
-            SegmentedOption::new(WarmupModePreference::Choice.as_str(), "选义/选词"),
-            SegmentedOption::new(WarmupModePreference::Typing.as_str(), "拼写输入"),
-            SegmentedOption::new(WarmupModePreference::Voice.as_str(), "语音朗读"),
-        ],
-        gs.warmup_mode_pref.as_str(),
-    )
-    .on_change::<AppState>(|st, val, _| {
-        st.guided_set_warmup_mode(WarmupModePreference::from_str_lossy(val));
-    })
-    .build(ui);
-
-    let header = row()
-        .w_full()
-        .justify_between()
-        .center_y()
-        .gap(12.0)
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text("热身复习")
-                        .font(theme.font_lg_strong())
-                        .color(theme.color_text),
-                )
-                .child(
-                    Tag::new(format!("第 {current_num} / {total} 张"))
-                        .color(TagColor::Default)
-                        .build(ui),
-                )
-                .child(
-                    Tag::new(card_type_label(card.card_type))
-                        .color(TagColor::Processing)
-                        .build(ui),
-                )
-                .child(
-                    Tag::new(challenge.drill_kind.label_zh())
-                        .color(match challenge.drill_kind {
-                            WarmupDrillKind::Choice => TagColor::Success,
-                            WarmupDrillKind::Typing => TagColor::Warning,
-                            WarmupDrillKind::Voice => TagColor::Error,
-                        })
-                        .build(ui),
-                ),
-        )
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(mode_segmented)
-                .child(
-                    Button::new("跳过热身")
-                        .key("guided-skip-warmup")
-                        .text_btn()
-                        .size(ComponentSize::Small)
-                        .on_press(|st: &mut AppState| st.guided_next_step())
-                        .build(ui),
-                ),
-        );
-
-    let (instruction, prompt_main, show_prompt_audio, audio_label) = match challenge.drill_kind {
-        WarmupDrillKind::Choice => {
-            if let Some(choice) = challenge.choice.as_ref() {
-                let lbl = if card.card_type == CardType::Listening {
-                    "播放音频"
-                } else {
-                    "朗读发音"
-                };
-                (
-                    choice.instruction.as_str(),
-                    choice.prompt_text.as_str(),
-                    choice.show_audio_button,
-                    lbl,
-                )
-            } else {
-                ("请选择正确答案", meta.english_target.as_str(), true, "朗读发音")
-            }
-        }
-        WarmupDrillKind::Typing => {
-            if card.card_type == CardType::Listening {
-                (
-                    "点击播放音频，听写对应的英文内容",
-                    "请点击右侧「播放音频」仔细聆听后作答",
-                    true,
-                    "播放音频",
-                )
-            } else if card.card_type == CardType::Word {
-                (
-                    "根据中文释义拼写出对应英文单词",
-                    if meta.meaning_zh.is_empty() {
-                        "请拼写出对应的英文"
-                    } else {
-                        meta.meaning_zh.as_str()
-                    },
-                    false,
-                    "听发音提示",
-                )
-            } else {
-                (
-                    "根据中文提示输入对应的英文表达",
-                    meta.meaning_zh.as_str(),
-                    false,
-                    "听发音提示",
-                )
-            }
-        }
-        WarmupDrillKind::Voice => (
-            "请大声朗读下面的英文表达",
-            meta.english_target.as_str(),
-            true,
-            "听示范发音",
-        ),
-    };
-
-    let show_phonetic_on_prompt = matches!(
-        challenge.drill_kind,
-        WarmupDrillKind::Choice | WarmupDrillKind::Voice
-    ) && card.card_type == CardType::Word;
-
-    let prompt_meta_row = (meta.pos.is_some()
-        || (show_phonetic_on_prompt && meta.phonetic.is_some()))
-    .then(|| {
-        row()
-            .gap(8.0)
-            .center_y()
-            .children(meta.pos.as_deref().map(|p| {
-                Tag::new(p).color(TagColor::Default).build(ui)
-            }))
-            .children(
-                show_phonetic_on_prompt
-                    .then(|| meta.phonetic.as_deref())
-                    .flatten()
-                    .map(|ph| {
-                        text(ph)
-                            .font(theme.font_base())
-                            .color(theme.color_text_secondary)
-                    }),
-            )
-    });
-
-    let show_cloze = matches!(
-        challenge.drill_kind,
-        WarmupDrillKind::Choice | WarmupDrillKind::Typing
-    ) && challenge.cloze_example.is_some();
-
-    let prompt_box = el()
-        .w_full()
-        .radius(12.0)
-        .fill(theme.color_fill_quaternary)
-        .padding(20.0)
-        .child(
-            col()
-                .w_full()
-                .gap(10.0)
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .center_y()
-                        .gap(12.0)
-                        .child(
-                            text(instruction)
-                                .font(theme.font_sm())
-                                .color(theme.color_text_secondary)
-                                .wrap(),
-                        )
-                        .children(show_prompt_audio.then(|| {
-                            Button::new(audio_label)
-                                .key("guided-warmup-play-audio")
-                                .size(ComponentSize::Small)
-                                .icon(&icons::PLAY_CIRCLE)
-                                .on_press(|st: &mut AppState| st.guided_warmup_play_audio())
-                                .build(ui)
-                        })),
-                )
-                .child(
-                    text(prompt_main)
-                        .font(TextStyle::new(26.0, 600.0).lh(34.0))
-                        .color(theme.color_text)
-                        .wrap(),
-                )
-                .children(prompt_meta_row)
-                .children(
-                    (challenge.drill_kind == WarmupDrillKind::Voice
-                        && !meta.meaning_zh.is_empty()
-                        && !meta.meaning_zh.eq_ignore_ascii_case(&meta.english_target))
-                    .then(|| {
-                        text(&meta.meaning_zh)
-                            .font(theme.font_base())
-                            .color(theme.color_text_secondary)
-                            .wrap()
-                    }),
-                )
-                .children(show_cloze.then(|| {
-                    text(format!(
-                        "例句填空：{}",
-                        challenge.cloze_example.as_deref().unwrap_or_default()
-                    ))
-                    .font(theme.font_sm())
-                    .color(theme.color_text_secondary)
-                    .wrap()
-                })),
-        );
-
-    let interaction_body = match challenge.drill_kind {
-        WarmupDrillKind::Choice => {
-            let Some(choice) = challenge.choice.as_ref() else {
-                return col().child(Text::new("选项生成失败").secondary().build(ui));
-            };
-            let option_cols = choice.options.iter().enumerate().map(|(oi, opt)| {
-                let letter = match oi {
-                    0 => "A",
-                    1 => "B",
-                    2 => "C",
-                    _ => "D",
-                };
-                let is_picked = gs.warmup_selected_choice == Some(oi);
-                let is_correct = oi == choice.correct_index;
-
-                let (bg, border, badge_bg, badge_fg, text_color) = if evaluated {
-                    if is_correct {
-                        (
-                            theme.success.bg,
-                            theme.success.border,
-                            theme.success.base,
-                            rune::Color::WHITE,
-                            theme.success.text,
-                        )
-                    } else if is_picked {
-                        (
-                            theme.error.bg,
-                            theme.error.border,
-                            theme.error.base,
-                            rune::Color::WHITE,
-                            theme.error.text,
-                        )
-                    } else {
-                        (
-                            theme.color_bg_container,
-                            theme.color_border_secondary,
-                            theme.color_fill_secondary,
-                            theme.color_text_secondary,
-                            theme.color_text_secondary,
-                        )
-                    }
-                } else {
-                    (
-                        theme.color_bg_container,
-                        theme.color_border_secondary,
-                        theme.primary.bg,
-                        theme.primary.base,
-                        theme.color_text,
-                    )
-                };
-
-                let mut opt_card = el()
-                    .key(format!("guided-warmup-choice-{oi}"))
-                    .w_full()
-                    .radius(10.0)
-                    .fill(bg)
-                    .border(1.0, border)
-                    .px(16.0)
-                    .py(14.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .gap(12.0)
-                            .child(
-                                el().w(26.0)
-                                    .h(26.0)
-                                    .radius(6.0)
-                                    .fill(badge_bg)
-                                    .center()
-                                    .child(
-                                        text(letter)
-                                            .font(theme.font_strong())
-                                            .color(badge_fg),
-                                    ),
-                            )
-                            .child(
-                                el().grow(1.0).min_w(0.0).child(
-                                    text(opt)
-                                        .font(theme.font_base())
-                                        .color(text_color)
-                                        .wrap(),
-                                ),
-                            ),
-                    );
-                if !evaluated {
-                    opt_card = opt_card
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |st: &mut AppState| st.guided_warmup_choose_option(oi));
-                }
-                Col::new(12, soft_shadow(opt_card, theme))
-            });
-
-            col()
-                .w_full()
-                .gap(12.0)
-                .child(Row::new().gutter(12.0, 12.0).cols(option_cols).build(ui))
-                .children((!evaluated).then(|| {
-                    row().justify_end().child(
-                        Button::new("不会，直接看答案")
-                            .key("guided-warmup-giveup")
-                            .text_btn()
-                            .size(ComponentSize::Small)
-                            .on_press(|st: &mut AppState| st.guided_warmup_reveal_answer())
-                            .build(ui),
-                    )
-                }))
-        }
-        WarmupDrillKind::Typing => {
-            let hint_text = build_typing_hint(&meta.english_target, gs.warmup_hint_level);
-            let live_error_ranges = if matches!(
-                gs.warmup_attempt,
-                Some(WarmupEvalOutcome::Incorrect { .. })
-            ) && !gs.warmup_input_edit.text.trim().is_empty()
-            {
-                compare_dictation(&meta.english_target, &gs.warmup_input_edit.text)
-                    .wrong_actual_ranges
-            } else {
-                Vec::new()
-            };
-            let is_typing_ok =
-                matches!(gs.warmup_attempt, Some(WarmupEvalOutcome::Correct { .. }));
-            col()
-                .w_full()
-                .gap(12.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(10.0)
-                        .center_y()
-                        .child(
-                            el().grow(1.0).min_w(0.0).child(wavy_error_input(
-                                ui,
-                                format!("guided-warmup-input-{}", card.id),
-                                &gs.warmup_input_edit,
-                                if card.card_type == CardType::Word {
-                                    "输入对应的英文单词，回车提交核对..."
-                                } else {
-                                    "输入对应的英文句子，回车提交核对..."
-                                },
-                                &live_error_ranges,
-                                is_typing_ok,
-                                |st: &mut AppState| {
-                                    &mut st
-                                        .guided
-                                        .as_mut()
-                                        .expect("guided active")
-                                        .warmup_input_edit
-                                },
-                                |st: &mut AppState, _| {
-                                    st.guided_warmup_submit_typing();
-                                },
-                            )),
-                        )
-                        .child(
-                            Button::new("提交核对")
-                                .key("guided-warmup-submit")
-                                .primary()
-                                .on_press(|st: &mut AppState| st.guided_warmup_submit_typing())
-                                .build(ui),
-                        ),
-                )
-                .children((gs.warmup_hint_level > 0 && !hint_text.is_empty()).then(|| {
-                    Alert::new(format!("提示：{hint_text}"))
-                        .key("guided-warmup-hint-box")
-                        .alert_type(AlertType::Info)
-                        .show_icon(true)
-                        .build(ui)
-                }))
-                .children((!evaluated).then(|| {
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .center_y()
-                        .child(
-                            row()
-                                .gap(8.0)
-                                .center_y()
-                                .child(
-                                    Button::new("听发音提示")
-                                        .key("guided-warmup-typing-audio")
-                                        .size(ComponentSize::Small)
-                                        .icon(&icons::PLAY_CIRCLE)
-                                        .on_press(|st: &mut AppState| st.guided_warmup_play_audio())
-                                        .build(ui),
-                                )
-                                .child(
-                                    Button::new(if gs.warmup_hint_level == 0 {
-                                        "字母提示"
-                                    } else {
-                                        "更多提示"
-                                    })
-                                    .key("guided-warmup-hint-btn")
-                                    .size(ComponentSize::Small)
-                                    .icon(&icons::BULB)
-                                    .disabled(gs.warmup_hint_level >= 2)
-                                    .on_press(|st: &mut AppState| st.guided_warmup_request_hint())
-                                    .build(ui),
-                                ),
-                        )
-                        .child(
-                            Button::new("不会，直接看答案")
-                                .key("guided-warmup-giveup")
-                                .text_btn()
-                                .size(ComponentSize::Small)
-                                .on_press(|st: &mut AppState| st.guided_warmup_reveal_answer())
-                                .build(ui),
-                        )
-                }))
-        }
-        WarmupDrillKind::Voice => {
-            let rec_label = if s.speaking_is_recording {
-                format!("停止录音 ({})", format_mm_ss(s.speaking_recording_elapsed_ms))
-            } else {
-                "开始录音朗读".to_owned()
-            };
-            let voice_status_view = match &gs.warmup_voice_status {
-                AsyncStatus::Loading(tip) => Some(Spin::new().spinning(true).tip(tip).build(ui)),
-                AsyncStatus::Error { message, .. } => Some(
-                    Alert::new(format!("语音识别失败：{message}"))
-                        .key("guided-warmup-asr-err")
-                        .alert_type(AlertType::Warning)
-                        .show_icon(true)
-                        .action(
-                            Button::new("改用离线自评")
-                                .key("guided-warmup-voice-self-check")
-                                .size(ComponentSize::Small)
-                                .on_press(|st: &mut AppState| st.guided_warmup_use_voice_self_check())
-                                .build(ui),
-                        )
-                        .build(ui),
-                ),
-                AsyncStatus::Idle | AsyncStatus::Ready(_) => None,
-            };
-            let offline_note = (!s.warmup_asr_available() && !evaluated).then(|| {
-                Text::new("当前未配置 AI API Key 或本地 Whisper：录音后可回放自查对比示范发音；在「成长与设置」配置后可自动识别校验。")
-                    .secondary()
-                    .build(ui)
-            });
-
-            col()
-                .w_full()
-                .gap(12.0)
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .center_y()
-                        .gap(10.0)
-                        .child(
-                            row()
-                                .gap(10.0)
-                                .center_y()
-                                .child(
-                                    Button::new("先听示范发音")
-                                        .key("guided-warmup-voice-demo")
-                                        .icon(&icons::PLAY_CIRCLE)
-                                        .size(ComponentSize::Large)
-                                        .on_press(|st: &mut AppState| st.guided_warmup_play_audio())
-                                        .build(ui),
-                                )
-                                .child(
-                                    Button::new(rec_label)
-                                        .key("guided-warmup-voice-rec")
-                                        .primary()
-                                        .danger(s.speaking_is_recording)
-                                        .icon(&icons::AUDIO)
-                                        .size(ComponentSize::Large)
-                                        .on_press(|st: &mut AppState| {
-                                            st.guided_warmup_toggle_recording();
-                                        })
-                                        .build(ui),
-                                )
-                                .children(
-                                    (gs.warmup_voice_audio_path.is_some()
-                                        && !s.speaking_is_recording)
-                                        .then(|| {
-                                            Button::new("回放我的录音")
-                                                .key("guided-warmup-voice-replay")
-                                                .size(ComponentSize::Large)
-                                                .on_press(|st: &mut AppState| {
-                                                    st.guided_warmup_replay_recording();
-                                                })
-                                                .build(ui)
-                                        }),
-                                ),
-                        )
-                        .children((!evaluated && !s.speaking_is_recording).then(|| {
-                            Button::new("不会，直接看答案")
-                                .key("guided-warmup-giveup")
-                                .text_btn()
-                                .size(ComponentSize::Small)
-                                .on_press(|st: &mut AppState| st.guided_warmup_reveal_answer())
-                                .build(ui)
-                        })),
-                )
-                .children(voice_status_view)
-                .children(offline_note)
-        }
-    };
-
-    let post_eval_block = evaluated.then(|| {
-        let feedback_alert = gs.warmup_attempt.as_ref().map(|attempt| {
-            let (msg, alert_type) = match attempt {
-                WarmupEvalOutcome::Correct { detail } => (detail.clone(), AlertType::Success),
-                WarmupEvalOutcome::Incorrect { detail, .. } => (detail.clone(), AlertType::Warning),
-                WarmupEvalOutcome::GaveUp => (
-                    "已揭晓答案，建议标记「重来」稍后再巩固。".to_owned(),
-                    AlertType::Warning,
-                ),
-                WarmupEvalOutcome::VoiceSelfCheck => (
-                    "录音已保存：可点击上方「回放我的录音」与示范对比，再选择下方自评等级。"
-                        .to_owned(),
-                    AlertType::Info,
-                ),
-            };
-            Alert::new(msg)
-                .key("guided-warmup-feedback")
-                .alert_type(alert_type)
-                .show_icon(true)
-                .build(ui)
-        });
-
-        let typing_diff_panel = (challenge.drill_kind == WarmupDrillKind::Typing
-            && matches!(
-                gs.warmup_attempt,
-                Some(WarmupEvalOutcome::Incorrect { diff: Some(_), .. })
-            )
-            && !gs.warmup_input_edit.text.trim().is_empty())
-        .then(|| {
-            let live_diff = compare_dictation(&meta.english_target, &gs.warmup_input_edit.text);
-            (!live_diff.passed).then(|| {
-                render_wavy_diff_panel(
-                    ui,
-                    &gs.warmup_input_edit.text,
-                    &meta.english_target,
-                    &live_diff,
-                    None,
-                    None,
-                )
-            })
-        })
-        .flatten();
-
-        let ref_box = el()
-            .w_full()
-            .radius(10.0)
-            .fill(theme.color_fill_quaternary)
-            .padding(16.0)
-            .child(
-                col()
-                    .w_full()
-                    .gap(6.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .center_y()
-                            .gap(10.0)
-                            .child(
-                                row()
-                                    .gap(8.0)
-                                    .center_y()
-                                    .child(
-                                        text(&meta.english_target)
-                                            .font(theme.font_lg_strong())
-                                            .color(theme.color_text)
-                                            .wrap(),
-                                    )
-                                    .children(meta.phonetic.as_deref().map(|ph| {
-                                        text(ph)
-                                            .font(theme.font_sm())
-                                            .color(theme.color_text_secondary)
-                                    })),
-                            )
-                            .child(
-                                Button::new("朗读")
-                                    .key("guided-warmup-ref-tts")
-                                    .text_btn()
-                                    .size(ComponentSize::Small)
-                                    .icon(&icons::PLAY_CIRCLE)
-                                    .on_press(|st: &mut AppState| st.guided_warmup_play_audio())
-                                    .build(ui),
-                            ),
-                    )
-                    .children((!meta.meaning_zh.is_empty()).then(|| {
-                        text(&meta.meaning_zh)
-                            .font(theme.font_base())
-                            .color(theme.color_text)
-                            .wrap()
-                    }))
-                    .children(meta.example_en.as_deref().map(|ex| {
-                        col()
-                            .gap(2.0)
-                            .child(
-                                text(ex)
-                                    .font(theme.font_sm())
-                                    .color(theme.color_text_secondary)
-                                    .wrap(),
-                            )
-                            .children(meta.example_zh.as_deref().map(|ez| {
-                                text(ez)
-                                    .font(theme.font_sm())
-                                    .color(theme.color_text_tertiary)
-                                    .wrap()
-                            }))
-                    })),
-            );
-
-        let suggested = gs
-            .warmup_attempt
-            .as_ref()
-            .map(|a| a.suggested_rating(gs.warmup_hint_level > 0))
-            .unwrap_or(Rating::Good);
-
-        let can_retry = matches!(
-            gs.warmup_attempt,
-            Some(WarmupEvalOutcome::Incorrect { .. })
-        ) && matches!(
-            challenge.drill_kind,
-            WarmupDrillKind::Typing | WarmupDrillKind::Voice
-        );
-
-        let make_rate_btn = |rating: Rating, base_label: &str, key: &str, is_danger: bool| {
-            let label = if rating == suggested {
-                format!("{base_label}（推荐）")
-            } else {
-                base_label.to_owned()
-            };
-            let mut btn = Button::new(label)
-                .key(key)
-                .on_press(move |st: &mut AppState| st.guided_rate_warmup_card(rating));
-            if is_danger {
-                btn = btn.danger(true);
-            }
-            if rating == suggested {
-                btn = btn.primary();
-            }
-            btn.build(ui)
-        };
-
-        let rating_row = row()
-            .w_full()
-            .justify_between()
-            .center_y()
-            .gap(10.0)
-            .child(
-                row()
-                    .gap(10.0)
-                    .center_y()
-                    .child(make_rate_btn(
-                        Rating::Again,
-                        "重来 Again",
-                        "guided-rate-again",
-                        true,
-                    ))
-                    .child(make_rate_btn(
-                        Rating::Hard,
-                        "困难 Hard",
-                        "guided-rate-hard",
-                        false,
-                    ))
-                    .child(make_rate_btn(
-                        Rating::Good,
-                        "良好 Good",
-                        "guided-rate-good",
-                        false,
-                    ))
-                    .child(make_rate_btn(
-                        Rating::Easy,
-                        "简单 Easy",
-                        "guided-rate-easy",
-                        false,
-                    )),
-            )
-            .children(can_retry.then(|| {
-                Button::new("再试一次")
-                    .key("guided-warmup-retry")
-                    .icon(&icons::RELOAD)
-                    .on_press(|st: &mut AppState| st.guided_warmup_retry_current())
-                    .build(ui)
-            }));
-
-        col()
-            .w_full()
-            .gap(12.0)
-            .child(Divider::new().build(ui))
-            .children(feedback_alert)
-            .children(typing_diff_panel)
-            .child(ref_box)
-            .child(rating_row)
-    });
-
-    col()
-        .w_full()
-        .gap(16.0)
-        .child(header)
-        .child(Progress::new(pct).show_info(false).build(ui))
-        .child(prompt_box)
-        .child(interaction_body)
-        .children(post_eval_block)
+    }
+    render_active_recall_body(s, ui, RecallHost::GuidedWarmup)
 }
 
 fn render_listen_read(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
@@ -1072,12 +353,13 @@ fn render_vocab(gs: &GuidedSessionState, ui: &UiCtx) -> El {
 
 fn render_drill(gs: &GuidedSessionState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let total = gs.unit.payload.exercises.len();
+    let active_indices = gs.active_drill_indices();
+    let total = active_indices.len();
     if total == 0 {
         return Empty::new().simple(true).description("本单元暂无练习题").build(ui);
     }
     let idx = gs.exercise_idx.min(total - 1);
-    let ex = &gs.unit.payload.exercises[idx];
+    let ex = &gs.unit.payload.exercises[active_indices[idx]];
     let result = gs.exercise_results.get(&ex.id);
     let ex_id = ex.id.clone();
 
@@ -1422,63 +704,205 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                         .build(ui),
                 )
                 .child(
-                    Button::new(if s.speaking_is_recording {
-                        "停止录音"
-                    } else {
-                        "本地录音自测"
-                    })
-                    .key("guided-speak-rec")
-                    .danger(true)
-                    .icon(&icons::AUDIO)
-                    .on_press(|st: &mut AppState| {
-                        if st.speaking_is_recording {
-                            if let Ok(mut hybrid) = st.hybrid_audio.lock()
-                                && let Ok(path) = hybrid.audio_mut().stop_recording()
-                            {
-                                st.speaking_is_recording = false;
-                                if let Some(g) = st.guided.as_mut() {
-                                    g.speaking_last_audio_path = Some(path);
-                                }
-                                st.messages.success("已录制完成，可点击下方回放");
-                            }
-                        } else if let Ok(()) = st.paths.ensure_dirs() {
-                            let out = st.paths.next_recording_path();
-                            if let Ok(mut hybrid) = st.hybrid_audio.lock()
-                                && hybrid.audio_mut().start_recording(&out).is_ok()
-                            {
-                                st.speaking_is_recording = true;
-                            }
+                    {
+                        let mut rec_btn = Button::new(if s.speaking_is_recording {
+                            "停止录音"
+                        } else {
+                            "录音作答"
+                        })
+                        .key("guided-speak-rec")
+                        .danger(s.speaking_is_recording)
+                        .icon(&icons::AUDIO)
+                        .on_press(|st: &mut AppState| st.guided_speaking_toggle_recording());
+                        if !s.speaking_is_recording {
+                            rec_btn = rec_btn.primary();
                         }
-                    })
-                    .build(ui),
+                        rec_btn.build(ui)
+                    },
                 )
                 .children(gs.speaking_last_audio_path.clone().map(|p| {
                     Button::new("回放录音")
                         .key("guided-speak-replay")
                         .on_press(move |st: &mut AppState| {
-                            if let Ok(mut hybrid) = st.hybrid_audio.lock()
-                                && hybrid.audio_mut().load_audio(&p).is_ok()
-                            {
-                                hybrid.audio_mut().play();
-                                st.listening_is_playing = true;
+                            let play_res = st
+                                .hybrid_audio
+                                .lock()
+                                .map_err(|e| e.to_string())
+                                .and_then(|mut hybrid| {
+                                    hybrid
+                                        .audio_mut()
+                                        .load_audio(&p)
+                                        .map_err(|e| e.to_string())?;
+                                    hybrid.audio_mut().play();
+                                    Ok(())
+                                });
+                            match play_res {
+                                Ok(()) => {
+                                    st.listening_is_playing = true;
+                                }
+                                Err(err) => {
+                                    st.messages.error(format!("回放录音失败：{err}"));
+                                }
                             }
                         })
                         .build(ui)
                 })),
         )
+        .children(s.speaking_is_recording.then(|| {
+            render_recording_level_meter(ui, s.recording_level, s.speaking_recording_elapsed_ms)
+        }))
+        .children(match &gs.speaking_asr_status {
+            AsyncStatus::Loading(tip) => Some(Spin::new().spinning(true).tip(tip).build(ui)),
+            AsyncStatus::Error { message, .. } => Some(
+                Alert::new(format!("语音转写未成功：{message}"))
+                    .alert_type(AlertType::Warning)
+                    .show_icon(true)
+                    .build(ui),
+            ),
+            AsyncStatus::Idle | AsyncStatus::Ready(_) => None,
+        })
         .child(
             TextArea::new("guided-speak-text", &gs.speaking_user_edit)
                 .rows(3)
-                .placeholder("也可以先写下你的英文回答（选填）...")
+                .placeholder("录音后自动转写（如已配置 ASR），或直接输入你的英文回答...")
                 .on_edit(|st: &mut AppState| {
                     &mut st.guided.as_mut().expect("guided active").speaking_user_edit
                 })
                 .build(ui),
         )
+        .child(
+            row()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    Button::new("离线检查表达")
+                        .key("guided-speak-check-offline")
+                        .icon(&icons::CHECK_CIRCLE)
+                        .on_press(|st: &mut AppState| st.guided_speaking_check_text())
+                        .build(ui),
+                )
+                .child(
+                    Button::new("AI 表达点评")
+                        .key("guided-speak-check-ai")
+                        .primary()
+                        .disabled(!s.ai.has_api_key() || gs.speaking_ai_status.is_loading())
+                        .on_press(|st: &mut AppState| st.guided_speaking_request_ai_feedback())
+                        .build(ui),
+                ),
+        )
+        .children(gs.speaking_check.as_ref().map(|chk| {
+            let status_msg = if chk.passed {
+                format!(
+                    "离线检查通过：共 {} 词，关键词覆盖率 {}%",
+                    chk.word_count, chk.coverage_pct
+                )
+            } else {
+                format!(
+                    "再丰富一点表达：当前 {} 词，关键词覆盖率 {}%",
+                    chk.word_count, chk.coverage_pct
+                )
+            };
+            let mut tags = row().gap(6.0).center_y();
+            for kw in &chk.matched_keywords {
+                tags = tags.child(Tag::new(format!("✓ {kw}")).color(TagColor::Success).build(ui));
+            }
+            for kw in &chk.missing_keywords {
+                tags = tags.child(Tag::new(format!("待补: {kw}")).color(TagColor::Warning).build(ui));
+            }
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    Alert::new(status_msg)
+                        .key("guided-speak-offline-result")
+                        .alert_type(if chk.passed {
+                            AlertType::Success
+                        } else {
+                            AlertType::Warning
+                        })
+                        .show_icon(true)
+                        .build(ui),
+                )
+                .children(
+                    (!chk.matched_keywords.is_empty() || !chk.missing_keywords.is_empty())
+                        .then_some(tags),
+                )
+        }))
+        .children(match &gs.speaking_ai_status {
+            AsyncStatus::Loading(tip) => Some(Spin::new().spinning(true).tip(tip).build(ui)),
+            AsyncStatus::Error { message, .. } => Some(
+                Alert::new(format!("AI 点评失败：{message}"))
+                    .alert_type(AlertType::Error)
+                    .show_icon(true)
+                    .build(ui),
+            ),
+            AsyncStatus::Ready(fb) => {
+                let mut fb_col = col().w_full().gap(8.0).child(
+                    Alert::new(format!("AI 点评：{}", fb.overall_comment))
+                        .key("guided-speak-ai-result")
+                        .alert_type(AlertType::Success)
+                        .show_icon(true)
+                        .build(ui),
+                );
+                for (ii, issue) in fb.issues.iter().take(3).enumerate() {
+                    let issue_c = issue.clone();
+                    fb_col = fb_col.child(
+                        el().w_full()
+                            .radius(8.0)
+                            .fill(theme.warning.bg)
+                            .border(1.0, theme.warning.border)
+                            .padding(10.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .center_y()
+                                    .gap(8.0)
+                                    .child(
+                                        col()
+                                            .grow(1.0)
+                                            .gap(2.0)
+                                            .child(
+                                                text(format!(
+                                                    "{} → {}",
+                                                    issue.original, issue.corrected
+                                                ))
+                                                .font(theme.font_strong())
+                                                .color(theme.color_text)
+                                                .wrap(),
+                                            )
+                                            .child(
+                                                text(&issue.explanation)
+                                                    .font(theme.font_sm())
+                                                    .color(theme.color_text_secondary)
+                                                    .wrap(),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("存入错题本")
+                                            .key(format!("guided-speak-save-issue-{ii}"))
+                                            .size(ComponentSize::Small)
+                                            .on_press(move |st: &mut AppState| {
+                                                st.save_roleplay_issue_to_mistake(
+                                                    issue_c.clone(),
+                                                    true,
+                                                );
+                                            })
+                                            .build(ui),
+                                    ),
+                            ),
+                    );
+                }
+                Some(fb_col)
+            }
+            AsyncStatus::Idle => None,
+        })
 }
 
 fn render_summary(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
     let score = gs.final_score.unwrap_or(100);
+    let has_drills = !gs.active_drill_indices().is_empty();
+    let passed_mastery = !has_drills || score >= 60;
     let next_unit = s.recommended_unit().cloned();
     let sub = format!(
         "单元：{} · 练习得分 {score}% · 新增复习词 {} 个 · 连续学习 {} 天",
@@ -1486,15 +910,26 @@ fn render_summary(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
     );
 
     let mut actions = row().gap(10.0);
-    actions = actions.child(
-        Button::new("返回学习路线")
-            .key("guided-summary-back")
-            .primary()
-            .size(ComponentSize::Large)
-            .on_press(|st: &mut AppState| st.exit_guided_session())
-            .build(ui),
-    );
-    if let Some(next) = next_unit
+    if !passed_mastery {
+        actions = actions.child(
+            Button::new("返回巩固练习")
+                .key("guided-summary-retry-drill")
+                .primary()
+                .size(ComponentSize::Large)
+                .on_press(|st: &mut AppState| st.guided_return_to_drill())
+                .build(ui),
+        );
+    }
+    let mut back_btn = Button::new("返回学习路线")
+        .key("guided-summary-back")
+        .size(ComponentSize::Large)
+        .on_press(|st: &mut AppState| st.exit_guided_session());
+    if passed_mastery {
+        back_btn = back_btn.primary();
+    }
+    actions = actions.child(back_btn.build(ui));
+    if passed_mastery
+        && let Some(next) = next_unit
         && next.id != gs.unit.id
     {
         let next_id = next.id.clone();
@@ -1507,7 +942,16 @@ fn render_summary(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
         );
     }
 
-    ResultView::new(ResultStatus::Success, "今日引导课完成！")
+    let (status, title) = if passed_mastery {
+        (ResultStatus::Success, "今日引导课完成！")
+    } else {
+        (
+            ResultStatus::Warning,
+            "本课练习尚未达标，建议再巩固一次（需 ≥60%）",
+        )
+    };
+
+    ResultView::new(status, title)
         .key("guided-summary-result")
         .sub_title(sub)
         .extra(actions)

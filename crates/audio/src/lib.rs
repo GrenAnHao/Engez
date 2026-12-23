@@ -301,6 +301,15 @@ impl AudioController {
             .map(|r| (r.elapsed().max(0.0) * 1000.0).round() as u64)
             .unwrap_or(0)
     }
+
+    /// Returns the smoothed microphone RMS meter level in `[0.0, 1.0]`, or `0.0` when idle.
+    pub fn recording_level(&self) -> f32 {
+        self.recorder
+            .as_ref()
+            .filter(|r| r.is_recording())
+            .map(|r| r.level().meter().clamp(0.0, 1.0))
+            .unwrap_or(0.0)
+    }
 }
 
 /// Thin wrapper around Rune's platform TTS (`rune::Speech`) for user-triggered speaking demos.

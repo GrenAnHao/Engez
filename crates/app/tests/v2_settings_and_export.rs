@@ -255,3 +255,157 @@ fn tts_slider_drag_does_not_spam_toasts_and_profile_toasts_deduplicate() {
         .count();
     assert_eq!(profile_toasts, 1);
 }
+
+#[test]
+fn ecdict_one_click_download_extracts_validates_and_attaches() {
+    use std::io::Write as _;
+
+    let dir = tempdir().unwrap();
+    let src_db = dir.path().join("stardict.db");
+    {
+        let conn = Connection::open(&src_db).unwrap();
+        conn.execute(
+            "CREATE TABLE stardict (word TEXT PRIMARY KEY, phonetic TEXT, definition TEXT, translation TEXT, pos TEXT, frq INTEGER)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stardict VALUES ('quuxlexicon', 'kwʌks', 'synthetic test word', '测试合成词', 'n', 99999)",
+            [],
+        )
+        .unwrap();
+    }
+    let db_bytes = std::fs::read(&src_db).unwrap();
+
+    let mut zip_buf = std::io::Cursor::new(Vec::<u8>::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("stardict.db", opts).unwrap();
+        zw.write_all(&db_bytes).unwrap();
+        zw.finish().unwrap();
+    }
+    let zip_bytes = zip_buf.into_inner();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let url = rt.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let _ = socket.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    zip_bytes.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&zip_bytes).await;
+            }
+        });
+        format!("http://{addr}/ecdict-sqlite-test.zip")
+    });
+
+    let app_dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(app_dir.path().to_path_buf());
+    let mut state = AppState::new_with_paths(
+        paths,
+        AiConfig::default(),
+        Rc::new(antd_rune::NoopHost),
+    );
+    state.speaking_seed_attempted = true;
+    state.refresh_all();
+    wait_for_events(&mut state, 1);
+    assert!(state.lexicon_count >= 25_000);
+    assert!(
+        state
+            .storage
+            .lock()
+            .unwrap()
+            .lookup_lexicon("quuxlexicon")
+            .unwrap()
+            .is_none()
+    );
+
+    state.download_and_attach_ecdict_from_url(url);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while state.settings_draft.ecdict_downloading && std::time::Instant::now() < deadline {
+        state.drain_events();
+        if state.settings_draft.ecdict_downloading {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    state.drain_events();
+
+    assert!(
+        !state.settings_draft.ecdict_downloading,
+        "download should finish cleanly"
+    );
+    assert!(
+        state.ecdict_attached,
+        "expected ecdict attached, notice={:?}",
+        state.settings_draft.ecdict_notice
+    );
+    assert_eq!(state.ecdict_entry_count, Some(1));
+    assert!(state.paths.default_ecdict_path().is_file());
+    let found = state
+        .storage
+        .lock()
+        .unwrap()
+        .lookup_lexicon("quuxlexicon")
+        .unwrap()
+        .expect("downloaded stardict should resolve quuxlexicon");
+    assert_eq!(found.zh_meaning, "测试合成词");
+
+    let theme = state.theme();
+    let ui = UiCtx::new(
+        theme,
+        state.locale.clone(),
+        state.store.clone(),
+        Rc::clone(&state.host),
+    );
+    state.route = NavRoute::GrowthSettings;
+    state.growth_tab = GrowthTab::Settings;
+    let _ = build_shell(&state, &ui);
+}
+
+#[test]
+fn deepseek_reports_no_remote_asr_and_settings_saves_whisper_cpp_model() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    let cfg_path = paths.config_path.clone();
+    let mut state = AppState::new_with_paths(
+        paths,
+        AiConfig {
+            base_url: "https://api.deepseek.com/v1".to_owned(),
+            api_key: "sk-deepseek-key".to_owned(),
+            model: "deepseek-chat".to_owned(),
+            ..AiConfig::default()
+        },
+        Rc::new(antd_rune::NoopHost),
+    );
+    state.speaking_seed_attempted = true;
+    assert!(!state.warmup_asr_available());
+
+    state.settings_draft.whisper_cpp_bin_edit = TextEdit::new("C:/tools/whisper-cli.exe");
+    state.settings_draft.whisper_cpp_model_edit = TextEdit::new("C:/models/ggml-base.en.bin");
+    state.save_and_test_ai_config(false);
+    state.drain_events();
+
+    let saved_toml = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved_toml.contains("whisper_cpp_bin = \"C:/tools/whisper-cli.exe\""));
+    assert!(saved_toml.contains("whisper_cpp_model = \"C:/models/ggml-base.en.bin\""));
+    assert!(state.warmup_asr_available());
+
+    let theme = state.theme();
+    let ui = UiCtx::new(
+        theme,
+        state.locale.clone(),
+        state.store.clone(),
+        Rc::clone(&state.host),
+    );
+    state.route = NavRoute::GrowthSettings;
+    state.growth_tab = GrowthTab::Settings;
+    let _ = build_shell(&state, &ui);
+}

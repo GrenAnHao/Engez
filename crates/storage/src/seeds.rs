@@ -1,16 +1,177 @@
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::str::FromStr;
+use std::sync::OnceLock;
+
 use english_core::{
-    CurriculumUnitSeed, LexiconEntry, PlacementQuestion, RoleplayScenario, WordbookSeed,
+    CefrLevel, CurriculumUnitSeed, LexiconEntry, PlacementQuestion, RoleplayScenario, WordbookSeed,
+    lemmatize_candidates,
 };
+use flate2::read::GzDecoder;
 
 use crate::error::{Result, StorageError};
 
 pub const CORE_LEXICON_JSON: &str = include_str!("../../../assets/lexicon/core_lexicon.json");
+pub const ECDICT_CORE_TSV_GZ: &[u8] = include_bytes!("../../../assets/lexicon/ecdict_core.tsv.gz");
 pub const WORDBOOKS_JSON: &str = include_str!("../../../assets/curriculum/wordbooks.json");
 pub const UNITS_JSON: &str = include_str!("../../../assets/curriculum/units.json");
 pub const ROLEPLAY_SCENARIOS_JSON: &str =
     include_str!("../../../assets/curriculum/roleplay_scenarios.json");
 pub const PLACEMENT_BANK_JSON: &str =
     include_str!("../../../assets/curriculum/placement_bank.json");
+
+static CORE_LEXICON_LEMMAS: OnceLock<HashSet<String>> = OnceLock::new();
+static EXTENDED_LEXICON: OnceLock<HashMap<String, LexiconEntry>> = OnceLock::new();
+
+fn core_lexicon_lemmas() -> &'static HashSet<String> {
+    CORE_LEXICON_LEMMAS.get_or_init(|| {
+        load_builtin_lexicon()
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|e| e.lemma.trim().to_ascii_lowercase())
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+fn opt_field(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn parse_extended_lexicon() -> HashMap<String, LexiconEntry> {
+    let decoder = GzDecoder::new(ECDICT_CORE_TSV_GZ);
+    let reader = BufReader::new(decoder);
+    let mut map = HashMap::with_capacity(32_000);
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else {
+            continue;
+        };
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let Some(lemma_raw) = parts.next() else {
+            continue;
+        };
+        let lemma = lemma_raw.trim().to_ascii_lowercase();
+        if lemma.is_empty() {
+            continue;
+        }
+        let phonetic = parts.next().and_then(opt_field);
+        let pos = parts.next().and_then(opt_field);
+        let zh_meaning = parts.next().map(str::trim).unwrap_or_default().to_owned();
+        if zh_meaning.is_empty() {
+            continue;
+        }
+        let en_brief = parts.next().and_then(opt_field);
+        let cefr = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| CefrLevel::from_str(s).ok());
+        let freq_rank = parts
+            .next()
+            .map(str::trim)
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|&v| v > 0);
+
+        map.insert(
+            lemma.clone(),
+            LexiconEntry {
+                lemma,
+                phonetic,
+                pos,
+                zh_meaning,
+                en_brief,
+                cefr,
+                freq_rank,
+                example_en: None,
+                example_zh: None,
+            },
+        );
+    }
+
+    map
+}
+
+/// Lazily decompresses and parses the bundled ECDICT high-frequency & exam lexicon once per process.
+pub fn extended_lexicon() -> &'static HashMap<String, LexiconEntry> {
+    EXTENDED_LEXICON.get_or_init(parse_extended_lexicon)
+}
+
+pub fn extended_lexicon_count() -> usize {
+    extended_lexicon().len()
+}
+
+/// Looks up an exact lowercase match in the bundled extended ECDICT lexicon.
+pub fn lookup_extended_lexicon_exact(word: &str) -> Option<LexiconEntry> {
+    let cleaned = word.trim().to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+    extended_lexicon().get(&cleaned).cloned()
+}
+
+/// Looks up the first matching lemmatized candidate in the bundled extended ECDICT lexicon.
+pub fn lookup_extended_lexicon_lemmatized(
+    word: &str,
+    candidates: &[String],
+) -> Option<LexiconEntry> {
+    let cleaned = word.trim().to_ascii_lowercase();
+    let map = extended_lexicon();
+    for cand in candidates {
+        if cand != &cleaned
+            && let Some(entry) = map.get(cand)
+        {
+            return Some(entry.clone());
+        }
+    }
+    None
+}
+
+/// Looks up a word in the bundled extended ECDICT lexicon (exact match, then lemmatized candidates).
+pub fn lookup_extended_lexicon(word: &str) -> Option<LexiconEntry> {
+    let cleaned = word.trim().to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if let Some(entry) = lookup_extended_lexicon_exact(&cleaned) {
+        return Some(entry);
+    }
+    let candidates = lemmatize_candidates(&cleaned);
+    lookup_extended_lexicon_lemmatized(&cleaned, &candidates)
+}
+
+/// Resolves an English surface word to its canonical built-in lemma, checking exact matches
+/// across core and extended lexicons before lemmatized candidates.
+pub fn resolve_builtin_lemma(word: &str) -> Option<String> {
+    let cleaned = word.trim().to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let core = core_lexicon_lemmas();
+    let ext = extended_lexicon();
+    if core.contains(&cleaned) || ext.contains_key(&cleaned) {
+        return Some(cleaned);
+    }
+    let candidates = lemmatize_candidates(&cleaned);
+    for cand in &candidates {
+        if cand != &cleaned && core.contains(cand) {
+            return Some(cand.clone());
+        }
+    }
+    for cand in &candidates {
+        if cand != &cleaned && ext.contains_key(cand) {
+            return Some(cand.clone());
+        }
+    }
+    None
+}
 
 pub fn load_builtin_lexicon() -> Result<Vec<LexiconEntry>> {
     serde_json::from_str(CORE_LEXICON_JSON)
@@ -35,6 +196,89 @@ pub fn load_builtin_scenarios() -> Result<Vec<RoleplayScenario>> {
 pub fn load_builtin_placement_bank() -> Result<Vec<PlacementQuestion>> {
     serde_json::from_str(PLACEMENT_BANK_JSON)
         .map_err(|e| StorageError::SeedAsset(format!("placement_bank.json: {e}")))
+}
+
+/// Expands a built-in wordbook's curated core lemmas with deterministically ranked entries
+/// from the bundled 29k ECDICT lexicon while keeping the curated core lemmas first.
+pub fn expanded_wordbook_lemmas(wb: &WordbookSeed) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for lemma in &wb.lemmas {
+        let clean = lemma.trim().to_ascii_lowercase();
+        if !clean.is_empty() && seen.insert(clean.clone()) {
+            out.push(clean);
+        }
+    }
+
+    let (cap, selector): (usize, fn(&str, &LexiconEntry) -> Option<(u8, i32)>) =
+        match wb.slug.as_str() {
+            "a1-survival" => (1_000, |_, e| {
+                (e.cefr == Some(CefrLevel::A1)).then_some((0, e.freq_rank.unwrap_or(999_999)))
+            }),
+            "a2-daily" => (1_500, |_, e| {
+                (e.cefr == Some(CefrLevel::A2)).then_some((0, e.freq_rank.unwrap_or(999_999)))
+            }),
+            "b1-oxford" => (2_000, |_, e| {
+                (e.cefr == Some(CefrLevel::B1)).then_some((0, e.freq_rank.unwrap_or(999_999)))
+            }),
+            "b2-exam" => (2_500, |_, e| {
+                (e.cefr == Some(CefrLevel::B2)).then_some((0, e.freq_rank.unwrap_or(999_999)))
+            }),
+            "b2-c1-ielts" => (2_500, |_, e| match e.cefr {
+                Some(CefrLevel::C1) => Some((0, e.freq_rank.unwrap_or(999_999))),
+                Some(CefrLevel::B2) => Some((1, e.freq_rank.unwrap_or(999_999))),
+                _ => None,
+            }),
+            "b1-c1-career-tech" => (1_500, |_, e| {
+                if !matches!(
+                    e.cefr,
+                    Some(CefrLevel::B1 | CefrLevel::B2 | CefrLevel::C1)
+                ) {
+                    return None;
+                }
+                const CAREER_TECH_ZH: &[&str] = &[
+                    "计", "商", "经", "法", "管理", "系统", "数据", "网络", "软件", "项目",
+                    "市场", "公司", "企业", "设计", "工程", "技术", "协议", "预算", "分析",
+                    "报告", "客户", "团队", "合同", "财务", "产品", "开发", "测试", "算法",
+                    "服务器", "接口", "策略", "会议", "效率", "部署", "架构",
+                ];
+                const CAREER_TECH_EN: &[&str] = &[
+                    "system", "data", "network", "software", "business", "market", "company",
+                    "project", "manage", "budget", "contract", "client", "design", "develop",
+                    "engineer", "compute", "program", "server", "product", "strategy",
+                    "finance", "report", "analysis", "team", "work", "office", "career",
+                ];
+                let zh_hit = CAREER_TECH_ZH.iter().any(|kw| e.zh_meaning.contains(kw));
+                let en_hit = e.en_brief.as_deref().is_some_and(|eb| {
+                    let lower = eb.to_ascii_lowercase();
+                    CAREER_TECH_EN.iter().any(|kw| lower.contains(kw))
+                });
+                let bucket = if zh_hit || en_hit { 0 } else { 1 };
+                Some((bucket, e.freq_rank.unwrap_or(999_999)))
+            }),
+            _ => return out,
+        };
+
+    if out.len() >= cap {
+        return out;
+    }
+
+    let mut candidates: Vec<((u8, i32), String)> = extended_lexicon()
+        .values()
+        .filter(|e| !seen.contains(&e.lemma))
+        .filter_map(|e| selector(&wb.slug, e).map(|rank| (rank, e.lemma.clone())))
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (_, lemma) in candidates {
+        if out.len() >= cap {
+            break;
+        }
+        if seen.insert(lemma.clone()) {
+            out.push(lemma);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -125,5 +369,27 @@ mod tests {
                 q.id
             );
         }
+    }
+
+    #[test]
+    fn extended_ecdict_lexicon_loads_and_supports_lemmatized_lookup() {
+        let count = extended_lexicon_count();
+        assert!(count >= 25_000, "extended lexicon count={count}");
+
+        for word in ["ubiquitous", "algorithm", "ephemeral"] {
+            let entry = lookup_extended_lexicon(word)
+                .unwrap_or_else(|| panic!("expected {word} in extended lexicon"));
+            assert_eq!(entry.lemma, word);
+            assert!(!entry.zh_meaning.is_empty());
+            assert!(
+                !entry.zh_meaning.contains("\\n"),
+                "literal backslash-n leaked into {word}: {}",
+                entry.zh_meaning
+            );
+        }
+
+        let from_plural = lookup_extended_lexicon("algorithms")
+            .expect("lemmatized lookup should resolve algorithms -> algorithm");
+        assert_eq!(from_plural.lemma, "algorithm");
     }
 }

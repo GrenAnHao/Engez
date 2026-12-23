@@ -136,6 +136,11 @@ fn records_five_second_wav_with_non_zero_size() {
     for _ in 0..50 {
         clock.step(0.1);
     }
+    let active_level = ctrl.recording_level();
+    assert!(
+        (0.0..=1.0).contains(&active_level),
+        "expected meter in [0, 1], got {active_level}"
+    );
     assert!(
         ctrl.recording_elapsed_ms() >= 4_900,
         "elapsed_ms={}",
@@ -143,6 +148,7 @@ fn records_five_second_wav_with_non_zero_size() {
     );
 
     let saved = ctrl.stop_recording().unwrap();
+    assert_eq!(ctrl.recording_level(), 0.0);
     assert_eq!(saved, out);
     let meta = std::fs::metadata(&saved).unwrap();
     assert!(meta.len() > 0, "expected non-empty wav file");

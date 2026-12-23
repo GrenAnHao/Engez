@@ -3,7 +3,7 @@ use english_core::{
     LearnerGoal, LearnerProfile, TtsMode, UnitOrigin, UnitPayload, UnitProgress, UnitStage,
     UserWordState, WordFamiliarity,
 };
-use english_storage::{DatabaseExport, SCHEMA_VERSION, Storage, StorageError, schema};
+use english_storage::{DatabaseExport, SCHEMA_VERSION, Storage, StorageError, schema, seeds};
 use rusqlite::Connection;
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -163,6 +163,43 @@ fn profile_word_states_wordbooks_and_ensure_word_card_crud() {
         .expect("lemmatized lookup should find study");
     assert_eq!(from_inflected.lemma, "study");
     assert!(storage.lookup_lexicon("nonexistentxyzword").unwrap().is_none());
+
+    // Exact-across-all-layers priority and silent-e candidate ordering.
+    assert_eq!(
+        storage.lookup_lexicon("nearest").unwrap().unwrap().lemma,
+        "near"
+    );
+    assert_eq!(
+        seeds::resolve_builtin_lemma("nearest").as_deref(),
+        Some("near")
+    );
+    assert_eq!(
+        storage.lookup_lexicon("better").unwrap().unwrap().lemma,
+        "better"
+    );
+    assert_eq!(
+        storage.lookup_lexicon("closed").unwrap().unwrap().lemma,
+        "closed"
+    );
+    // "used" is an independent adjective entry in extended ECDICT ("使用过的, 二手的, 习惯的").
+    assert_eq!(
+        storage.lookup_lexicon("used").unwrap().unwrap().lemma,
+        "used"
+    );
+    assert_eq!(storage.lookup_lexicon("uses").unwrap().unwrap().lemma, "use");
+    assert_eq!(
+        storage.lookup_lexicon("hated").unwrap().unwrap().lemma,
+        "hate"
+    );
+    assert_eq!(
+        seeds::resolve_builtin_lemma("forest").as_deref(),
+        Some("forest")
+    );
+    assert_eq!(
+        seeds::resolve_builtin_lemma("thing").as_deref(),
+        Some("thing")
+    );
+    assert_eq!(seeds::resolve_builtin_lemma("his").as_deref(), Some("his"));
 
     // Word state upsert, familiarity update, filter, and batch map.
     storage
@@ -412,7 +449,15 @@ fn external_ecdict_attachment_validation_fallback_and_detach() {
     ));
     assert!(!storage.has_external_ecdict());
 
-    // Valid mock stardict DB.
+    // Built-in extended ECDICT pack resolves advanced/exam words offline without external DB.
+    for word in ["ubiquitous", "algorithm", "ephemeral"] {
+        assert!(
+            storage.lookup_lexicon(word).unwrap().is_some(),
+            "expected {word} from built-in extended lexicon"
+        );
+    }
+
+    // Valid mock stardict DB with an ultra-rare word outside the built-in pack.
     let dict_path = dir.path().join("ecdict.sqlite");
     {
         let conn = Connection::open(&dict_path).unwrap();
@@ -430,32 +475,55 @@ fn external_ecdict_attachment_validation_fallback_and_detach() {
         .unwrap();
         conn.execute(
             "INSERT INTO stardict (word, phonetic, definition, translation, pos, frq)
-             VALUES ('serendipity', 'ˌserənˈdɪpəti', 'happy chance discovery', 'n. 意外发现珍奇事物的本领', 'n', 28000)",
+             VALUES ('ultracrepidarian', 'ˌʌltrəˌkrepɪˈdeəriən', 'giving opinions beyond knowledge', 'n. 越俎代庖发表意见的人', 'n', 99000)",
             [],
         )
         .unwrap();
     }
 
-    assert!(storage.lookup_lexicon("serendipity").unwrap().is_none());
+    assert!(storage.lookup_lexicon("ultracrepidarian").unwrap().is_none());
     storage.attach_external_ecdict(&dict_path).unwrap();
     assert!(storage.has_external_ecdict());
+    assert_eq!(storage.external_ecdict_count(), Some(1));
 
     let entry = storage
-        .lookup_lexicon("Serendipity")
+        .lookup_lexicon("Ultracrepidarian")
         .unwrap()
-        .expect("external stardict fallback should resolve word");
-    assert_eq!(entry.lemma, "serendipity");
-    assert_eq!(entry.phonetic.as_deref(), Some("ˌserənˈdɪpəti"));
-    assert_eq!(entry.zh_meaning, "n. 意外发现珍奇事物的本领");
-    assert_eq!(entry.freq_rank, Some(28000));
+        .expect("external stardict fallback should resolve rare word");
+    assert_eq!(entry.lemma, "ultracrepidarian");
+    assert_eq!(entry.phonetic.as_deref(), Some("ˌʌltrəˌkrepɪˈdeəriən"));
+    assert_eq!(entry.zh_meaning, "n. 越俎代庖发表意见的人");
+    assert_eq!(entry.freq_rank, Some(99000));
 
     // Re-attaching an invalid DB keeps the working attachment intact.
     assert!(storage.attach_external_ecdict(&bad_path).is_err());
     assert!(storage.has_external_ecdict());
+    assert_eq!(storage.external_ecdict_count(), Some(1));
 
     // Detach cleanly falls back to bundled-only lookup.
     storage.detach_external_ecdict();
     assert!(!storage.has_external_ecdict());
-    assert!(storage.lookup_lexicon("serendipity").unwrap().is_none());
+    assert_eq!(storage.external_ecdict_count(), None);
+    assert!(storage.lookup_lexicon("ultracrepidarian").unwrap().is_none());
     assert!(storage.lookup_lexicon("study").unwrap().is_some());
+}
+
+#[test]
+fn expanded_wordbooks_have_real_scale_and_resolve_extended_entries() {
+    let (_dir, storage) = setup_seeded();
+
+    let a1 = storage.get_wordbook_by_slug("a1-survival").unwrap().unwrap();
+    let b2 = storage.get_wordbook_by_slug("b2-exam").unwrap().unwrap();
+    assert!(a1.word_count >= 500, "a1-survival word_count={}", a1.word_count);
+    assert!(b2.word_count >= 1_000, "b2-exam word_count={}", b2.word_count);
+
+    // Loading more than the initial 60 core lemmas resolves entries from the 29k ECDICT pack.
+    let batch = storage.wordbook_next_new_words(&a1.id, 120).unwrap();
+    assert_eq!(batch.len(), 120);
+    assert!(batch.iter().all(|w| !w.zh_meaning.trim().is_empty()));
+
+    // Re-seeding remains strictly idempotent with 0 newly inserted links.
+    let second = storage.seed_builtin_assets(9_000).unwrap();
+    assert_eq!(second.wordbooks_inserted, 0);
+    assert_eq!(second.wordbook_words_inserted, 0);
 }

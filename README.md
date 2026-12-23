@@ -10,7 +10,7 @@
 
 **本地优先 · 全阶段英语桌面学习工作室**
 
-基于 Rust + [Rune](https://github.com/anomalyco/rune) + [antd-rune](https://github.com/GrenAnHao/antd-rune) 构建 · 面向 CEFR A1–C1 学习者 · 开箱即用且完全支持离线学习
+基于 Rust + [Rune](https://github.com/anomalyco/rune) + [rune-antd-kit](https://github.com/GrenAnHao/rune-antd-kit) 构建 · 面向 CEFR A1–C1 学习者 · 开箱即用且完全支持离线学习
 
 <p>
   <img src="https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square&logo=rust" alt="Rust 2024" />
@@ -34,15 +34,19 @@
 
 - **60 秒冷启动与 CEFR 自适应**：首次启动可选择学习目标、每日时长，支持直接自选 `A1–C1` 或通过 `25` 题题库驱动的自适应定级测验定位当前水平。默认语速、听力题型、阅读译文与口语提示均随 CEFR 阶段自动适配。
 - **开箱即用的离线内容与词典**：
-  - 内置 **`510` 词** 高频英汉核心词典（音标、词性、释义、例句、CEFR 等级与词频），支持英文词形还原匹配。
-  - 内置 **`6` 本** 分级词书、**`15` 个** A1–C1 主题微课单元、**`30` 个** 真实情景口语剧本。
-  - 支持在「成长与设置」中一键挂载外部完整 `ecdict.sqlite`（`stardict` 表），查询时自动优先内置词典并回退外接词典。
-- **15 分钟沉浸式引导课（Guided Session）**：无侧栏专注流程，单主线串联「**热身复习 → 听读输入 → 核心词组 → 阶梯练习 → 开口表达 → 本课结算**」，自动持久化进度并解锁下一推荐单元。
-- **主动回忆热身复习**：告别只能点「显示答案」的木讷闪卡，支持四种交互模式：
+  - 内置 **`29,106` 词** 高频与考试离线英汉词典（由 [skywind3000/ECDICT](https://github.com/skywind3000/ECDICT) 精简压缩为 `1.59 MiB` 的 `ecdict_core.tsv.gz`，涵盖牛津 3000、柯林斯 1–5 星、中高考、四六级、考研、雅思、托福、GRE 与 BNC/COCA 高频词），叠加 **`510` 词** 带双语例句的课程精选词条，支持英文词形还原匹配。
+  - 内置 **`6` 本** 基于 ECDICT 扩充的分级词书（每本 **1,000–2,500 词**）、**`15` 个** A1–C1 主题微课单元、**`30` 个** 真实情景口语剧本。
+  - 支持在「成长与设置」中**一键下载、解压、校验并自动挂载**官方完整版 `ecdict.sqlite`（约 `340` 万词条，下载包约 `207 MB`，支持自定义镜像源），也可手动选择本地文件挂载。
+- **15 分钟沉浸式引导课（Guided Session）**：无侧栏专注流程，单主线串联「**热身复习 → 听读输入 → 核心词组 → 阶梯练习 → 开口表达 → 本课结算**」；阶梯练习按 CEFR 阶段自动过滤适配，开口表达支持离线关键词覆盖度检查与可选 AI 表达点评（含一键存入错题本），结算练习得分 `< 60%` 时会提示返回巩固而非直接标满通关。
+- **统一主动回忆复习引擎（热身复习 + 独立复习队列共用）**：告别只能点「显示答案」的木讷闪卡，支持四种交互模式、`Again` 自动回炉队尾、听力卡无本地音频自动回退 TTS，以及跨队列异步竞态隔离：
   - **智能混合**：根据卡片类型（单词/句子/听力/口语）自动轮换与特化题型。
-  - **选义/选词**：确定性去重生成的 4 选 1 选项（单词优先同 CEFR/词性干扰项）。
+  - **选义/选词**：确定性去重生成的 4 选 1 选项（单词优先同 CEFR/词性干扰项，并自动从 29k 词库补齐音标与词性）。
   - **拼写输入**：2 级渐进式字母提示，输入核对支持忽略大小写与标点差异。
-  - **语音朗读**：本地录音回放对比示范自评；配置 API Key 或本地 Whisper 后自动转写校验，并记录真实耗时回写 FSRS v6。
+  - **语音朗读**：配备**实时麦克风电平条**与本地录音回放对比示范自评；配置支持 Whisper 的接口或本地 `whisper.cpp`（自动识别并提示 DeepSeek / OpenRouter / Ollama 等纯对话接口不支持远端 Whisper）后可自动转写校验，并记录真实耗时回写 FSRS v6。
+- **先测后学分级背词书与阶梯精听**：
+  - 背词书默认采用「先测选义 / 拼写自测 / 速览模式」交互，测对推荐标记「认识」，测错推荐一键加入 FSRS 复习队列；词态追踪支持分页加载并内联显示词典释义，加入复习自动回填真实释义。
+  - 阶梯精听选择题 4 项随机洗牌、盲听模式严防当前句泄露、挖空题同时兼容只填缺失词或写整句，并接入红色波浪线纠错面板。
+- **全局学习快捷键**：复习队列、引导课热身、背词书与阶梯精听支持 `Space` 播音、`1-4` 选择/评分、`Enter` 确认或采纳推荐、`H` 拼写提示、`R` 错题重练（自动避让输入框与组合键）。
 - **红色波浪线实时纠错与词块组句**：
   - 阶梯练习与热身拼写均支持**输入框内 + 对照面板原生红色波浪线**精准标注错误/多余单词，改对后波浪线即时消失，同时以绿色加粗下划线标出缺失参考词。
   - 支持常见英文缩写对称等价（如 `I'd` ↔ `I would`、`don't` ↔ `do not`、`she's` ↔ `she is / has`）。
@@ -58,7 +62,7 @@ Engez/
 ├── assets/
 │   ├── branding/          # 应用图标 (icon.png / icon.ico) 与宣传海报 (poster.png)
 │   ├── curriculum/        # 分级词书、主题微课、情景剧本、定级测验题库种子
-│   ├── lexicon/           # 内置 510 词离线英汉核心词典
+│   ├── lexicon/           # 课程精选核心词典（510 词）+ ECDICT 精简扩展词库（29,106 词）及 NOTICE.md
 │   └── seed/              # 示例阅读、字幕与口语话题素材
 ├── crates/
 │   ├── core/              # english-core：FSRS v6 调度、CEFR 画像、分词还原、热身题型、字节级听写差异
@@ -74,10 +78,9 @@ Engez/
 ### 环境要求
 
 - **Rust 工具链**（支持 `edition = "2024"`）
-- **同级依赖 `antd-rune`**：当前 `Cargo.toml` 通过相对路径 `../antd-rune/crates/antd-rune` 引用 UI 组件库，请确保两个仓库放在同一父目录下：
+- **开箱即编**：`antd-rune` 已通过公开 Git 仓库固定 `rev` 引入，无需手动克隆同级目录；Windows 构建会自动通过 `build.rs` 将 `assets/branding/icon.ico` 嵌入 `english-studio.exe`。
 
 ```bash
-git clone https://github.com/GrenAnHao/antd-rune.git
 git clone https://github.com/GrenAnHao/Engez.git
 cd Engez
 ```
@@ -130,4 +133,4 @@ timeout_secs = 30
 
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [MIT License](LICENSE) 开源。内置精简扩展词库源自 [skywind3000/ECDICT](https://github.com/skywind3000/ECDICT)（MIT License），详见 [assets/lexicon/NOTICE.md](assets/lexicon/NOTICE.md)。

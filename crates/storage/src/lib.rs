@@ -57,6 +57,7 @@ pub struct Storage {
     conn: Connection,
     db_path: Option<PathBuf>,
     external_ecdict: Option<Connection>,
+    external_ecdict_count: Option<usize>,
 }
 
 impl Storage {
@@ -72,6 +73,7 @@ impl Storage {
             conn,
             db_path: Some(path.to_path_buf()),
             external_ecdict: None,
+            external_ecdict_count: None,
         })
     }
 

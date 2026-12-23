@@ -39,7 +39,10 @@ pub use profile::{
     ReadingHighlightMode, SpeakingHintLevel, StageProfile, TtsMode,
 };
 pub use scheduler::{DEFAULT_DESIRED_RETENTION, MS_PER_DAY, Scheduler, schedule};
-pub use session::{GuidedSession, GuidedStep, build_guided_session, select_next_recommended_unit};
+pub use session::{
+    GuidedSession, GuidedStep, SpeakingPromptCheck, build_guided_session,
+    evaluate_speaking_response, select_next_recommended_unit,
+};
 pub use stats::{StudyStats, compute_study_stats, utc_date_from_ms, utc_day_start_ms};
 pub use subtitle::parse_subtitles;
 pub use warmup::{

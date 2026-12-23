@@ -70,6 +70,10 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
         .collect();
     rows_data.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
+    let total_matched = rows_data.len();
+    let visible_limit = s.word_state_visible_limit.max(60);
+    let shown_count = total_matched.min(visible_limit);
+
     let list_body = if rows_data.is_empty() {
         empty_block(
             ui,
@@ -77,122 +81,162 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
             None,
         )
     } else {
-        col().w_full().gap(10.0).children(rows_data.into_iter().take(60).map(|ws| {
-            let speak_w = ws.lemma.clone();
-            let known_w = ws.lemma.clone();
-            let learn_w = ws.lemma.clone();
-            let rev_w = ws.lemma.clone();
-            soft_shadow(
-                el().key(format!("ws-row-{}", ws.lemma))
-                    .w_full()
-                    .radius(10.0)
-                    .fill(theme.color_bg_container)
-                    .border(1.0, theme.color_border_secondary)
-                    .padding(14.0)
-                    .child(
-                        row()
+        let mut rows_col = col().w_full().gap(10.0).children(
+            rows_data
+                .into_iter()
+                .take(visible_limit)
+                .map(|ws| {
+                    let speak_w = ws.lemma.clone();
+                    let known_w = ws.lemma.clone();
+                    let learn_w = ws.lemma.clone();
+                    let rev_w = ws.lemma.clone();
+                    let brief_meaning = lookup_brief_meaning(s, &ws.lemma);
+                    soft_shadow(
+                        el().key(format!("ws-row-{}", ws.lemma))
                             .w_full()
-                            .justify_between()
-                            .center_y()
-                            .gap(10.0)
+                            .radius(10.0)
+                            .fill(theme.color_bg_container)
+                            .border(1.0, theme.color_border_secondary)
+                            .padding(14.0)
                             .child(
                                 row()
-                                    .gap(10.0)
+                                    .w_full()
+                                    .justify_between()
                                     .center_y()
+                                    .gap(10.0)
                                     .child(
-                                        Text::new(&ws.lemma)
-                                            .key(format!("ws-lemma-{}", ws.lemma))
-                                            .strong(true)
-                                            .copyable_default()
-                                            .build(ui),
+                                        row()
+                                            .gap(10.0)
+                                            .center_y()
+                                            .child(
+                                                Text::new(&ws.lemma)
+                                                    .key(format!("ws-lemma-{}", ws.lemma))
+                                                    .strong(true)
+                                                    .copyable_default()
+                                                    .build(ui),
+                                            )
+                                            .children(brief_meaning.map(|m| {
+                                                Text::new(m)
+                                                    .secondary()
+                                                    .build(ui)
+                                            }))
+                                            .child(
+                                                Tag::new(ws.state.label_zh())
+                                                    .color(match ws.state {
+                                                        WordFamiliarity::Known => TagColor::Success,
+                                                        WordFamiliarity::Learning => TagColor::Warning,
+                                                        WordFamiliarity::Ignored => TagColor::Default,
+                                                        WordFamiliarity::New => TagColor::Processing,
+                                                    })
+                                                    .build(ui),
+                                            )
+                                            .child(
+                                                Paragraph::new(format!(
+                                                    "见过 {} 次 · 查词 {} 次",
+                                                    ws.seen_count, ws.lookup_count
+                                                ))
+                                                .secondary()
+                                                .build(ui),
+                                            ),
                                     )
                                     .child(
-                                        Tag::new(ws.state.label_zh())
-                                            .color(match ws.state {
-                                                WordFamiliarity::Known => TagColor::Success,
-                                                WordFamiliarity::Learning => TagColor::Warning,
-                                                WordFamiliarity::Ignored => TagColor::Default,
-                                                WordFamiliarity::New => TagColor::Processing,
-                                            })
-                                            .build(ui),
-                                    )
-                                    .child(
-                                        Paragraph::new(format!(
-                                            "见过 {} 次 · 查词 {} 次",
-                                            ws.seen_count, ws.lookup_count
-                                        ))
-                                        .secondary()
-                                        .build(ui),
-                                    ),
-                            )
-                            .child(
-                                row()
-                                    .gap(6.0)
-                                    .child(
-                                        Button::new("发音")
-                                            .key(format!("ws-tts-{}", ws.lemma))
-                                            .size(ComponentSize::Small)
-                                            .text_btn()
-                                            .icon(&icons::PLAY_CIRCLE)
-                                            .on_press(move |st: &mut AppState| {
-                                                st.speak_english(&speak_w);
-                                            })
-                                            .build(ui),
-                                    )
-                                    .child(
-                                        Button::new("认识")
-                                            .key(format!("ws-known-{}", ws.lemma))
-                                            .size(ComponentSize::Small)
-                                            .on_press(move |st: &mut AppState| {
-                                                st.mark_word_familiarity(
-                                                    known_w.clone(),
-                                                    None,
-                                                    WordFamiliarity::Known,
-                                                    false,
-                                                );
-                                            })
-                                            .build(ui),
-                                    )
-                                    .child(
-                                        Button::new("学习中")
-                                            .key(format!("ws-learn-{}", ws.lemma))
-                                            .size(ComponentSize::Small)
-                                            .on_press(move |st: &mut AppState| {
-                                                st.mark_word_familiarity(
-                                                    learn_w.clone(),
-                                                    None,
-                                                    WordFamiliarity::Learning,
-                                                    false,
-                                                );
-                                            })
-                                            .build(ui),
-                                    )
-                                    .child(
-                                        Button::new("加入复习")
-                                            .key(format!("ws-rev-{}", ws.lemma))
-                                            .primary()
-                                            .size(ComponentSize::Small)
-                                            .on_press(move |st: &mut AppState| {
-                                                st.add_word_to_review(
-                                                    rev_w.clone(),
-                                                    "待补充释义".to_owned(),
-                                                    None,
-                                                    Some("library".to_owned()),
-                                                );
-                                            })
-                                            .build(ui),
+                                        row()
+                                            .gap(6.0)
+                                            .child(
+                                                Button::new("发音")
+                                                    .key(format!("ws-tts-{}", ws.lemma))
+                                                    .size(ComponentSize::Small)
+                                                    .text_btn()
+                                                    .icon(&icons::PLAY_CIRCLE)
+                                                    .on_press(move |st: &mut AppState| {
+                                                        st.speak_english(&speak_w);
+                                                    })
+                                                    .build(ui),
+                                            )
+                                            .child(
+                                                Button::new("认识")
+                                                    .key(format!("ws-known-{}", ws.lemma))
+                                                    .size(ComponentSize::Small)
+                                                    .on_press(move |st: &mut AppState| {
+                                                        st.mark_word_familiarity(
+                                                            known_w.clone(),
+                                                            None,
+                                                            WordFamiliarity::Known,
+                                                            false,
+                                                        );
+                                                    })
+                                                    .build(ui),
+                                            )
+                                            .child(
+                                                Button::new("学习中")
+                                                    .key(format!("ws-learn-{}", ws.lemma))
+                                                    .size(ComponentSize::Small)
+                                                    .on_press(move |st: &mut AppState| {
+                                                        st.mark_word_familiarity(
+                                                            learn_w.clone(),
+                                                            None,
+                                                            WordFamiliarity::Learning,
+                                                            false,
+                                                        );
+                                                    })
+                                                    .build(ui),
+                                            )
+                                            .child(
+                                                Button::new("加入复习")
+                                                    .key(format!("ws-rev-{}", ws.lemma))
+                                                    .primary()
+                                                    .size(ComponentSize::Small)
+                                                    .on_press(move |st: &mut AppState| {
+                                                        st.add_word_to_review(
+                                                            rev_w.clone(),
+                                                            String::new(),
+                                                            None,
+                                                            Some("library".to_owned()),
+                                                        );
+                                                    })
+                                                    .build(ui),
+                                            ),
                                     ),
                             ),
-                    ),
-                theme,
-            )
-        }))
+                        theme,
+                    )
+                }),
+        );
+        if total_matched > shown_count {
+            let remaining = total_matched - shown_count;
+            let mut footer = row().w_full().center().gap(10.0).child(
+                Button::new(format!("加载更多（+60，剩余 {remaining} 词）"))
+                    .key("ws-load-more")
+                    .on_press(|st: &mut AppState| {
+                        st.word_state_visible_limit =
+                            st.word_state_visible_limit.max(60).saturating_add(60);
+                    })
+                    .build(ui),
+            );
+            if total_matched <= 500 {
+                footer = footer.child(
+                    Button::new("显示全部")
+                        .key("ws-show-all")
+                        .text_btn()
+                        .on_press(move |st: &mut AppState| {
+                            st.word_state_visible_limit = total_matched;
+                        })
+                        .build(ui),
+                );
+            }
+            rows_col = rows_col.child(footer);
+        }
+        rows_col
     };
 
     let body = elevated_card(
         Card::new()
             .key("ws-card")
-            .title(format!("词态追踪（共 {} 词）", s.word_states.len()))
+            .title(if total_matched > shown_count {
+                format!("词态追踪（共 {} 词，已显示 {shown_count} / {total_matched}）", s.word_states.len())
+            } else {
+                format!("词态追踪（共 {} 词）", s.word_states.len())
+            })
             .extra(
                 Input::new("ws-search-input", &s.word_state_search_edit)
                     .prefix_icon(&icons::SEARCH)
@@ -354,4 +398,39 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
         None,
         body,
     )
+}
+
+fn lookup_brief_meaning(s: &AppState, lemma: &str) -> Option<String> {
+    let key = lemma.trim().to_ascii_lowercase();
+    if let Some(entry) = s
+        .builtin_lexicon
+        .iter()
+        .find(|e| e.lemma.eq_ignore_ascii_case(&key))
+    {
+        let zh = entry.zh_meaning.trim();
+        if !zh.is_empty() {
+            return Some(truncate_meaning(zh));
+        }
+    }
+    let ext = english_storage::seeds::lookup_extended_lexicon(&key)?;
+    let zh = ext.zh_meaning.trim();
+    if !zh.is_empty() {
+        return Some(truncate_meaning(zh));
+    }
+    ext.en_brief
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(truncate_meaning)
+}
+
+fn truncate_meaning(raw: &str) -> String {
+    let first_line = raw.lines().next().unwrap_or(raw).trim();
+    let mut chars = first_line.chars();
+    let short: String = chars.by_ref().take(18).collect();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    }
 }

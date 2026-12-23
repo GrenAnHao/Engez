@@ -124,6 +124,33 @@ pub fn resolve_api_root(base_url: &str) -> String {
     }
 }
 
+/// Returns `false` for known chat-only providers that do not expose OpenAI-compatible
+/// `/audio/transcriptions` or `/audio/speech` endpoints.
+pub fn provider_supports_remote_audio(base_url: &str) -> bool {
+    let trimmed = base_url.trim().to_ascii_lowercase();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(&trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let host_only = authority.split(':').next().unwrap_or("");
+
+    if host_only == "api.deepseek.com" || host_only.ends_with(".deepseek.com") {
+        return false;
+    }
+    if host_only == "openrouter.ai" || host_only.ends_with(".openrouter.ai") {
+        return false;
+    }
+    if matches!(authority, "127.0.0.1:11434" | "localhost:11434") {
+        return false;
+    }
+    true
+}
+
 fn starts_with_http(s: &str) -> bool {
     s.len() >= 7 && s[..7].eq_ignore_ascii_case("http://")
         || s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://")

@@ -107,12 +107,10 @@ pub fn build_guided_session(
             .iter()
             .enumerate()
             .filter(|(_, ex)| match stage.listening_drill {
-                ListeningDrillKind::Choice => {
-                    matches!(ex.kind, ExerciseKind::MultipleChoice | ExerciseKind::WordOrder)
-                }
-                ListeningDrillKind::Cloze => {
-                    matches!(ex.kind, ExerciseKind::Cloze | ExerciseKind::MultipleChoice)
-                }
+                ListeningDrillKind::Choice | ListeningDrillKind::Cloze => matches!(
+                    ex.kind,
+                    ExerciseKind::MultipleChoice | ExerciseKind::Cloze | ExerciseKind::WordOrder
+                ),
                 ListeningDrillKind::ShortDictation | ListeningDrillKind::FullDictation => true,
             })
             .map(|(idx, _)| idx)
@@ -145,6 +143,67 @@ pub fn build_guided_session(
         drill_indices,
         drill_correct: 0,
         started_at_ms: now_ms,
+    }
+}
+
+use crate::dictation::normalize_tokens;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeakingPromptCheck {
+    pub word_count: usize,
+    pub matched_keywords: Vec<String>,
+    pub missing_keywords: Vec<String>,
+    pub coverage_pct: u8,
+    pub passed: bool,
+}
+
+/// Evaluates a learner's spoken or typed response offline using word count and
+/// case-insensitive keyword/phrase coverage.
+pub fn evaluate_speaking_response(
+    response: &str,
+    keywords: &[String],
+    _template: &str,
+) -> SpeakingPromptCheck {
+    let tokens = normalize_tokens(response);
+    let word_count = tokens.len();
+    let normalized_text = tokens.join(" ");
+
+    let mut matched_keywords = Vec::new();
+    let mut missing_keywords = Vec::new();
+    for raw_kw in keywords {
+        let kw = raw_kw.trim();
+        if kw.is_empty() {
+            continue;
+        }
+        let kw_norm = normalize_tokens(kw).join(" ");
+        let hit = if kw_norm.is_empty() {
+            false
+        } else if kw_norm.contains(' ') {
+            normalized_text.contains(&kw_norm)
+        } else {
+            tokens.iter().any(|t| t == &kw_norm)
+        };
+        if hit {
+            matched_keywords.push(kw.to_owned());
+        } else {
+            missing_keywords.push(kw.to_owned());
+        }
+    }
+
+    let total_kw = matched_keywords.len() + missing_keywords.len();
+    let coverage_pct = if total_kw == 0 {
+        if word_count >= 3 { 100 } else { 0 }
+    } else {
+        ((matched_keywords.len() * 100) / total_kw) as u8
+    };
+    let passed = word_count >= 3 && (total_kw == 0 || !matched_keywords.is_empty());
+
+    SpeakingPromptCheck {
+        word_count,
+        matched_keywords,
+        missing_keywords,
+        coverage_pct,
+        passed,
     }
 }
 
@@ -303,5 +362,89 @@ mod tests {
 
         let pick = select_next_recommended_unit(&units, &progress, &profile).unwrap();
         assert_eq!(pick.id, "b1-2");
+    }
+
+    #[test]
+    fn a1_and_a2_filter_keeps_cloze_and_word_order_and_drops_dictation() {
+        let empty_plan = DailyPlan {
+            due_cards: Vec::new(),
+            new_cards: Vec::new(),
+            listening_segments: Vec::new(),
+            speaking_prompts: Vec::new(),
+        };
+        let mut unit = dummy_unit("u-mix", CefrLevel::A2, "daily", 1);
+        unit.payload.exercises = vec![
+            UnitExercise {
+                id: "mc".into(),
+                kind: ExerciseKind::MultipleChoice,
+                prompt: "mc".into(),
+                audio_text: None,
+                options: vec!["a".into(), "b".into()],
+                answer: "a".into(),
+                explanation: None,
+            },
+            UnitExercise {
+                id: "cl".into(),
+                kind: ExerciseKind::Cloze,
+                prompt: "____".into(),
+                audio_text: None,
+                options: vec!["a".into(), "b".into()],
+                answer: "a".into(),
+                explanation: None,
+            },
+            UnitExercise {
+                id: "wo".into(),
+                kind: ExerciseKind::WordOrder,
+                prompt: "wo".into(),
+                audio_text: None,
+                options: vec!["a".into(), "b".into()],
+                answer: "a b".into(),
+                explanation: None,
+            },
+            UnitExercise {
+                id: "di".into(),
+                kind: ExerciseKind::Dictation,
+                prompt: "di".into(),
+                audio_text: Some("hello".into()),
+                options: Vec::new(),
+                answer: "hello".into(),
+                explanation: None,
+            },
+        ];
+        let a1 = build_guided_session(&empty_plan, Some(&unit), CefrLevel::A1, 8, 0);
+        assert_eq!(a1.drill_indices, vec![0, 1, 2]);
+        let a2 = build_guided_session(&empty_plan, Some(&unit), CefrLevel::A2, 8, 0);
+        assert_eq!(a2.drill_indices, vec![0, 1, 2]);
+        let b1 = build_guided_session(&empty_plan, Some(&unit), CefrLevel::B1, 8, 0);
+        assert_eq!(b1.drill_indices, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn evaluate_speaking_response_checks_word_count_and_keywords() {
+        let kws = vec![
+            "small".to_owned(),
+            "please".to_owned(),
+            "pay by card".to_owned(),
+        ];
+        let good = evaluate_speaking_response(
+            "Hi, a small coffee, please. Can I pay by card?",
+            &kws,
+            "Hello, a small hot tea, please. Can I pay by card?",
+        );
+        assert!(good.passed);
+        assert_eq!(good.coverage_pct, 100);
+        assert!(good.missing_keywords.is_empty());
+
+        let partial = evaluate_speaking_response(
+            "I want a small hot latte.",
+            &kws,
+            "",
+        );
+        assert!(partial.passed);
+        assert_eq!(partial.matched_keywords, vec!["small"]);
+        assert_eq!(partial.missing_keywords, vec!["please", "pay by card"]);
+
+        let too_short = evaluate_speaking_response("small please", &kws, "");
+        assert!(!too_short.passed);
     }
 }

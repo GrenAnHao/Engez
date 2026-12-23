@@ -204,6 +204,15 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
     );
 
     // 2. Offline Lexicon & External ECDICT
+    let ecdict_status_label = if s.ecdict_attached {
+        match s.ecdict_entry_count {
+            Some(count) => format!("外部 ECDICT 已挂载（{count} 词条）"),
+            None => "外部 ECDICT 已挂载".to_owned(),
+        }
+    } else {
+        "未挂载外部词典".to_owned()
+    };
+
     let ecdict_card = elevated_card(
         Card::new()
             .key("set-ecdict-card")
@@ -217,23 +226,24 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .gap(10.0)
                             .center_y()
                             .child(
-                                Tag::new(format!("内置核心词典 {} 词", s.lexicon_count))
+                                Tag::new(format!("内置离线词典 {} 词", s.lexicon_count))
                                     .color(TagColor::Processing)
                                     .build(ui),
                             )
                             .child(
-                                Tag::new(if s.ecdict_attached {
-                                    "外部 ECDICT 已挂载"
-                                } else {
-                                    "未挂载外部词典"
-                                })
-                                .color(if s.ecdict_attached {
-                                    TagColor::Success
-                                } else {
-                                    TagColor::Default
-                                })
-                                .build(ui),
+                                Tag::new(ecdict_status_label)
+                                    .color(if s.ecdict_attached {
+                                        TagColor::Success
+                                    } else {
+                                        TagColor::Default
+                                    })
+                                    .build(ui),
                             ),
+                    )
+                    .child(
+                        Text::new("内置覆盖牛津 3000、柯林斯星级、中高考、四六级、考研、雅思、托福、GRE 及高频词；也可一键下载官方完整版 ECDICT（约 340 万词条，MIT 协议）作为离线兜底词库。")
+                            .secondary()
+                            .build(ui),
                     )
                     .children(s.profile.external_ecdict_path.as_deref().map(|p| {
                         text(format!("当前路径：{p}"))
@@ -246,8 +256,21 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .gap(10.0)
                             .center_y()
                             .child(
+                                Button::new(if s.settings_draft.ecdict_downloading {
+                                    "正在下载并挂载..."
+                                } else {
+                                    "一键下载完整 ECDICT（约 207 MB）"
+                                })
+                                .key("set-ecdict-download-btn")
+                                .primary()
+                                .icon(&icons::DOWNLOAD)
+                                .disabled(s.settings_draft.ecdict_downloading)
+                                .on_press(|st: &mut AppState| st.download_and_attach_ecdict())
+                                .build(ui),
+                            )
+                            .child(
                                 FilePicker::new("set-ecdict-picker")
-                                    .label("选择 ecdict.sqlite")
+                                    .label("手动选择 ecdict.sqlite")
                                     .allowed_extensions(["sqlite", "db"])
                                     .show_selected(false)
                                     .on_change::<AppState>(|st, paths, _| {
@@ -260,10 +283,59 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .children(s.ecdict_attached.then(|| {
                                 Button::new("卸载外部词典")
                                     .key("set-ecdict-detach")
+                                    .disabled(s.settings_draft.ecdict_downloading)
                                     .on_press(|st: &mut AppState| st.detach_external_ecdict())
                                     .build(ui)
                             })),
                     )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(Text::new("下载地址").secondary().build(ui))
+                            .child(
+                                el().grow(1.0).min_w(0.0).child(
+                                    Input::new("set-ecdict-url", &s.settings_draft.ecdict_url_edit)
+                                        .placeholder(crate::state_v2::DEFAULT_ECDICT_DOWNLOAD_URL)
+                                        .disabled(s.settings_draft.ecdict_downloading)
+                                        .on_edit(|st: &mut AppState| {
+                                            &mut st.settings_draft.ecdict_url_edit
+                                        })
+                                        .build(ui),
+                                ),
+                            )
+                            .child(
+                                Button::new("恢复官方源")
+                                    .key("set-ecdict-url-reset")
+                                    .text_btn()
+                                    .size(ComponentSize::Small)
+                                    .disabled(s.settings_draft.ecdict_downloading)
+                                    .on_press(|st: &mut AppState| {
+                                        st.settings_draft.ecdict_url_edit = rune::TextEdit::new(
+                                            crate::state_v2::DEFAULT_ECDICT_DOWNLOAD_URL,
+                                        );
+                                    })
+                                    .build(ui),
+                            ),
+                    )
+                    .children(s.settings_draft.ecdict_downloading.then(|| {
+                        col()
+                            .w_full()
+                            .gap(6.0)
+                            .child(
+                                Progress::new(s.settings_draft.ecdict_download_pct)
+                                    .show_info(true)
+                                    .build(ui),
+                            )
+                            .children(s.settings_draft.ecdict_download_stage.as_deref().map(
+                                |stage| {
+                                    text(stage)
+                                        .font(theme.font_sm())
+                                        .color(theme.color_text_secondary)
+                                },
+                            ))
+                    }))
                     .children(s.settings_draft.ecdict_notice.as_ref().map(|(ok, msg)| {
                         Alert::new(msg)
                             .alert_type(if *ok {
@@ -288,7 +360,10 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
         .iter()
         .map(|v| SelectOption::new(v.id.clone(), format!("{} ({})", v.name, v.language)))
         .collect();
-    let tts_mode_key = s.profile.tts_mode.as_str();
+    let tts_mode_key = match s.profile.tts_mode {
+        TtsMode::OpenAi => "openai",
+        TtsMode::Local | TtsMode::Edge => "local",
+    };
 
     let tts_card = elevated_card(
         Card::new()
@@ -315,7 +390,6 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             vec![
                                 SegmentedOption::new("local", "本地系统语音（离线）"),
                                 SegmentedOption::new("openai", "在线神经语音（/audio/speech）"),
-                                SegmentedOption::new("edge", "Edge 神经语音（可选）"),
                             ],
                             tts_mode_key,
                         )
@@ -365,7 +439,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             ),
                     )
                     .child(
-                        text("提示：DeepSeek 仅提供对话接口，使用 DeepSeek 时推荐保持「本地系统语音（离线）」。")
+                        text("提示：DeepSeek 仅提供对话接口（无 TTS 与 Whisper 语音转写）。使用 DeepSeek 时请保持「本地系统语音（离线）」，如需语音识别请填写下方本地 whisper.cpp 路径与模型。")
                             .font(theme.font_sm())
                             .color(theme.color_text_secondary)
                             .wrap(),
@@ -523,6 +597,16 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .placeholder("留空则使用远端 Whisper API")
                             .width(420.0)
                             .on_edit(|st: &mut AppState| &mut st.settings_draft.whisper_cpp_bin_edit)
+                            .build(ui),
+                    ))
+                    .child(config_field(
+                        ui,
+                        "本地 whisper 模型路径（可选）",
+                        src.whisper_cpp_model,
+                        Input::new("set-whisper-cpp-model", &s.settings_draft.whisper_cpp_model_edit)
+                            .placeholder("例如：ggml-base.en.bin（配合本地 whisper.cpp 使用）")
+                            .width(420.0)
+                            .on_edit(|st: &mut AppState| &mut st.settings_draft.whisper_cpp_model_edit)
                             .build(ui),
                     ))
                     .child(config_field(

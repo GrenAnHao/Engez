@@ -248,6 +248,21 @@ fn irregular_lemma(word: &str) -> Option<&'static str> {
     })
 }
 
+fn ends_with_single_cvc(stem: &str) -> bool {
+    let bytes = stem.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let is_vowel = |b: u8| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u');
+    let last = bytes[bytes.len() - 1];
+    let prev = bytes[bytes.len() - 2];
+    last.is_ascii_lowercase()
+        && !is_vowel(last)
+        && !matches!(last, b'w' | b'x' | b'y')
+        && is_vowel(prev)
+        && (bytes.len() == 2 || !is_vowel(bytes[bytes.len() - 3]))
+}
+
 /// Produces ordered, deduplicated lowercase lemma candidates for an English surface word.
 pub fn lemmatize_candidates(surface: &str) -> Vec<String> {
     let clean = surface
@@ -277,8 +292,19 @@ pub fn lemmatize_candidates(surface: &str) -> Vec<String> {
     if let Some(stem) = clean.strip_suffix("es")
         && stem.len() >= 2
     {
-        push_unique(&mut out, stem.to_owned());
-        push_unique(&mut out, format!("{stem}e"));
+        let takes_es = stem.ends_with("ss")
+            || stem.ends_with("sh")
+            || stem.ends_with("ch")
+            || stem.ends_with('x')
+            || stem.ends_with('z')
+            || stem.ends_with('o');
+        if takes_es {
+            push_unique(&mut out, stem.to_owned());
+            push_unique(&mut out, format!("{stem}e"));
+        } else {
+            push_unique(&mut out, format!("{stem}e"));
+            push_unique(&mut out, stem.to_owned());
+        }
     }
     if let Some(stem) = clean.strip_suffix('s')
         && !clean.ends_with("ss")
@@ -296,8 +322,13 @@ pub fn lemmatize_candidates(surface: &str) -> Vec<String> {
     if let Some(stem) = clean.strip_suffix("ed")
         && stem.len() >= 2
     {
-        push_unique(&mut out, stem.to_owned());
-        push_unique(&mut out, format!("{stem}e"));
+        if ends_with_single_cvc(stem) {
+            push_unique(&mut out, format!("{stem}e"));
+            push_unique(&mut out, stem.to_owned());
+        } else {
+            push_unique(&mut out, stem.to_owned());
+            push_unique(&mut out, format!("{stem}e"));
+        }
         let bytes = stem.as_bytes();
         if bytes.len() >= 2 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
             push_unique(&mut out, stem[..stem.len() - 1].to_owned());
@@ -308,8 +339,13 @@ pub fn lemmatize_candidates(surface: &str) -> Vec<String> {
     if let Some(stem) = clean.strip_suffix("ing")
         && stem.len() >= 2
     {
-        push_unique(&mut out, stem.to_owned());
-        push_unique(&mut out, format!("{stem}e"));
+        if ends_with_single_cvc(stem) {
+            push_unique(&mut out, format!("{stem}e"));
+            push_unique(&mut out, stem.to_owned());
+        } else {
+            push_unique(&mut out, stem.to_owned());
+            push_unique(&mut out, format!("{stem}e"));
+        }
         let bytes = stem.as_bytes();
         if bytes.len() >= 2 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
             push_unique(&mut out, stem[..stem.len() - 1].to_owned());
@@ -386,6 +422,35 @@ mod tests {
         assert!(lemmatize_candidates("went").contains(&"go".to_owned()));
         assert!(lemmatize_candidates("children").contains(&"child".to_owned()));
         assert!(lemmatize_candidates("making").contains(&"make".to_owned()));
+        assert!(lemmatize_candidates("nearest").contains(&"near".to_owned()));
+    }
+
+    #[test]
+    fn lemmatize_orders_silent_e_before_colliding_short_stem() {
+        let assert_before = |surface: &str, first: &str, second: &str| {
+            let cands = lemmatize_candidates(surface);
+            let i1 = cands
+                .iter()
+                .position(|c| c == first)
+                .unwrap_or_else(|| panic!("expected {first} in {cands:?} for {surface}"));
+            let i2 = cands
+                .iter()
+                .position(|c| c == second)
+                .unwrap_or_else(|| panic!("expected {second} in {cands:?} for {surface}"));
+            assert!(
+                i1 < i2,
+                "expected {first} (idx {i1}) before {second} (idx {i2}) in {cands:?} for {surface}"
+            );
+        };
+
+        assert_before("uses", "use", "us");
+        assert_before("used", "use", "us");
+        assert_before("using", "use", "us");
+        assert_before("notes", "note", "not");
+        assert_before("hated", "hate", "hat");
+        assert_before("cared", "care", "car");
+        assert_before("boxes", "box", "boxe");
+        assert_before("classes", "class", "classe");
     }
 
     #[test]

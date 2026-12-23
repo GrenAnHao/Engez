@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use english_ai::{
     AiClient, AiConfig, AiError, ConfigValueSource, DEFAULT_BASE_URL, DEFAULT_CHAT_PATH,
-    DEFAULT_MODEL, RoleplayContext, RoleplayTurnInput, resolve_api_root, resolve_chat_url,
-    tts_cache_key, tts_cache_path,
+    DEFAULT_MODEL, RoleplayContext, RoleplayTurnInput, provider_supports_remote_audio,
+    resolve_api_root, resolve_chat_url, tts_cache_key, tts_cache_path,
 };
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -460,4 +460,42 @@ async fn chat_json_falls_back_when_response_format_unsupported_and_strips_think_
     assert!(reqs[0].0.contains("POST /v1/custom/chat "));
     assert!(reqs[0].1.contains("\"response_format\""));
     assert!(!reqs[1].1.contains("\"response_format\""));
+}
+
+#[tokio::test]
+async fn chat_only_providers_disable_remote_asr_and_fast_fail_transcribe() {
+    assert!(!provider_supports_remote_audio("https://api.deepseek.com/v1"));
+    assert!(!provider_supports_remote_audio("https://openrouter.ai/api/v1"));
+    assert!(!provider_supports_remote_audio("http://127.0.0.1:11434/v1"));
+    assert!(!provider_supports_remote_audio("http://localhost:11434/v1"));
+    assert!(provider_supports_remote_audio("https://api.openai.com/v1"));
+    assert!(provider_supports_remote_audio("https://api.siliconflow.cn/v1"));
+    assert!(provider_supports_remote_audio("http://127.0.0.1:54321"));
+
+    let ds_client = test_client("https://api.deepseek.com/v1".to_owned(), "sk-ds", 5);
+    assert!(!ds_client.supports_remote_asr());
+    assert!(!ds_client.has_asr_backend());
+
+    let tmp = tempdir().unwrap();
+    let wav = tmp.path().join("sample.wav");
+    std::fs::write(&wav, b"RIFF0000WAVE").unwrap();
+    let err = ds_client.transcribe(&wav).await.unwrap_err();
+    assert!(
+        matches!(err, AiError::FeatureDisabled(_)),
+        "expected FeatureDisabled for DeepSeek remote transcribe, got {err:?}"
+    );
+
+    let ds_local = AiClient::from_config(AiConfig {
+        base_url: "https://api.deepseek.com/v1".to_owned(),
+        api_key: "sk-ds".to_owned(),
+        whisper_cpp_bin: Some(PathBuf::from("whisper-cli")),
+        ..AiConfig::default()
+    })
+    .unwrap();
+    assert!(!ds_local.supports_remote_asr());
+    assert!(ds_local.has_asr_backend());
+
+    let openai_client = test_client("https://api.openai.com/v1".to_owned(), "sk-oa", 5);
+    assert!(openai_client.supports_remote_asr());
+    assert!(openai_client.has_asr_backend());
 }

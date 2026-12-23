@@ -5,21 +5,21 @@ use std::sync::Arc;
 
 use english_ai::{
     AiClient, AiConfig, ConnectionTestResult, DEFAULT_TTS_MODEL, DEFAULT_TTS_VOICE, GeneratedUnit,
-    RoleplayContext, RoleplayReply, RoleplayTurnInput, SpeakingIssue, tts_cache_key,
-    tts_cache_path,
+    RoleplayContext, RoleplayReply, RoleplayTurnInput, SpeakingFeedback, SpeakingIssue,
+    tts_cache_key, tts_cache_path,
 };
 use english_audio::AudioError;
 use english_core::{
     Card, CardType, CefrLevel, CurriculumUnit, DialogueMode, DialogueRole, DialogueSession,
     DialogueTurn, DictationDiff, ExerciseKind, GuidedSession, GuidedStep, Item, ItemKind, LearnerGoal,
     LearnerProfile, LexiconEntry, ListeningCardFront, ListeningDrillKind, Mistake, MistakeSource,
-    PlacementEngine, PlacementResult, Rating, Review, RoleplayScenario, StageProfile, TtsMode,
-    UnitExercise, UnitKeyExpression, UnitLine, UnitOrigin, UnitPayload, UnitProgress,
-    UnitSpeakingPrompt, UnitStage, UserWordState, WarmupChallenge, WarmupEvalOutcome,
+    PlacementEngine, PlacementResult, Rating, Review, RoleplayScenario, SpeakingPromptCheck,
+    StageProfile, TtsMode, UnitExercise, UnitKeyExpression, UnitLine, UnitOrigin, UnitPayload,
+    UnitProgress, UnitSpeakingPrompt, UnitStage, UserWordState, WarmupChallenge, WarmupEvalOutcome,
     WarmupModePreference, WordFamiliarity, build_guided_session, build_warmup_challenge,
     check_warmup_choice, check_warmup_typing, check_warmup_voice, compare_dictation,
-    estimate_vocab_size, normalize_tokens, schedule, select_next_recommended_unit,
-    DEFAULT_DESIRED_RETENTION,
+    estimate_vocab_size, evaluate_speaking_response, normalize_tokens, schedule,
+    select_next_recommended_unit, DEFAULT_DESIRED_RETENTION,
 };
 use rune::{FakeMicrophone, TextEdit};
 use uuid::Uuid;
@@ -157,9 +157,178 @@ pub struct GuidedSessionState {
     pub speaking_idx: usize,
     pub speaking_user_edit: TextEdit,
     pub speaking_last_audio_path: Option<PathBuf>,
+    pub speaking_check: Option<SpeakingPromptCheck>,
+    pub speaking_asr_status: AsyncStatus<String>,
+    pub speaking_ai_status: AsyncStatus<SpeakingFeedback>,
     pub lookup_popover: Option<WordLookupState>,
     pub words_added_count: usize,
     pub final_score: Option<i32>,
+}
+
+impl GuidedSessionState {
+    pub fn active_drill_indices(&self) -> Vec<usize> {
+        let total = self.unit.payload.exercises.len();
+        let filtered: Vec<usize> = self
+            .session
+            .drill_indices
+            .iter()
+            .copied()
+            .filter(|&i| i < total)
+            .collect();
+        if filtered.is_empty() {
+            (0..total).collect()
+        } else {
+            filtered
+        }
+    }
+
+    pub fn current_drill_exercise(&self) -> Option<&UnitExercise> {
+        let active = self.active_drill_indices();
+        let pos = self.exercise_idx.min(active.len().saturating_sub(1));
+        let ex_idx = *active.get(pos)?;
+        self.unit.payload.exercises.get(ex_idx)
+    }
+}
+
+/// Builds up to 4 distinct Chinese translation choices for a listening line and
+/// deterministically shuffles them so the correct option is not fixed at index 0.
+pub fn graded_listening_choice_options(
+    unit: &CurriculumUnit,
+    target_idx: usize,
+    all_units: &[CurriculumUnit],
+) -> Vec<String> {
+    let Some(target_line) = unit.payload.lines.get(target_idx) else {
+        return Vec::new();
+    };
+    let mut opts = vec![target_line.translation.clone()];
+    for other in &unit.payload.lines {
+        if opts.len() >= 4 {
+            break;
+        }
+        if !other.translation.trim().is_empty() && !opts.contains(&other.translation) {
+            opts.push(other.translation.clone());
+        }
+    }
+    if opts.len() < 4 {
+        for other_unit in all_units.iter().filter(|u| u.id != unit.id && u.cefr == unit.cefr) {
+            for other in &other_unit.payload.lines {
+                if opts.len() >= 4 {
+                    break;
+                }
+                if !other.translation.trim().is_empty() && !opts.contains(&other.translation) {
+                    opts.push(other.translation.clone());
+                }
+            }
+            if opts.len() >= 4 {
+                break;
+            }
+        }
+    }
+    if opts.len() < 4 {
+        for other_unit in all_units.iter().filter(|u| u.id != unit.id && u.cefr != unit.cefr) {
+            for other in &other_unit.payload.lines {
+                if opts.len() >= 4 {
+                    break;
+                }
+                if !other.translation.trim().is_empty() && !opts.contains(&other.translation) {
+                    opts.push(other.translation.clone());
+                }
+            }
+            if opts.len() >= 4 {
+                break;
+            }
+        }
+    }
+    if opts.len() < 2 {
+        return opts;
+    }
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in unit.id.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash ^= u64::from(b':');
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    for b in target_idx.to_le_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut rng = if hash == 0 { 0x9e37_79b9_7f4a_7c15 } else { hash };
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    // Warm up xorshift state for better distribution across sequential line indices.
+    let _ = next_u64();
+    let _ = next_u64();
+    for i in (1..opts.len()).rev() {
+        let j = (next_u64() as usize) % (i + 1);
+        opts.swap(i, j);
+    }
+    opts
+}
+
+/// Masks the middle word of a sentence while preserving outer punctuation.
+/// Returns `(masked_sentence, missing_core_word)`.
+pub fn graded_listening_cloze_mask(sentence: &str) -> (String, String) {
+    let words: Vec<&str> = sentence.split_whitespace().collect();
+    if words.len() < 3 {
+        return (sentence.to_owned(), String::new());
+    }
+    let mask_idx = words.len() / 2;
+    let mut missing = String::new();
+    let masked = words
+        .into_iter()
+        .enumerate()
+        .map(|(i, w)| {
+            if i != mask_idx {
+                return w.to_owned();
+            }
+            let start = w.find(|c: char| c.is_ascii_alphanumeric()).unwrap_or(0);
+            let end = w
+                .rfind(|c: char| c.is_ascii_alphanumeric())
+                .map(|idx| idx + w[idx..].chars().next().map(char::len_utf8).unwrap_or(1))
+                .unwrap_or(w.len());
+            if start < end {
+                let prefix = &w[..start];
+                let core = &w[start..end];
+                let suffix = &w[end..];
+                missing = core.to_owned();
+                format!("{prefix}_____{suffix}")
+            } else {
+                missing = w.to_owned();
+                "_____".to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    (masked, missing)
+}
+
+pub fn resolve_graded_listening_target(
+    drill_mode: ListeningDrillKind,
+    line_text: &str,
+    attempt: &str,
+) -> String {
+    if drill_mode != ListeningDrillKind::Cloze {
+        return line_text.to_owned();
+    }
+    let (_, missing) = graded_listening_cloze_mask(line_text);
+    if !missing.is_empty() && compare_dictation(&missing, attempt).passed {
+        return missing;
+    }
+    if compare_dictation(line_text, attempt).passed {
+        return line_text.to_owned();
+    }
+    if !missing.is_empty()
+        && normalize_tokens(attempt).len() <= normalize_tokens(&missing).len().max(1)
+    {
+        return missing;
+    }
+    line_text.to_owned()
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +340,7 @@ pub struct GradedListeningState {
     pub dictation_edit: TextEdit,
     pub choice_selected: Option<String>,
     pub line_status: HashMap<usize, SegmentPracticeStatus>,
+    pub last_attempt_by_line: HashMap<usize, (String, String)>,
     pub last_recording_path: Option<PathBuf>,
 }
 
@@ -184,6 +354,7 @@ impl Default for GradedListeningState {
             dictation_edit: TextEdit::default(),
             choice_selected: None,
             line_status: HashMap::new(),
+            last_attempt_by_line: HashMap::new(),
             last_recording_path: None,
         }
     }
@@ -222,6 +393,9 @@ impl Default for RoleplayState {
     }
 }
 
+pub const DEFAULT_ECDICT_DOWNLOAD_URL: &str =
+    "https://github.com/skywind3000/ECDICT/releases/download/1.0.28/ecdict-sqlite-28.zip";
+
 #[derive(Debug, Clone)]
 pub struct SettingsDraft {
     pub base_url_edit: TextEdit,
@@ -235,6 +409,10 @@ pub struct SettingsDraft {
     pub api_key_visible: bool,
     pub test_status: AsyncStatus<ConnectionTestResult>,
     pub ecdict_notice: Option<(bool, String)>,
+    pub ecdict_url_edit: TextEdit,
+    pub ecdict_downloading: bool,
+    pub ecdict_download_pct: f32,
+    pub ecdict_download_stage: Option<String>,
 }
 
 impl SettingsDraft {
@@ -261,6 +439,10 @@ impl SettingsDraft {
             api_key_visible: false,
             test_status: AsyncStatus::Idle,
             ecdict_notice: None,
+            ecdict_url_edit: TextEdit::new(DEFAULT_ECDICT_DOWNLOAD_URL),
+            ecdict_downloading: false,
+            ecdict_download_pct: 0.0,
+            ecdict_download_stage: None,
         }
     }
 }
@@ -901,6 +1083,9 @@ impl AppState {
             speaking_idx: 0,
             speaking_user_edit: TextEdit::default(),
             speaking_last_audio_path: None,
+            speaking_check: None,
+            speaking_asr_status: AsyncStatus::Idle,
+            speaking_ai_status: AsyncStatus::Idle,
             lookup_popover: None,
             words_added_count: 0,
             final_score: None,
@@ -926,22 +1111,38 @@ impl AppState {
                 let step = gs.session.current_step();
                 let step_idx = gs.session.current_step_idx as i32;
                 if matches!(step, Some(GuidedStep::Summary)) {
-                    let total = gs.unit.payload.exercises.len();
-                    let correct = gs.exercise_results.values().filter(|r| r.passed).count();
+                    let active = gs.active_drill_indices();
+                    let total = active.len();
+                    let correct = active
+                        .iter()
+                        .filter_map(|&i| gs.unit.payload.exercises.get(i))
+                        .filter(|ex| gs.exercise_results.get(&ex.id).is_some_and(|r| r.passed))
+                        .count();
                     let score = if total == 0 {
                         100
                     } else {
                         ((correct * 100) / total) as i32
                     };
                     gs.final_score = Some(score);
-                    let now_ms = now_utc_ms();
-                    save_args = Some((
-                        gs.unit.id.clone(),
-                        UnitStage::Completed,
-                        Some(score),
-                        step_idx,
-                        Some(now_ms),
-                    ));
+                    let passed_mastery = total == 0 || score >= 60;
+                    if passed_mastery {
+                        let now_ms = now_utc_ms();
+                        save_args = Some((
+                            gs.unit.id.clone(),
+                            UnitStage::Completed,
+                            Some(score),
+                            step_idx,
+                            Some(now_ms),
+                        ));
+                    } else {
+                        save_args = Some((
+                            gs.unit.id.clone(),
+                            UnitStage::InProgress,
+                            Some(score),
+                            step_idx,
+                            None,
+                        ));
+                    }
                 } else {
                     save_args = Some((
                         gs.unit.id.clone(),
@@ -968,8 +1169,197 @@ impl AppState {
         }
     }
 
+    pub fn guided_return_to_drill(&mut self) {
+        if let Some(gs) = self.guided.as_mut()
+            && let Some(pos) = gs
+                .session
+                .steps
+                .iter()
+                .position(|st| *st == GuidedStep::UnitDrill)
+        {
+            gs.session.current_step_idx = pos;
+        }
+    }
+
+    pub fn guided_speaking_check_text(&mut self) {
+        let Some(gs) = self.guided.as_mut() else {
+            return;
+        };
+        let Some(sp) = gs
+            .unit
+            .payload
+            .speaking_prompts
+            .get(gs.speaking_idx)
+            .or_else(|| gs.unit.payload.speaking_prompts.first())
+        else {
+            return;
+        };
+        let text = gs.speaking_user_edit.text.trim().to_owned();
+        if text.is_empty() {
+            self.messages.warning("请先录入语音或写下英文回答后再检查");
+            return;
+        }
+        let check = evaluate_speaking_response(&text, &sp.keywords_a2, &sp.template_a1);
+        gs.speaking_check = Some(check);
+    }
+
+    pub fn guided_speaking_request_ai_feedback(&mut self) {
+        let Some((unit_id, target, response)) = self.guided.as_ref().and_then(|gs| {
+            let sp = gs
+                .unit
+                .payload
+                .speaking_prompts
+                .get(gs.speaking_idx)
+                .or_else(|| gs.unit.payload.speaking_prompts.first())?;
+            Some((
+                gs.unit.id.clone(),
+                sp.template_a1.clone(),
+                gs.speaking_user_edit.text.trim().to_owned(),
+            ))
+        }) else {
+            return;
+        };
+        if response.is_empty() {
+            self.messages.warning("请先录入语音或输入英文回答后再请求 AI 点评");
+            return;
+        }
+        if !self.ai.has_api_key() {
+            self.messages.warning("尚未配置 AI API Key，请先使用离线关键词检查");
+            return;
+        }
+        if let Some(gs) = self.guided.as_mut() {
+            gs.speaking_ai_status = AsyncStatus::Loading("AI 正在点评你的表达与语法...".to_owned());
+        }
+        let ai = Arc::clone(&self.ai);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            match ai.correct_speaking(&target, &response).await {
+                Ok(feedback) => {
+                    let _ = tx.send(AppEvent::GuidedSpeakingFeedbackReady { unit_id, feedback });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Guided,
+                        message: err.to_string(),
+                        retryable: err.is_retryable(),
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn guided_speaking_toggle_recording(&mut self) {
+        if self.speaking_is_recording {
+            let stop_res = self
+                .hybrid_audio
+                .lock()
+                .map_err(|e| e.to_string())
+                .and_then(|mut hybrid| {
+                    hybrid.audio_mut().stop_recording().map_err(|e| e.to_string())
+                });
+            self.speaking_is_recording = false;
+            self.speaking_recording_elapsed_ms = 0;
+            self.recording_level = 0.0;
+            match stop_res {
+                Ok(path) => {
+                    let unit_id = self.guided.as_ref().map(|g| g.unit.id.clone());
+                    let asr_ok = self.ai.has_asr_backend();
+                    if let Some(g) = self.guided.as_mut() {
+                        g.speaking_last_audio_path = Some(path.clone());
+                        if asr_ok {
+                            g.speaking_asr_status =
+                                AsyncStatus::Loading("正在转写你的开口回答...".to_owned());
+                        }
+                    }
+                    if asr_ok && let Some(unit_id) = unit_id {
+                        let ai = Arc::clone(&self.ai);
+                        let tx = self.event_tx.clone();
+                        let waker = self.waker.clone();
+                        self.runtime.spawn(async move {
+                            match ai.transcribe(&path).await {
+                                Ok(transcript) => {
+                                    let _ = tx.send(AppEvent::GuidedSpeakingTranscribed {
+                                        unit_id,
+                                        transcript,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(AppEvent::Error {
+                                        scope: ErrorScope::Guided,
+                                        message: err.to_string(),
+                                        retryable: err.is_retryable(),
+                                    });
+                                }
+                            }
+                            if let Some(w) = waker {
+                                w();
+                            }
+                        });
+                    } else if self.ai.has_api_key() {
+                        self.messages.info(
+                            "录音完成，可回放自测或手动填写后点击「离线检查表达 / AI 表达点评」（当前接口不支持远端 Whisper）",
+                        );
+                    } else {
+                        self.messages.success("已录制完成，可回放或写下要点进行离线检查");
+                    }
+                }
+                Err(err) => {
+                    self.messages.error(format!("停止录音失败：{err}"));
+                }
+            }
+        } else if let Err(err) = self.paths.ensure_dirs() {
+            self.messages.error(format!("创建录音目录失败：{err}"));
+        } else {
+            let out = self.paths.next_recording_path();
+            let start_res = self
+                .hybrid_audio
+                .lock()
+                .map_err(|e| e.to_string())
+                .and_then(|mut hybrid| {
+                    hybrid
+                        .audio_mut()
+                        .start_recording(&out)
+                        .map_err(|e| e.to_string())
+                });
+            match start_res {
+                Ok(()) => {
+                    self.speaking_is_recording = true;
+                    self.speaking_recording_elapsed_ms = 0;
+                    self.recording_level = 0.0;
+                }
+                Err(err) => {
+                    self.messages.error(format!("启动录音失败：{err}"));
+                }
+            }
+        }
+    }
+
+    pub fn apply_guided_speaking_transcript(&mut self, unit_id: String, transcript: String) {
+        if self.guided.as_ref().map(|g| g.unit.id.as_str()) != Some(unit_id.as_str()) {
+            return;
+        }
+        if let Some(gs) = self.guided.as_mut() {
+            gs.speaking_asr_status = AsyncStatus::Ready(transcript.clone());
+            gs.speaking_user_edit = TextEdit::new(&transcript);
+        }
+        self.guided_speaking_check_text();
+    }
+
+    pub fn apply_guided_speaking_feedback(&mut self, unit_id: String, feedback: SpeakingFeedback) {
+        if self.guided.as_ref().map(|g| g.unit.id.as_str()) != Some(unit_id.as_str()) {
+            return;
+        }
+        if let Some(gs) = self.guided.as_mut() {
+            gs.speaking_ai_status = AsyncStatus::Ready(feedback);
+        }
+    }
+
     pub fn warmup_asr_available(&self) -> bool {
-        self.ai.has_api_key() || self.ai.uses_local_whisper()
+        self.ai.has_asr_backend()
     }
 
     fn stop_warmup_recording_if_active(&mut self) {
@@ -1023,7 +1413,7 @@ impl AppState {
                 }
             }
         }
-        let challenge = build_warmup_challenge(
+        let mut challenge = build_warmup_challenge(
             card,
             item,
             all_cards,
@@ -1032,6 +1422,7 @@ impl AppState {
             gs.warmup_mode_pref,
             gs.warmup_done,
         );
+        crate::review_engine::enrich_warmup_challenge_lexicon(&mut challenge);
         gs.warmup_challenge = Some(challenge);
     }
 
@@ -1336,11 +1727,32 @@ impl AppState {
             elapsed_ms: Some((now_ms - started_at_ms).max(0)),
         };
         let mut advance_after = false;
+        let requeue = rating == Rating::Again;
+        let updated_card = if requeue {
+            let mut c = card.clone();
+            c.due = outcome.next_due_ms;
+            c.stability = outcome.stability;
+            c.difficulty = outcome.difficulty;
+            c.reps = outcome.reps;
+            c.lapses = outcome.lapses;
+            c.last_review = Some(outcome.last_review);
+            Some(c)
+        } else {
+            None
+        };
         if let Some(gs) = self.guided.as_mut() {
             gs.warmup_queue.retain(|c| c.id != card.id);
             gs.warmup_answer_shown = false;
-            gs.warmup_done += 1;
-            advance_after = gs.warmup_queue.is_empty();
+            if let Some(c) = updated_card {
+                gs.warmup_queue.push(c);
+                advance_after = false;
+            } else {
+                gs.warmup_done += 1;
+                advance_after = gs.warmup_queue.is_empty();
+            }
+        }
+        if requeue {
+            self.messages.info("已放回热身队尾，稍后再巩固一次");
         }
         if advance_after {
             self.guided_next_step();
@@ -1371,6 +1783,8 @@ impl AppState {
                 let _ = tx.send(AppEvent::CardRated {
                     card_id: card.id,
                     next_due_ms,
+                    requeue_card: None,
+                    from_review_queue: false,
                 });
             }
             if let Some(w) = waker {
@@ -1428,7 +1842,7 @@ impl AppState {
         if gs.exercise_word_order_picked.contains(&tile_idx) {
             return;
         }
-        let Some(ex) = gs.unit.payload.exercises.get(gs.exercise_idx) else {
+        let Some(ex) = gs.current_drill_exercise() else {
             return;
         };
         let tiles = shuffled_exercise_options(ex);
@@ -1453,7 +1867,7 @@ impl AppState {
         if gs.exercise_word_order_picked.pop().is_none() {
             return;
         }
-        let Some(ex) = gs.unit.payload.exercises.get(gs.exercise_idx) else {
+        let Some(ex) = gs.current_drill_exercise() else {
             gs.exercise_input_edit = TextEdit::default();
             return;
         };
@@ -1483,7 +1897,7 @@ impl AppState {
 
     pub fn guided_drill_switch_index(&mut self, next_idx: usize) {
         if let Some(gs) = self.guided.as_mut()
-            && next_idx < gs.unit.payload.exercises.len()
+            && next_idx < gs.active_drill_indices().len()
         {
             gs.exercise_idx = next_idx;
             gs.exercise_input_edit = TextEdit::default();
@@ -1873,15 +2287,35 @@ impl AppState {
                             now_ms,
                         )
                         .map_err(|e| e.to_string())?;
+                    let (resolved_meaning, resolved_example) = if meaning.trim().is_empty()
+                        || meaning.trim() == "待补充释义"
+                    {
+                        let entry = st.lookup_lexicon(&clean).ok().flatten();
+                        let m = entry
+                            .as_ref()
+                            .and_then(|e| {
+                                let zh = e.zh_meaning.trim();
+                                if !zh.is_empty() {
+                                    Some(zh.to_owned())
+                                } else {
+                                    e.en_brief
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToOwned::to_owned)
+                                }
+                            })
+                            .unwrap_or_else(|| "待补充释义".to_owned());
+                        let ex = example.or_else(|| entry.and_then(|e| e.example_en));
+                        (m, ex)
+                    } else {
+                        (meaning.trim().to_owned(), example)
+                    };
                     let (_item, _card, created) = st
                         .ensure_word_card(
                             &clean,
-                            if meaning.trim().is_empty() {
-                                "待补充释义"
-                            } else {
-                                meaning.trim()
-                            },
-                            example.as_deref(),
+                            &resolved_meaning,
+                            resolved_example.as_deref(),
                             tags.as_deref(),
                             now_ms,
                         )
@@ -1961,7 +2395,39 @@ impl AppState {
         });
     }
 
+    pub fn resolve_word_state(&self, token: &str) -> Option<&UserWordState> {
+        let norm = token.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return None;
+        }
+        if let Some(resolved) = self.resolved_lemmas.get(&norm) {
+            return self.word_states.get(resolved);
+        }
+        if let Some(ws) = self.word_states.get(&norm) {
+            return Some(ws);
+        }
+        if let Some(lemma) = english_storage::seeds::resolve_builtin_lemma(&norm)
+            && lemma != norm
+        {
+            return self.word_states.get(&lemma);
+        }
+        None
+    }
+
+    pub fn word_familiarity_for_token(&self, token: &str) -> WordFamiliarity {
+        self.resolve_word_state(token)
+            .map(|ws| ws.state)
+            .unwrap_or(WordFamiliarity::New)
+    }
+
     // ─── Graded Listening (Built-in Units) ────────────────────────────────
+
+    pub fn accept_graded_listening_override(&mut self, line_idx: usize) {
+        self.graded_listening
+            .line_status
+            .insert(line_idx, SegmentPracticeStatus::Passed);
+        self.messages.success("已忽略小错并标为通过");
+    }
 
     pub fn submit_graded_listening_attempt(
         &mut self,
@@ -1972,7 +2438,15 @@ impl AppState {
         let Some(line) = unit.payload.lines.get(line_idx).cloned() else {
             return;
         };
-        let diff = compare_dictation(&line.text, &attempt);
+        let target = resolve_graded_listening_target(
+            self.graded_listening.drill_mode,
+            &line.text,
+            &attempt,
+        );
+        self.graded_listening
+            .last_attempt_by_line
+            .insert(line_idx, (attempt.clone(), target.clone()));
+        let diff = compare_dictation(&target, &attempt);
         if diff.passed {
             self.graded_listening
                 .line_status
@@ -2480,7 +2954,7 @@ impl AppState {
 
         self.runtime.spawn(async move {
             let path_str = path.to_string_lossy().into_owned();
-            let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let res = tokio::task::spawn_blocking(move || -> Result<(String, Option<usize>), String> {
                 let mut st = storage.lock().map_err(|e| e.to_string())?;
                 st.attach_external_ecdict(&path)
                     .map_err(|e| e.to_string())?;
@@ -2488,21 +2962,26 @@ impl AppState {
                 profile.updated_at = now_utc_ms();
                 st.upsert_learner_profile(&profile)
                     .map_err(|e| e.to_string())?;
-                Ok(path_str)
+                Ok((path_str, st.external_ecdict_count()))
             })
             .await;
             match res {
-                Ok(Ok(p)) => {
+                Ok(Ok((p, entry_count))) => {
+                    let count_suffix = entry_count
+                        .map(|c| format!("（{c} 词条）"))
+                        .unwrap_or_default();
                     let _ = tx.send(AppEvent::EcdictStatusChanged {
                         attached: true,
                         path: Some(p.clone()),
-                        message: format!("已挂载外部词典：{p}"),
+                        entry_count,
+                        message: format!("已挂载外部词典{count_suffix}：{p}"),
                     });
                 }
                 Ok(Err(message)) => {
                     let _ = tx.send(AppEvent::EcdictStatusChanged {
                         attached: false,
                         path: None,
+                        entry_count: None,
                         message: format!("挂载失败：{message}"),
                     });
                 }
@@ -2510,7 +2989,231 @@ impl AppState {
                     let _ = tx.send(AppEvent::EcdictStatusChanged {
                         attached: false,
                         path: None,
+                        entry_count: None,
                         message: format!("挂载失败：{e}"),
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn download_and_attach_ecdict(&mut self) {
+        let raw = self.settings_draft.ecdict_url_edit.text.trim().to_owned();
+        let url = if raw.is_empty() {
+            DEFAULT_ECDICT_DOWNLOAD_URL.to_owned()
+        } else {
+            raw
+        };
+        self.download_and_attach_ecdict_from_url(url);
+    }
+
+    pub fn download_and_attach_ecdict_from_url(&mut self, url: String) {
+        if self.settings_draft.ecdict_downloading {
+            return;
+        }
+        let trimmed = url.trim().to_owned();
+        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+            self.settings_draft.ecdict_notice =
+                Some((false, "请输入有效的 http:// 或 https:// 下载地址。".to_owned()));
+            return;
+        }
+
+        let prev_attached = self.ecdict_attached;
+        let prev_path = self.profile.external_ecdict_path.clone();
+        let prev_count = self.ecdict_entry_count;
+
+        self.settings_draft.ecdict_downloading = true;
+        self.settings_draft.ecdict_download_pct = 0.0;
+        self.settings_draft.ecdict_download_stage = Some("正在连接下载源...".to_owned());
+        self.settings_draft.ecdict_notice = None;
+
+        let storage = Arc::clone(&self.storage);
+        let mut profile = self.profile.clone();
+        let dict_dir = self.paths.dict_dir.clone();
+        let dest = self.paths.default_ecdict_path();
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let zip_tmp = dict_dir.join("ecdict.download.tmp");
+            let sqlite_tmp = dict_dir.join("ecdict.sqlite.tmp");
+
+            let run = async {
+                use tokio::io::AsyncWriteExt as _;
+
+                tokio::fs::create_dir_all(&dict_dir)
+                    .await
+                    .map_err(|e| format!("创建词典目录失败：{e}"))?;
+
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(600))
+                    .build()
+                    .map_err(|e| format!("初始化下载客户端失败：{e}"))?;
+
+                let mut resp = client
+                    .get(&trimmed)
+                    .send()
+                    .await
+                    .map_err(|e| format!("请求下载失败：{e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("下载源返回错误状态 HTTP {}", resp.status().as_u16()));
+                }
+
+                let total_bytes = resp.content_length();
+                let mut file = tokio::fs::File::create(&zip_tmp)
+                    .await
+                    .map_err(|e| format!("创建临时下载文件失败：{e}"))?;
+
+                let mut downloaded: u64 = 0;
+                let mut last_notified: u64 = 0;
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|e| format!("读取下载流失败：{e}"))?
+                {
+                    file.write_all(&chunk)
+                        .await
+                        .map_err(|e| format!("写入下载文件失败：{e}"))?;
+                    downloaded = downloaded.saturating_add(chunk.len() as u64);
+                    if downloaded.saturating_sub(last_notified) >= 512 * 1024
+                        || total_bytes.is_some_and(|t| downloaded >= t)
+                    {
+                        last_notified = downloaded;
+                        let mb_done = downloaded as f64 / (1024.0 * 1024.0);
+                        let stage = match total_bytes {
+                            Some(total) if total > 0 => {
+                                let mb_total = total as f64 / (1024.0 * 1024.0);
+                                format!("正在下载 {mb_done:.1} / {mb_total:.1} MB...")
+                            }
+                            _ => format!("正在下载 {mb_done:.1} MB..."),
+                        };
+                        let _ = tx.send(AppEvent::EcdictDownloadProgress {
+                            downloaded_bytes: downloaded,
+                            total_bytes,
+                            stage,
+                        });
+                        if let Some(w) = &waker {
+                            w();
+                        }
+                    }
+                }
+                file.flush()
+                    .await
+                    .map_err(|e| format!("刷新下载文件失败：{e}"))?;
+                drop(file);
+
+                let _ = tx.send(AppEvent::EcdictDownloadProgress {
+                    downloaded_bytes: 92,
+                    total_bytes: Some(100),
+                    stage: "正在解压 SQLite 词典文件...".to_owned(),
+                });
+                if let Some(w) = &waker {
+                    w();
+                }
+
+                let zip_tmp_c = zip_tmp.clone();
+                let sqlite_tmp_c = sqlite_tmp.clone();
+                let dest_c = dest.clone();
+                let tx_c = tx.clone();
+                let waker_c = waker.clone();
+                let res = tokio::task::spawn_blocking(
+                    move || -> Result<(String, Option<usize>), String> {
+                        let zfile = std::fs::File::open(&zip_tmp_c)
+                            .map_err(|e| format!("打开下载压缩包失败：{e}"))?;
+                        let mut archive = zip::ZipArchive::new(zfile)
+                            .map_err(|e| format!("解析 ZIP 压缩包失败：{e}"))?;
+                        let mut db_idx = None;
+                        for i in 0..archive.len() {
+                            let entry = archive
+                                .by_index(i)
+                                .map_err(|e| format!("读取压缩包条目失败：{e}"))?;
+                            if entry.is_dir() {
+                                continue;
+                            }
+                            let lower = entry.name().to_ascii_lowercase();
+                            if lower.contains("__macosx/") {
+                                continue;
+                            }
+                            if lower.ends_with(".db") || lower.ends_with(".sqlite") {
+                                db_idx = Some(i);
+                                break;
+                            }
+                        }
+                        let Some(idx) = db_idx else {
+                            return Err(
+                                "压缩包中未找到 .db 或 .sqlite 词典文件".to_owned(),
+                            );
+                        };
+                        {
+                            let mut entry = archive
+                                .by_index(idx)
+                                .map_err(|e| format!("读取词典条目失败：{e}"))?;
+                            let mut out = std::fs::File::create(&sqlite_tmp_c)
+                                .map_err(|e| format!("创建临时词典文件失败：{e}"))?;
+                            std::io::copy(&mut entry, &mut out)
+                                .map_err(|e| format!("解压词典文件失败：{e}"))?;
+                        }
+                        drop(archive);
+                        let _ = std::fs::remove_file(&zip_tmp_c);
+
+                        let _ = tx_c.send(AppEvent::EcdictDownloadProgress {
+                            downloaded_bytes: 98,
+                            total_bytes: Some(100),
+                            stage: "正在校验并挂载词典...".to_owned(),
+                        });
+                        if let Some(w) = &waker_c {
+                            w();
+                        }
+
+                        let mut st = storage.lock().map_err(|e| e.to_string())?;
+                        // Detach before replacing on Windows so SQLite releases the file handle.
+                        st.detach_external_ecdict();
+                        if dest_c.exists() {
+                            let _ = std::fs::remove_file(&dest_c);
+                        }
+                        std::fs::rename(&sqlite_tmp_c, &dest_c)
+                            .map_err(|e| format!("保存词典文件失败：{e}"))?;
+                        if let Err(e) = st.attach_external_ecdict(&dest_c) {
+                            let _ = std::fs::remove_file(&dest_c);
+                            return Err(format!("词典结构校验失败：{e}"));
+                        }
+                        let dest_str = dest_c.to_string_lossy().into_owned();
+                        profile.external_ecdict_path = Some(dest_str.clone());
+                        profile.updated_at = now_utc_ms();
+                        st.upsert_learner_profile(&profile)
+                            .map_err(|e| e.to_string())?;
+                        Ok((dest_str, st.external_ecdict_count()))
+                    },
+                )
+                .await
+                .map_err(|e| format!("解压任务异常：{e}"))?;
+                res
+            }
+            .await;
+
+            match run {
+                Ok((p, entry_count)) => {
+                    let count_suffix = entry_count
+                        .map(|c| format!("（{c} 词条）"))
+                        .unwrap_or_default();
+                    let _ = tx.send(AppEvent::EcdictStatusChanged {
+                        attached: true,
+                        path: Some(p.clone()),
+                        entry_count,
+                        message: format!("已下载并挂载完整 ECDICT{count_suffix}：{p}"),
+                    });
+                }
+                Err(message) => {
+                    let _ = std::fs::remove_file(&zip_tmp);
+                    let _ = std::fs::remove_file(&sqlite_tmp);
+                    let _ = tx.send(AppEvent::EcdictStatusChanged {
+                        attached: prev_attached,
+                        path: prev_path,
+                        entry_count: prev_count,
+                        message: format!("下载或挂载失败：{message}"),
                     });
                 }
             }
@@ -2539,7 +3242,8 @@ impl AppState {
             let _ = tx.send(AppEvent::EcdictStatusChanged {
                 attached: false,
                 path: None,
-                message: "已卸载外部词典，继续使用内置核心词典。".to_owned(),
+                entry_count: None,
+                message: "已卸载外部词典，继续使用内置离线词典。".to_owned(),
             });
             if let Some(w) = waker {
                 w();

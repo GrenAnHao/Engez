@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::config::{AiConfig, resolve_api_root, resolve_chat_url};
+use crate::config::{AiConfig, provider_supports_remote_audio, resolve_api_root, resolve_chat_url};
 use crate::error::{AiError, Result};
 use crate::tts::{DEFAULT_TTS_MODEL, DEFAULT_TTS_VOICE};
 use crate::types::{
@@ -120,6 +120,14 @@ impl AiClient {
 
     pub fn uses_local_whisper(&self) -> bool {
         self.whisper_cpp_bin.is_some()
+    }
+
+    pub fn supports_remote_asr(&self) -> bool {
+        self.has_api_key() && provider_supports_remote_audio(&self.base_url)
+    }
+
+    pub fn has_asr_backend(&self) -> bool {
+        self.uses_local_whisper() || self.supports_remote_asr()
     }
 
     pub fn timeout_secs(&self) -> u64 {
@@ -390,6 +398,12 @@ impl AiClient {
                 code: None,
                 stderr: format!("whisper task join failed: {e}"),
             })?;
+        }
+
+        if !provider_supports_remote_audio(&self.base_url) {
+            return Err(AiError::FeatureDisabled(
+                "当前 AI 接口仅提供对话能力（不支持 /audio/transcriptions 语音转写）；请在设置中配置本地 whisper.cpp 路径与模型，或切换支持 Whisper 的服务商".to_owned(),
+            ));
         }
 
         self.require_api_key()?;

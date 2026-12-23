@@ -700,3 +700,341 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
     );
     let _ = build_shell(&state, &ui);
 }
+
+#[test]
+fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    let mut state = AppState::new_with_paths(
+        paths,
+        AiConfig::default(),
+        Rc::new(antd_rune::NoopHost),
+    );
+    state.speaking_seed_attempted = true;
+    let now_ms = Utc::now().timestamp_millis();
+
+    let c1_item = Uuid::new_v4();
+    let c1_id = Uuid::new_v4();
+    let c2_item = Uuid::new_v4();
+    let c2_id = Uuid::new_v4();
+    {
+        let st = state.storage.lock().unwrap();
+        st.upsert_learner_profile(&LearnerProfile {
+            cefr_level: CefrLevel::A2,
+            onboarding_completed: true,
+            updated_at: now_ms,
+            ..LearnerProfile::default()
+        })
+        .unwrap();
+        // Use a word present in the 29k ECDICT lexicon but not the 510 core lexicon.
+        for (iid, cid, word, meaning, offset) in [
+            (c1_item, c1_id, "algorithm", "算法", 20_000),
+            (c2_item, c2_id, "coffee", "咖啡", 10_000),
+        ] {
+            st.insert_item(&Item {
+                id: iid,
+                kind: ItemKind::Word,
+                text: word.to_owned(),
+                translation: Some(meaning.to_owned()),
+                note: None,
+                source_material_id: None,
+                source_segment_id: None,
+                tags: None,
+                created_at: now_ms - offset,
+            })
+            .unwrap();
+            st.insert_card(&Card {
+                id: cid,
+                item_id: iid,
+                card_type: CardType::Word,
+                front: word.to_owned(),
+                back: meaning.to_owned(),
+                due: now_ms - offset,
+                stability: 0.0,
+                difficulty: 0.0,
+                reps: 0,
+                lapses: 0,
+                last_review: None,
+                created_at: now_ms - offset,
+            })
+            .unwrap();
+        }
+    }
+    state.refresh_all();
+    wait_for_events(&mut state, 1);
+
+    // 1. A2 unit filters out Dictation via active_drill_indices() and enriches 29k phonetic.
+    let a2_unit = state
+        .curriculum_units
+        .iter()
+        .find(|u| u.slug == "a2-morning-habit")
+        .unwrap()
+        .clone();
+    assert_eq!(a2_unit.payload.exercises.len(), 3);
+    state.start_guided_session(&a2_unit.id);
+    {
+        let gs = state.guided.as_ref().unwrap();
+        let active = gs.active_drill_indices();
+        assert_eq!(active.len(), 2, "A2 should exclude dictation exercise");
+        assert!(active.iter().all(|&i| a2_unit.payload.exercises[i].kind != ExerciseKind::Dictation));
+        let ch = gs.warmup_challenge.as_ref().unwrap();
+        assert_eq!(ch.meta.english_target, "algorithm");
+        assert!(
+            ch.meta.phonetic.is_some(),
+            "expected extended 29k lexicon phonetic enrichment for 'algorithm'"
+        );
+    }
+
+    // 2. Rating Again in warmup requeues c1 to the tail and does not increment warmup_done.
+    state.guided_rate_warmup_card(Rating::Again);
+    {
+        let gs = state.guided.as_ref().unwrap();
+        assert_eq!(gs.warmup_done, 0);
+        assert_eq!(gs.warmup_queue.len(), 2);
+        assert_eq!(gs.warmup_queue[0].id, c2_id);
+        assert_eq!(gs.warmup_queue[1].id, c1_id);
+        assert_eq!(gs.session.current_step(), Some(&GuidedStep::WarmupReview));
+    }
+    state.guided_rate_warmup_card(Rating::Good);
+    state.guided_rate_warmup_card(Rating::Good);
+    assert_eq!(
+        state.guided.as_ref().unwrap().session.current_step(),
+        Some(&GuidedStep::UnitListenRead)
+    );
+    assert_eq!(state.guided.as_ref().unwrap().warmup_done, 2);
+
+    // 3. Answer ONLY the 2 filtered drills and verify final_score == 100.
+    while state
+        .guided
+        .as_ref()
+        .and_then(|g| g.session.current_step())
+        != Some(&GuidedStep::UnitDrill)
+    {
+        state.guided_next_step();
+    }
+    let active_exs: Vec<_> = state
+        .guided
+        .as_ref()
+        .unwrap()
+        .active_drill_indices()
+        .into_iter()
+        .map(|i| a2_unit.payload.exercises[i].clone())
+        .collect();
+    for ex in active_exs {
+        state.guided_check_exercise(&ex.id, ex.answer);
+    }
+    while state
+        .guided
+        .as_ref()
+        .and_then(|g| g.session.current_step())
+        != Some(&GuidedStep::Summary)
+    {
+        state.guided_next_step();
+    }
+    assert_eq!(state.guided.as_ref().unwrap().final_score, Some(100));
+
+    // 4. Standalone review queue Rating::Again requeues card to tail without bumping done count.
+    let r1 = state.cards.iter().find(|c| c.id == c1_id).unwrap().clone();
+    let r2 = state.cards.iter().find(|c| c.id == c2_id).unwrap().clone();
+    state.review_queue = vec![r1, r2];
+    state.current_review = state.review_queue.first().cloned();
+    state.review_session_done = 0;
+    state.rate_current_card(Rating::Again);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while state.review_queue.first().map(|c| c.id) != Some(c2_id)
+        && std::time::Instant::now() < deadline
+    {
+        state.drain_events();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(state.review_session_done, 0);
+    assert_eq!(state.review_queue.len(), 2);
+    assert_eq!(state.review_queue[0].id, c2_id);
+    assert_eq!(state.review_queue[1].id, c1_id);
+}
+
+#[test]
+fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
+    rune::media::video::headless_reset();
+    rune::media::recorder::headless_reset();
+
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    let mut state = AppState::new_with_paths(
+        paths,
+        AiConfig::default(),
+        Rc::new(antd_rune::NoopHost),
+    );
+    state.speaking_seed_attempted = true;
+    let now_ms = Utc::now().timestamp_millis();
+
+    let item_id = Uuid::new_v4();
+    let card_id = Uuid::new_v4();
+    {
+        let st = state.storage.lock().unwrap();
+        st.upsert_learner_profile(&LearnerProfile {
+            cefr_level: CefrLevel::A1,
+            onboarding_completed: true,
+            updated_at: now_ms,
+            ..LearnerProfile::default()
+        })
+        .unwrap();
+        st.insert_item(&Item {
+            id: item_id,
+            kind: ItemKind::Word,
+            text: "algorithm".to_owned(),
+            translation: Some("算法".to_owned()),
+            note: None,
+            source_material_id: None,
+            source_segment_id: None,
+            tags: None,
+            created_at: now_ms - 5_000,
+        })
+        .unwrap();
+        st.insert_card(&Card {
+            id: card_id,
+            item_id,
+            card_type: CardType::Word,
+            front: "algorithm".to_owned(),
+            back: "算法".to_owned(),
+            due: now_ms - 5_000,
+            stability: 0.0,
+            difficulty: 0.0,
+            reps: 0,
+            lapses: 0,
+            last_review: None,
+            created_at: now_ms - 5_000,
+        })
+        .unwrap();
+    }
+    state.refresh_all();
+    wait_for_events(&mut state, 1);
+
+    // 1. Standalone Review Queue uses unified ActiveRecall engine (Choice -> Typing -> Voice).
+    state.start_review_queue();
+    assert_eq!(state.route, NavRoute::ReviewQueue);
+    assert!(state.review_recall.challenge.is_some());
+    assert!(
+        state
+            .review_recall
+            .challenge
+            .as_ref()
+            .unwrap()
+            .meta
+            .phonetic
+            .is_some()
+    );
+
+    let theme = state.theme();
+    let ui = UiCtx::new(
+        theme,
+        state.locale.clone(),
+        state.store.clone(),
+        Rc::clone(&state.host),
+    );
+    let _ = build_shell(&state, &ui);
+
+    // Keyboard shortcut '1' picks option 0 in Choice mode; modifier chords are ignored.
+    let mut tx = rune::Tx::default();
+    let cmd_ev = rune::KeyEvent {
+        key: rune::Key::Text("1".to_owned()),
+        mods: rune::Mods::CTRL,
+    };
+    assert!(!state.handle_global_key(&cmd_ev, &mut tx));
+    assert!(!state.review_answer_shown);
+
+    let pick_ev = rune::KeyEvent {
+        key: rune::Key::Text("1".to_owned()),
+        mods: rune::Mods::NONE,
+    };
+    assert!(state.handle_global_key(&pick_ev, &mut tx));
+    assert!(state.review_answer_shown);
+    let _ = build_shell(&state, &ui);
+
+    // Typing mode + progressive hint + submit.
+    state.review_set_mode(WarmupModePreference::Typing);
+    assert!(!state.review_answer_shown);
+    let hint_ev = rune::KeyEvent {
+        key: rune::Key::Text("h".to_owned()),
+        mods: rune::Mods::NONE,
+    };
+    assert!(state.handle_global_key(&hint_ev, &mut tx));
+    assert_eq!(state.review_recall.hint_level, 1);
+    state.review_recall.input_edit = rune::TextEdit::new("algorithm");
+    state.review_submit_typing();
+    assert!(matches!(
+        state.review_recall.attempt,
+        Some(WarmupEvalOutcome::Correct { .. })
+    ));
+
+    // Voice mode with FakeMicrophone + transcript check.
+    state.review_set_mode(WarmupModePreference::Voice);
+    let rec = state
+        .review_voice_start_recording_with_fake(FakeMicrophone::sine(440.0, 0.3))
+        .unwrap();
+    for step in 1..=6 {
+        let t = step as f64 * 0.1;
+        rune::media::video::headless_frame(t);
+        rune::media::recorder::headless_frame(t);
+    }
+    let stopped = state.review_voice_stop_recording().unwrap();
+    assert_eq!(stopped, rec);
+    assert!(matches!(
+        state.review_recall.attempt,
+        Some(WarmupEvalOutcome::VoiceSelfCheck)
+    ));
+    state.apply_review_voice_transcript(card_id, rec, "algorithm".to_owned());
+    assert!(matches!(
+        state.review_recall.attempt,
+        Some(WarmupEvalOutcome::Correct { .. })
+    ));
+    let _ = build_shell(&state, &ui);
+
+    // Rate card via FSRS and verify elapsed_ms persisted via incremental refresh.
+    state.rate_current_card(Rating::Good);
+    wait_for_events(&mut state, 2); // CardRated + CardsAndStatsRefreshed
+    let reviews = state.storage.lock().unwrap().list_all_reviews().unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert!(reviews[0].elapsed_ms.is_some());
+
+    // 2. Guided Step 5 offline speaking keyword check + <60% mastery gate.
+    let cafe = state
+        .curriculum_units
+        .iter()
+        .find(|u| u.slug == "a1-first-cafe")
+        .unwrap()
+        .clone();
+    state.start_guided_session(&cafe.id);
+    while state
+        .guided
+        .as_ref()
+        .and_then(|g| g.session.current_step())
+        != Some(&GuidedStep::UnitSpeaking)
+    {
+        state.guided_next_step();
+    }
+    state.guided.as_mut().unwrap().speaking_user_edit =
+        rune::TextEdit::new("Hello, a small tea please, can I pay by card?");
+    state.guided_speaking_check_text();
+    let chk = state.guided.as_ref().unwrap().speaking_check.as_ref().unwrap();
+    assert!(chk.passed);
+    assert_eq!(chk.coverage_pct, 100);
+    let _ = build_shell(&state, &ui);
+
+    // Skip drills with 0 score -> mastery gate keeps unit InProgress (not Completed).
+    state.guided_next_step();
+    wait_for_events(&mut state, 1);
+    assert_eq!(state.guided.as_ref().unwrap().final_score, Some(0));
+    let prog = state.unit_progress.get(&cafe.id).unwrap();
+    assert_eq!(prog.stage, UnitStage::InProgress);
+    assert_eq!(prog.best_score, Some(0));
+    assert!(prog.completed_at.is_none());
+    let _ = build_shell(&state, &ui);
+
+    // Return to drill via mastery gate action.
+    state.guided_return_to_drill();
+    assert_eq!(
+        state.guided.as_ref().unwrap().session.current_step(),
+        Some(&GuidedStep::UnitDrill)
+    );
+}

@@ -1,3 +1,4 @@
+pub mod active_recall;
 pub mod common;
 pub mod graded_listening;
 pub mod graded_reader;

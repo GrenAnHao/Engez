@@ -1,11 +1,15 @@
 use antd_rune::icons;
 use antd_rune::prelude::*;
-use english_core::WordFamiliarity;
-use rune::{El, TextStyle, col, el, row, text};
+use english_core::{WordFamiliarity, compare_dictation};
+use rune::{Cursor, El, TextStyle, col, el, row, text};
 
 use crate::state::AppState;
-use crate::views::common::{elevated_card, elevated_card_pad, page, soft_shadow};
+use crate::views::common::{
+    elevated_card, elevated_card_pad, page, render_wavy_diff_panel, soft_shadow,
+    wavy_error_input,
+};
 use crate::views::word_lookup::cefr_tag_color;
+use crate::wordbook_study::WordbookQuizMode;
 
 pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
@@ -36,7 +40,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     },
                 )
                 .padding(12.0)
-                .cursor(rune::Cursor::Pointer)
+                .cursor(Cursor::Pointer)
                 .on_press(move |st: &mut AppState| st.select_wordbook(wb_id.clone()))
                 .child(
                     col()
@@ -86,10 +90,11 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             .key("wb-selector-card")
             .title("选择分级词书")
             .extra(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(Text::new(format!("每日目标 {} 词", s.profile.daily_new_words)).secondary().build(ui)),
+                row().gap(8.0).center_y().child(
+                    Text::new(format!("每日目标 {} 词", s.profile.daily_new_words))
+                        .secondary()
+                        .build(ui),
+                ),
             )
             .child(Row::new().gutter(12.0, 12.0).cols(wb_cols).build(ui)),
         ui,
@@ -141,6 +146,8 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     });
 
     let active_card = if let Some(word) = s.active_wordbook_batch.first() {
+        let study = &s.wordbook_study;
+        let is_revealed = study.revealed || study.mode == WordbookQuizMode::Browse;
         let speak_w = word.lemma.clone();
         let speak_ex = word.example_en.clone();
         let known_w = word.lemma.clone();
@@ -149,174 +156,383 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         let review_ex = word.example_en.clone();
         let ignore_w = word.lemma.clone();
 
+        let mode_switcher = Segmented::new(
+            "wb-quiz-mode",
+            vec![
+                SegmentedOption::new(WordbookQuizMode::Choice.key(), "先测选义"),
+                SegmentedOption::new(WordbookQuizMode::Spelling.key(), "拼写自测"),
+                SegmentedOption::new(WordbookQuizMode::Browse.key(), "速览模式"),
+            ],
+            study.mode.key(),
+        )
+        .on_change::<AppState>(|st, val, _| {
+            let mode = match val {
+                "spelling" => WordbookQuizMode::Spelling,
+                "browse" => WordbookQuizMode::Browse,
+                _ => WordbookQuizMode::Choice,
+            };
+            st.wordbook_set_mode(mode);
+        })
+        .build(ui);
+
+        let top_bar = row()
+            .w_full()
+            .justify_between()
+            .center_y()
+            .gap(12.0)
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .children(word.cefr.map(|c| {
+                        Tag::new(c.as_str()).color(cefr_tag_color(c)).build(ui)
+                    }))
+                    .children(word.pos.as_deref().map(|pos| {
+                        Tag::new(pos).color(TagColor::Default).build(ui)
+                    }))
+                    .children(word.freq_rank.map(|r| {
+                        text(format!("词频 #{r}"))
+                            .font(theme.font_sm())
+                            .color(theme.color_text_tertiary)
+                    })),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(mode_switcher)
+                    .child(
+                        Button::new("朗读发音")
+                            .key("wb-speak-btn")
+                            .icon(&icons::PLAY_CIRCLE)
+                            .on_press(move |st: &mut AppState| st.speak_english(&speak_w))
+                            .build(ui),
+                    ),
+            );
+
+        let prompt_section = if study.mode == WordbookQuizMode::Spelling && !is_revealed {
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    Text::new("根据中文释义与发音拼写对应英文单词")
+                        .secondary()
+                        .build(ui),
+                )
+                .child(
+                    Text::new(&word.zh_meaning)
+                        .key(format!("wb-spell-prompt-{}", word.lemma))
+                        .strong(true)
+                        .map_part(TypographyPart::Text, |node, _| {
+                            node.font(TextStyle::new(24.0, 600.0).lh(34.0))
+                        })
+                        .build(ui),
+                )
+        } else {
+            col()
+                .gap(4.0)
+                .child(
+                    Text::new(&word.lemma)
+                        .key(format!("wb-word-{}", word.lemma))
+                        .copyable_default()
+                        .map_part(TypographyPart::Text, |node, _| {
+                            node.font(TextStyle::new(36.0, 600.0).lh(44.0))
+                        })
+                        .build(ui),
+                )
+                .children(word.phonetic.as_deref().map(|ph| {
+                    Text::new(ph)
+                        .key(format!("wb-phonetic-{}", word.lemma))
+                        .secondary()
+                        .map_part(TypographyPart::Text, |node, _| {
+                            node.font(TextStyle::new(16.0, 400.0).lh(24.0))
+                        })
+                        .build(ui)
+                }))
+        };
+
+        let quiz_block = (!is_revealed).then(|| match study.mode {
+            WordbookQuizMode::Choice => {
+                let opt_cols = study.options.iter().enumerate().map(|(oi, opt)| {
+                    let opt_card = soft_shadow(
+                        el().key(format!("wb-choice-{oi}"))
+                            .w_full()
+                            .radius(10.0)
+                            .fill(theme.color_bg_container)
+                            .border(1.0, theme.color_border_secondary)
+                            .px(16.0)
+                            .py(14.0)
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |st: &mut AppState| st.wordbook_choose_option(oi))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .center_y()
+                                    .gap(12.0)
+                                    .child(
+                                        el().w(26.0)
+                                            .h(26.0)
+                                            .radius(6.0)
+                                            .fill(theme.primary.bg)
+                                            .center()
+                                            .child(
+                                                text((oi + 1).to_string())
+                                                    .font(theme.font_strong())
+                                                    .color(theme.primary.base),
+                                            ),
+                                    )
+                                    .child(
+                                        el().grow(1.0).min_w(0.0).child(
+                                            text(opt)
+                                                .font(theme.font_base())
+                                                .color(theme.color_text)
+                                                .wrap(),
+                                        ),
+                                    ),
+                            ),
+                        theme,
+                    );
+                    Col::new(12, opt_card)
+                });
+                col()
+                    .w_full()
+                    .gap(12.0)
+                    .child(Row::new().gutter(12.0, 12.0).cols(opt_cols).build(ui))
+                    .child(
+                        row().justify_end().child(
+                            Button::new("不认识，直接看释义")
+                                .key("wb-reveal-btn")
+                                .text_btn()
+                                .size(ComponentSize::Small)
+                                .on_press(|st: &mut AppState| st.wordbook_reveal_current())
+                                .build(ui),
+                        ),
+                    )
+            }
+            WordbookQuizMode::Spelling => {
+                let live_ranges = if study.spelling_diff.as_ref().is_some_and(|d| !d.passed)
+                    && !study.spelling_edit.text.trim().is_empty()
+                {
+                    compare_dictation(&word.lemma, &study.spelling_edit.text).wrong_actual_ranges
+                } else {
+                    Vec::new()
+                };
+                col()
+                    .w_full()
+                    .gap(12.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(10.0)
+                            .center_y()
+                            .child(
+                                el().grow(1.0).min_w(0.0).child(wavy_error_input(
+                                    ui,
+                                    format!("wb-spell-input-{}", word.lemma),
+                                    &study.spelling_edit,
+                                    "输入对应的英文单词，回车核对...",
+                                    &live_ranges,
+                                    false,
+                                    |st: &mut AppState| &mut st.wordbook_study.spelling_edit,
+                                    |st: &mut AppState, _| st.wordbook_submit_spelling(),
+                                )),
+                            )
+                            .child(
+                                Button::new("核对拼写")
+                                    .key("wb-spell-submit")
+                                    .primary()
+                                    .on_press(|st: &mut AppState| st.wordbook_submit_spelling())
+                                    .build(ui),
+                            ),
+                    )
+                    .child(
+                        row().justify_end().child(
+                            Button::new("不认识，直接看释义")
+                                .key("wb-reveal-btn")
+                                .text_btn()
+                                .size(ComponentSize::Small)
+                                .on_press(|st: &mut AppState| st.wordbook_reveal_current())
+                                .build(ui),
+                        ),
+                    )
+            }
+            WordbookQuizMode::Browse => col(),
+        });
+
+        let feedback_alert = (is_revealed && study.mode != WordbookQuizMode::Browse)
+            .then(|| match study.passed {
+                Some(true) => Some(
+                    Alert::new("回答正确！可以直接标记「认识」继续下一个。")
+                        .key("wb-quiz-ok")
+                        .alert_type(AlertType::Success)
+                        .show_icon(true)
+                        .build(ui),
+                ),
+                Some(false) => {
+                    if let Some(diff) = study.spelling_diff.as_ref()
+                        && !diff.passed
+                    {
+                        Some(render_wavy_diff_panel(
+                            ui,
+                            &study.spelling_edit.text,
+                            &word.lemma,
+                            diff,
+                            None,
+                            None,
+                        ))
+                    } else {
+                        Some(
+                            Alert::new("建议将这个词「加入复习（FSRS）」，稍后用间隔重复巩固。")
+                                .key("wb-quiz-warn")
+                                .alert_type(AlertType::Warning)
+                                .show_icon(true)
+                                .build(ui),
+                        )
+                    }
+                }
+                None => None,
+            })
+            .flatten();
+
+        let answer_panel = is_revealed.then(|| {
+            let prefer_known = study.passed == Some(true);
+            let mut known_btn = Button::new(if prefer_known {
+                "认识（推荐）"
+            } else {
+                "认识（已掌握）"
+            })
+            .key("wb-mark-known")
+            .size(ComponentSize::Large)
+            .on_press(move |st: &mut AppState| {
+                st.mark_word_familiarity(
+                    known_w.clone(),
+                    Some(known_w.clone()),
+                    WordFamiliarity::Known,
+                    false,
+                );
+            });
+            if prefer_known {
+                known_btn = known_btn.primary();
+            }
+
+            let mut review_btn = Button::new(if !prefer_known && study.mode != WordbookQuizMode::Browse {
+                "加入复习（推荐）"
+            } else {
+                "加入复习（FSRS）"
+            })
+            .key("wb-add-review")
+            .size(ComponentSize::Large)
+            .on_press(move |st: &mut AppState| {
+                st.add_word_to_review(
+                    review_w.clone(),
+                    review_m.clone(),
+                    review_ex.clone(),
+                    Some("wordbook".to_owned()),
+                );
+            });
+            if !prefer_known {
+                review_btn = review_btn.primary();
+            }
+
+            col()
+                .w_full()
+                .gap(16.0)
+                .children(feedback_alert)
+                .child(
+                    el().w_full()
+                        .radius(10.0)
+                        .fill(theme.color_fill_quaternary)
+                        .padding(16.0)
+                        .child(
+                            col()
+                                .w_full()
+                                .gap(8.0)
+                                .child(
+                                    Text::new(&word.zh_meaning)
+                                        .key(format!("wb-meaning-{}", word.lemma))
+                                        .strong(true)
+                                        .map_part(TypographyPart::Text, |node, _| {
+                                            node.font(TextStyle::new(18.0, 600.0).lh(26.0))
+                                        })
+                                        .build(ui),
+                                )
+                                .children(word.en_brief.as_deref().map(|eb| {
+                                    Paragraph::new(eb)
+                                        .key(format!("wb-en-brief-{}", word.lemma))
+                                        .secondary()
+                                        .build(ui)
+                                }))
+                                .children(word.example_en.as_deref().map(|ex| {
+                                    let ex_tts = speak_ex.clone().unwrap_or_default();
+                                    row()
+                                        .w_full()
+                                        .justify_between()
+                                        .center_y()
+                                        .gap(12.0)
+                                        .child(
+                                            el().grow(1.0).min_w(0.0).child(
+                                                Paragraph::new(ex)
+                                                    .key(format!("wb-example-en-{}", word.lemma))
+                                                    .copyable_default()
+                                                    .build(ui),
+                                            ),
+                                        )
+                                        .child(
+                                            Button::new("朗读例句")
+                                                .key(format!("wb-speak-example-{}", word.lemma))
+                                                .size(ComponentSize::Small)
+                                                .text_btn()
+                                                .icon(&icons::PLAY_CIRCLE)
+                                                .on_press(move |st: &mut AppState| {
+                                                    st.speak_english(&ex_tts);
+                                                })
+                                                .build(ui),
+                                        )
+                                }))
+                                .children(word.example_zh.as_deref().map(|ez| {
+                                    Paragraph::new(ez)
+                                        .key(format!("wb-example-zh-{}", word.lemma))
+                                        .secondary()
+                                        .build(ui)
+                                })),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(12.0)
+                        .center_y()
+                        .child(known_btn.build(ui))
+                        .child(review_btn.build(ui))
+                        .child(
+                            Button::new("忽略")
+                                .key("wb-mark-ignore")
+                                .text_btn()
+                                .on_press(move |st: &mut AppState| {
+                                    st.mark_word_familiarity(
+                                        ignore_w.clone(),
+                                        None,
+                                        WordFamiliarity::Ignored,
+                                        false,
+                                    );
+                                })
+                                .build(ui),
+                        ),
+                )
+        });
+
         elevated_card_pad(
             Card::new().key("wb-active-word-card").child(
                 col()
                     .w_full()
                     .gap(16.0)
+                    .child(top_bar)
+                    .child(prompt_section)
+                    .children(quiz_block)
+                    .children(answer_panel)
                     .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .center_y()
-                            .child(
-                                row()
-                                    .gap(8.0)
-                                    .center_y()
-                                    .children(word.cefr.map(|c| {
-                                        Tag::new(c.as_str()).color(cefr_tag_color(c)).build(ui)
-                                    }))
-                                    .children(word.pos.as_deref().map(|pos| {
-                                        Tag::new(pos).color(TagColor::Default).build(ui)
-                                    }))
-                                    .children(word.freq_rank.map(|r| {
-                                        text(format!("词频 #{r}"))
-                                            .font(theme.font_sm())
-                                            .color(theme.color_text_tertiary)
-                                    })),
-                            )
-                            .child(
-                                Button::new("朗读发音")
-                                    .key("wb-speak-btn")
-                                    .icon(&icons::PLAY_CIRCLE)
-                                    .on_press(move |st: &mut AppState| st.speak_english(&speak_w))
-                                    .build(ui),
-                            ),
-                    )
-                    .child(
-                        col()
-                            .gap(4.0)
-                            .child(
-                                Text::new(&word.lemma)
-                                    .key(format!("wb-word-{}", word.lemma))
-                                    .copyable_default()
-                                    .map_part(TypographyPart::Text, |node, _| {
-                                        node.font(TextStyle::new(36.0, 600.0).lh(44.0))
-                                    })
-                                    .build(ui),
-                            )
-                            .children(word.phonetic.as_deref().map(|ph| {
-                                Text::new(ph)
-                                    .key(format!("wb-phonetic-{}", word.lemma))
-                                    .secondary()
-                                    .map_part(TypographyPart::Text, |node, _| {
-                                        node.font(TextStyle::new(16.0, 400.0).lh(24.0))
-                                    })
-                                    .build(ui)
-                            })),
-                    )
-                    .child(
-                        el().w_full()
-                            .radius(10.0)
-                            .fill(theme.color_fill_quaternary)
-                            .padding(16.0)
-                            .child(
-                                col()
-                                    .w_full()
-                                    .gap(8.0)
-                                    .child(
-                                        Text::new(&word.zh_meaning)
-                                            .key(format!("wb-meaning-{}", word.lemma))
-                                            .strong(true)
-                                            .map_part(TypographyPart::Text, |node, _| {
-                                                node.font(TextStyle::new(18.0, 600.0).lh(26.0))
-                                            })
-                                            .build(ui),
-                                    )
-                                    .children(word.en_brief.as_deref().map(|eb| {
-                                        Paragraph::new(eb)
-                                            .key(format!("wb-en-brief-{}", word.lemma))
-                                            .secondary()
-                                            .build(ui)
-                                    }))
-                                    .children(word.example_en.as_deref().map(|ex| {
-                                        let ex_tts = speak_ex.clone().unwrap_or_default();
-                                        row()
-                                            .w_full()
-                                            .justify_between()
-                                            .center_y()
-                                            .gap(12.0)
-                                            .child(
-                                                el().grow(1.0).min_w(0.0).child(
-                                                    Paragraph::new(ex)
-                                                        .key(format!(
-                                                            "wb-example-en-{}",
-                                                            word.lemma
-                                                        ))
-                                                        .copyable_default()
-                                                        .build(ui),
-                                                ),
-                                            )
-                                            .child(
-                                                Button::new("朗读例句")
-                                                    .key(format!(
-                                                        "wb-speak-example-{}",
-                                                        word.lemma
-                                                    ))
-                                                    .size(ComponentSize::Small)
-                                                    .text_btn()
-                                                    .icon(&icons::PLAY_CIRCLE)
-                                                    .on_press(move |st: &mut AppState| {
-                                                        st.speak_english(&ex_tts);
-                                                    })
-                                                    .build(ui),
-                                            )
-                                    }))
-                                    .children(word.example_zh.as_deref().map(|ez| {
-                                        Paragraph::new(ez)
-                                            .key(format!("wb-example-zh-{}", word.lemma))
-                                            .secondary()
-                                            .build(ui)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .gap(12.0)
-                            .center_y()
-                            .child(
-                                Button::new("认识（已掌握）")
-                                    .key("wb-mark-known")
-                                    .size(ComponentSize::Large)
-                                    .on_press(move |st: &mut AppState| {
-                                        st.mark_word_familiarity(
-                                            known_w.clone(),
-                                            Some(known_w.clone()),
-                                            WordFamiliarity::Known,
-                                            false,
-                                        );
-                                    })
-                                    .build(ui),
-                            )
-                            .child(
-                                Button::new("加入复习（FSRS）")
-                                    .key("wb-add-review")
-                                    .primary()
-                                    .size(ComponentSize::Large)
-                                    .on_press(move |st: &mut AppState| {
-                                        st.add_word_to_review(
-                                            review_w.clone(),
-                                            review_m.clone(),
-                                            review_ex.clone(),
-                                            Some("wordbook".to_owned()),
-                                        );
-                                    })
-                                    .build(ui),
-                            )
-                            .child(
-                                Button::new("忽略")
-                                    .key("wb-mark-ignore")
-                                    .text_btn()
-                                    .on_press(move |st: &mut AppState| {
-                                        st.mark_word_familiarity(
-                                            ignore_w.clone(),
-                                            None,
-                                            WordFamiliarity::Ignored,
-                                            false,
-                                        );
-                                    })
-                                    .build(ui),
-                            ),
+                        text("快捷键：Space 播音 · 1-4 选择选项 · Enter 揭晓或执行推荐操作")
+                            .font(theme.font_sm())
+                            .color(theme.color_text_tertiary),
                     ),
             ),
             24.0,
@@ -363,9 +579,9 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
 
     page(
         ui,
-        Some("专项练 · 分级词汇".to_owned()),
+        Some("专项练 · 分级词汇（先测后学）".to_owned()),
         "背词书",
-        Some("6 本内置分级词书开箱即用，一键将生词送入 FSRS 间隔重复队列".to_owned()),
+        Some("6 本基于 ECDICT 扩充至 1,000–2,500 词的分级词书，先测再记、一键入库 FSRS".to_owned()),
         None,
         content,
     )

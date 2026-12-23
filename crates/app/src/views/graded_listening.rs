@@ -1,10 +1,17 @@
 use antd_rune::icons;
 use antd_rune::prelude::*;
-use english_core::ListeningDrillKind;
+use english_core::{ListeningDrillKind, compare_dictation};
 use rune::{El, TextStyle, col, el, row, text};
 
 use crate::state::{AppState, SegmentPracticeStatus};
-use crate::views::common::{elevated_card, elevated_card_pad, empty_block, page, soft_shadow};
+use crate::state_v2::{
+    graded_listening_choice_options, graded_listening_cloze_mask,
+    resolve_graded_listening_target,
+};
+use crate::views::common::{
+    elevated_card, elevated_card_pad, empty_block, page, render_wavy_diff_panel, soft_shadow,
+    wavy_error_input,
+};
 use crate::views::word_lookup::cefr_tag_color;
 
 pub fn view(s: &AppState, ui: &UiCtx) -> El {
@@ -55,6 +62,8 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                             st.graded_listening.unit_id = Some(val.to_owned());
                                             st.graded_listening.active_line_idx = Some(0);
                                             st.graded_listening.line_status.clear();
+                                            st.graded_listening.last_attempt_by_line.clear();
+                                            st.graded_listening.choice_selected = None;
                                             st.graded_listening.dictation_edit =
                                                 rune::TextEdit::default();
                                             st.stop_all_audio();
@@ -85,6 +94,8 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                     "full" => ListeningDrillKind::FullDictation,
                                     _ => ListeningDrillKind::ShortDictation,
                                 };
+                                st.graded_listening.choice_selected = None;
+                                st.graded_listening.dictation_edit = rune::TextEdit::default();
                             })
                             .build(ui),
                         ),
@@ -190,21 +201,35 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                                 }
                                             }))
                                             .child(
-                                                text(if s.graded_listening.blind_mode && !is_active {
-                                                    "••••••••••（盲听中）"
-                                                } else {
-                                                    line.text.as_str()
-                                                })
+                                                text(
+                                                    if s.graded_listening.blind_mode
+                                                        && !matches!(
+                                                            status,
+                                                            Some(SegmentPracticeStatus::Passed)
+                                                        )
+                                                    {
+                                                        "••••••••••（盲听中）"
+                                                    } else {
+                                                        line.text.as_str()
+                                                    },
+                                                )
                                                 .font(theme.font_base())
                                                 .color(theme.color_text)
                                                 .wrap(),
                                             ),
                                     )
-                                    .children((!s.graded_listening.blind_mode).then(|| {
-                                        text(&line.translation)
-                                            .font(theme.font_sm())
-                                            .color(theme.color_text_secondary)
-                                    })),
+                                    .children(
+                                        (!s.graded_listening.blind_mode
+                                            || matches!(
+                                                status,
+                                                Some(SegmentPracticeStatus::Passed)
+                                            ))
+                                        .then(|| {
+                                            text(&line.translation)
+                                                .font(theme.font_sm())
+                                                .color(theme.color_text_secondary)
+                                        }),
+                                    ),
                             )
                             .child(
                                 row()
@@ -242,36 +267,56 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         let drill_panel = if let Some(target_line) = unit.payload.lines.get(active_idx) {
             let play_target = target_line.text.clone();
             let unit_for_submit = unit.clone();
-            let status_alert = s.graded_listening.line_status.get(&active_idx).and_then(|st| {
-                match st {
-                    SegmentPracticeStatus::Passed => Some(
-                        Alert::new(format!("听写正确：{}", target_line.text))
-                            .alert_type(AlertType::Success)
-                            .show_icon(true)
-                            .build(ui),
-                    ),
-                    SegmentPracticeStatus::Failed(diff) => Some(
-                        Alert::new(format!(
-                            "有遗漏或拼写偏差（缺词：{}），已自动加入 FSRS listening 复习卡片。原文：{}",
-                            diff.missing_words.join(", "),
-                            target_line.text
-                        ))
-                        .alert_type(AlertType::Warning)
+            let line_status = s.graded_listening.line_status.get(&active_idx);
+            let is_failed = matches!(line_status, Some(SegmentPracticeStatus::Failed(_)));
+            let is_passed = matches!(line_status, Some(SegmentPracticeStatus::Passed));
+            let status_alert = line_status.and_then(|st| match st {
+                SegmentPracticeStatus::Passed => Some(
+                    Alert::new(format!("听写正确：{}", target_line.text))
+                        .alert_type(AlertType::Success)
                         .show_icon(true)
                         .build(ui),
-                    ),
-                    SegmentPracticeStatus::Unpracticed => None,
+                ),
+                SegmentPracticeStatus::Failed(diff) => {
+                    let (user_attempt, target_used) = s
+                        .graded_listening
+                        .last_attempt_by_line
+                        .get(&active_idx)
+                        .map(|(u, t)| (u.as_str(), t.as_str()))
+                        .unwrap_or((
+                            s.graded_listening.dictation_edit.text.as_str(),
+                            target_line.text.as_str(),
+                        ));
+                    let explanation = format!(
+                        "已自动加入 FSRS listening 复习卡片 · 完整原文：{}",
+                        target_line.text
+                    );
+                    let override_btn = Button::new("忽略小错，标为通过")
+                        .key(format!("gl-override-{active_idx}"))
+                        .size(ComponentSize::Small)
+                        .on_press(move |st: &mut AppState| {
+                            st.accept_graded_listening_override(active_idx);
+                        })
+                        .build(ui);
+                    Some(render_wavy_diff_panel(
+                        ui,
+                        user_attempt,
+                        target_used,
+                        diff,
+                        Some(&explanation),
+                        Some(override_btn),
+                    ))
                 }
+                SegmentPracticeStatus::Unpracticed => None,
             });
 
             let interactive = match s.graded_listening.drill_mode {
                 ListeningDrillKind::Choice => {
-                    let mut opts: Vec<String> = vec![target_line.translation.clone()];
-                    for other in &unit.payload.lines {
-                        if other.translation != target_line.translation && opts.len() < 3 {
-                            opts.push(other.translation.clone());
-                        }
-                    }
+                    let opts = graded_listening_choice_options(
+                        &unit,
+                        active_idx,
+                        &s.curriculum_units,
+                    );
                     let correct_zh = target_line.translation.clone();
                     col().gap(8.0).children(opts.into_iter().enumerate().map(|(oi, opt)| {
                         let picked_val = opt.clone();
@@ -303,7 +348,21 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     }))
                 }
                 ListeningDrillKind::Cloze => {
-                    let masked = mask_middle_word(&target_line.text);
+                    let (masked, _) = graded_listening_cloze_mask(&target_line.text);
+                    let live_error_ranges = if is_failed
+                        && !s.graded_listening.dictation_edit.text.trim().is_empty()
+                    {
+                        let target = resolve_graded_listening_target(
+                            ListeningDrillKind::Cloze,
+                            &target_line.text,
+                            &s.graded_listening.dictation_edit.text,
+                        );
+                        compare_dictation(&target, &s.graded_listening.dictation_edit.text)
+                            .wrong_actual_ranges
+                    } else {
+                        Vec::new()
+                    };
+                    let submit_unit = unit_for_submit.clone();
                     col()
                         .gap(10.0)
                         .child(
@@ -312,12 +371,23 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                 .color(theme.color_text)
                                 .wrap(),
                         )
-                        .child(
-                            Input::new("gl-cloze-input", &s.graded_listening.dictation_edit)
-                                .placeholder("补全缺失句子或输入完整原文...")
-                                .on_edit(|st: &mut AppState| &mut st.graded_listening.dictation_edit)
-                                .build(ui),
-                        )
+                        .child(wavy_error_input(
+                            ui,
+                            "gl-cloze-input",
+                            &s.graded_listening.dictation_edit,
+                            "只填缺失单词或输入完整原文，回车核对...",
+                            &live_error_ranges,
+                            is_passed,
+                            |st: &mut AppState| &mut st.graded_listening.dictation_edit,
+                            move |st: &mut AppState, _| {
+                                let attempt = st.graded_listening.dictation_edit.text.clone();
+                                st.submit_graded_listening_attempt(
+                                    &submit_unit,
+                                    active_idx,
+                                    attempt,
+                                );
+                            },
+                        ))
                         .child(
                             row().child(
                                 Button::new("核对并记录")
@@ -336,31 +406,53 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                             ),
                         )
                 }
-                ListeningDrillKind::ShortDictation | ListeningDrillKind::FullDictation => col()
-                    .gap(10.0)
-                    .child(
-                        TextArea::new("gl-dict-input", &s.graded_listening.dictation_edit)
-                            .rows(3)
-                            .placeholder("点击播放后听写整句内容；听错自动生成 listening 复习卡片")
-                            .on_edit(|st: &mut AppState| &mut st.graded_listening.dictation_edit)
-                            .build(ui),
-                    )
-                    .child(
-                        row().child(
-                            Button::new("提交听写核对")
-                                .key("gl-dict-submit")
-                                .primary()
-                                .on_press(move |st: &mut AppState| {
-                                    let attempt = st.graded_listening.dictation_edit.text.clone();
-                                    st.submit_graded_listening_attempt(
-                                        &unit_for_submit,
-                                        active_idx,
-                                        attempt,
-                                    );
-                                })
-                                .build(ui),
-                        ),
-                    ),
+                ListeningDrillKind::ShortDictation | ListeningDrillKind::FullDictation => {
+                    let live_error_ranges = if is_failed
+                        && !s.graded_listening.dictation_edit.text.trim().is_empty()
+                    {
+                        compare_dictation(&target_line.text, &s.graded_listening.dictation_edit.text)
+                            .wrong_actual_ranges
+                    } else {
+                        Vec::new()
+                    };
+                    let submit_unit = unit_for_submit.clone();
+                    col()
+                        .gap(10.0)
+                        .child(wavy_error_input(
+                            ui,
+                            "gl-dict-input",
+                            &s.graded_listening.dictation_edit,
+                            "点击播放后听写整句内容，回车核对；听错自动生成 listening 复习卡片",
+                            &live_error_ranges,
+                            is_passed,
+                            |st: &mut AppState| &mut st.graded_listening.dictation_edit,
+                            move |st: &mut AppState, _| {
+                                let attempt = st.graded_listening.dictation_edit.text.clone();
+                                st.submit_graded_listening_attempt(
+                                    &submit_unit,
+                                    active_idx,
+                                    attempt,
+                                );
+                            },
+                        ))
+                        .child(
+                            row().child(
+                                Button::new("提交听写核对")
+                                    .key("gl-dict-submit")
+                                    .primary()
+                                    .on_press(move |st: &mut AppState| {
+                                        let attempt =
+                                            st.graded_listening.dictation_edit.text.clone();
+                                        st.submit_graded_listening_attempt(
+                                            &unit_for_submit,
+                                            active_idx,
+                                            attempt,
+                                        );
+                                    })
+                                    .build(ui),
+                            ),
+                        )
+                }
             };
 
             elevated_card(
@@ -400,18 +492,4 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         None,
         body,
     )
-}
-
-fn mask_middle_word(sentence: &str) -> String {
-    let words: Vec<&str> = sentence.split_whitespace().collect();
-    if words.len() < 3 {
-        return sentence.to_owned();
-    }
-    let mask_idx = words.len() / 2;
-    words
-        .into_iter()
-        .enumerate()
-        .map(|(i, w)| if i == mask_idx { "_____" } else { w })
-        .collect::<Vec<_>>()
-        .join(" ")
 }

@@ -41,11 +41,7 @@ pub fn render_clickable_line(
         }
 
         let norm = tok.normalized.unwrap_or_else(|| tok.raw.to_ascii_lowercase());
-        let state = s
-            .word_states
-            .get(&norm)
-            .map(|ws| ws.state)
-            .unwrap_or(WordFamiliarity::New);
+        let state = s.word_familiarity_for_token(&norm);
 
         let is_rare_plain = stage.reading_highlight == ReadingHighlightMode::RareOnly
             && state == WordFamiliarity::Known;
@@ -186,10 +182,16 @@ pub fn render_clickable_line(
 fn lookup_title(lookup: &WordLookupState) -> String {
     match &lookup.entry {
         Some(e) => {
-            if let Some(ref ph) = e.phonetic {
-                format!("{}  {}", e.lemma, ph)
+            let surface = lookup.surface.trim();
+            let head = if !surface.is_empty() && !surface.eq_ignore_ascii_case(&e.lemma) {
+                format!("{surface} → {}", e.lemma)
             } else {
                 e.lemma.clone()
+            };
+            if let Some(ref ph) = e.phonetic {
+                format!("{head}  {ph}")
+            } else {
+                head
             }
         }
         None => lookup.surface.clone(),
@@ -202,9 +204,10 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
         .as_ref()
         .map(|e| e.lemma.clone())
         .unwrap_or_else(|| lookup.surface.trim().to_ascii_lowercase());
-    let current_state = lookup
-        .state
-        .as_ref()
+    let current_state = s
+        .word_states
+        .get(&lemma)
+        .or(lookup.state.as_ref())
         .map(|ws| ws.state)
         .unwrap_or(WordFamiliarity::New);
     let meaning = lookup
@@ -217,16 +220,16 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
         .as_ref()
         .and_then(|e| e.example_en.clone());
 
-    let mut meta = row().gap(6.0).center_y();
+    let mut meta_tags = Vec::new();
     if let Some(ref entry) = lookup.entry {
         if let Some(ref pos) = entry.pos {
-            meta = meta.child(Tag::new(pos).color(TagColor::Default).build(ui));
+            meta_tags.push(Tag::new(pos).color(TagColor::Default).build(ui));
         }
         if let Some(cefr) = entry.cefr {
-            meta = meta.child(Tag::new(cefr.as_str()).color(cefr_tag_color(cefr)).build(ui));
+            meta_tags.push(Tag::new(cefr.as_str()).color(cefr_tag_color(cefr)).build(ui));
         }
     }
-    meta = meta.child(
+    meta_tags.push(
         Tag::new(current_state.label_zh())
             .color(match current_state {
                 WordFamiliarity::Known => TagColor::Success,
@@ -236,11 +239,26 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
             })
             .build(ui),
     );
+    let meta = Flex::new()
+        .wrap(true)
+        .align(FlexAlign::Center)
+        .gap(FlexGap::Px(6.0))
+        .children(meta_tags)
+        .build(ui);
 
-    let speak_word = lemma.clone();
+    let trimmed_surface = lookup.surface.trim();
+    let surface_sample = (!trimmed_surface.is_empty()).then(|| trimmed_surface.to_owned());
+    let speak_word = if trimmed_surface.is_empty() {
+        lemma.clone()
+    } else {
+        trimmed_surface.to_owned()
+    };
     let known_lemma = lemma.clone();
+    let known_surface = surface_sample.clone();
     let learning_lemma = lemma.clone();
+    let learning_surface = surface_sample.clone();
     let ignored_lemma = lemma.clone();
+    let ignored_surface = surface_sample;
     let review_lemma = lemma.clone();
     let review_meaning = meaning.clone();
     let review_example = example.clone();
@@ -257,13 +275,7 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
                 .justify_between()
                 .center_y()
                 .gap(8.0)
-                .child(
-                    Text::new(&lemma)
-                        .key(format!("pop-word-{lemma}"))
-                        .strong(true)
-                        .copyable_default()
-                        .build(ui),
-                )
+                .child(el().grow(1.0).min_w(0.0).child(meta))
                 .child(
                     Button::new("朗读")
                         .key(format!("pop-tts-{lemma}"))
@@ -274,7 +286,6 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
                         .build(ui),
                 ),
         )
-        .child(meta)
         .child(Paragraph::new(&meaning).build(ui))
         .children(example.map(|ex| {
             let speak_ex = ex.clone();
@@ -312,7 +323,7 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
                         .on_press(move |st: &mut AppState| {
                             st.mark_word_familiarity(
                                 known_lemma.clone(),
-                                None,
+                                known_surface.clone(),
                                 WordFamiliarity::Known,
                                 true,
                             );
@@ -326,7 +337,7 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
                         .on_press(move |st: &mut AppState| {
                             st.mark_word_familiarity(
                                 learning_lemma.clone(),
-                                None,
+                                learning_surface.clone(),
                                 WordFamiliarity::Learning,
                                 true,
                             );
@@ -340,7 +351,7 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
                         .on_press(move |st: &mut AppState| {
                             st.mark_word_familiarity(
                                 ignored_lemma.clone(),
-                                None,
+                                ignored_surface.clone(),
                                 WordFamiliarity::Ignored,
                                 true,
                             );
@@ -392,5 +403,66 @@ pub const fn cefr_tag_color(cefr: CefrLevel) -> TagColor {
         CefrLevel::B1 => TagColor::Processing,
         CefrLevel::B2 => TagColor::Custom(hex(0x531DAB)),
         CefrLevel::C1 => TagColor::Warning,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use english_core::LexiconEntry;
+
+    fn sample_lookup(surface: &str, entry: Option<LexiconEntry>) -> WordLookupState {
+        WordLookupState {
+            surface: surface.to_owned(),
+            context: String::new(),
+            line_idx: 0,
+            tok_idx: 0,
+            entry,
+            state: None,
+        }
+    }
+
+    fn sample_entry(lemma: &str, phonetic: Option<&str>) -> LexiconEntry {
+        LexiconEntry {
+            lemma: lemma.to_owned(),
+            phonetic: phonetic.map(ToOwned::to_owned),
+            pos: Some("adj.".to_owned()),
+            zh_meaning: "在……附近".to_owned(),
+            en_brief: None,
+            cefr: Some(CefrLevel::A1),
+            freq_rank: Some(35),
+            example_en: None,
+            example_zh: None,
+        }
+    }
+
+    #[test]
+    fn lookup_title_formats_exact_case_inflected_and_missing() {
+        assert_eq!(
+            lookup_title(&sample_lookup(
+                "station",
+                Some(sample_entry("station", Some("/ˈsteɪʃn/")))
+            )),
+            "station  /ˈsteɪʃn/"
+        );
+        assert_eq!(
+            lookup_title(&sample_lookup(
+                "Station",
+                Some(sample_entry("station", Some("/ˈsteɪʃn/")))
+            )),
+            "station  /ˈsteɪʃn/"
+        );
+        assert_eq!(
+            lookup_title(&sample_lookup(
+                "nearest",
+                Some(sample_entry("near", Some("/nɪər/")))
+            )),
+            "nearest → near  /nɪər/"
+        );
+        assert_eq!(
+            lookup_title(&sample_lookup("nearest", Some(sample_entry("near", None)))),
+            "nearest → near"
+        );
+        assert_eq!(lookup_title(&sample_lookup("xyzzy", None)), "xyzzy");
     }
 }

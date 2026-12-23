@@ -26,10 +26,12 @@ use uuid::Uuid;
 
 use crate::events::{AppEvent, AppSnapshot, AsyncStatus, ErrorScope};
 use crate::paths::{AppPaths, wav_duration_ms};
+use crate::review_engine::ActiveRecallState;
 use crate::state_v2::{
     GradedListeningState, GuidedSessionState, OnboardingState, RoleplayState, SettingsDraft,
     TtsRuntimeState, WordLookupState,
 };
+use crate::wordbook_study::WordbookStudyState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PracticeTab {
@@ -219,8 +221,10 @@ pub struct AppState {
     pub curriculum_units: Vec<CurriculumUnit>,
     pub unit_progress: HashMap<String, UnitProgress>,
     pub word_states: HashMap<String, UserWordState>,
+    pub resolved_lemmas: HashMap<String, String>,
     pub dialogue_sessions: Vec<DialogueSession>,
     pub ecdict_attached: bool,
+    pub ecdict_entry_count: Option<usize>,
     pub lexicon_count: usize,
 
     // v2 Learn roadmap & AI custom lesson generator
@@ -243,6 +247,7 @@ pub struct AppState {
     // v2 Library & Mistakes filters
     pub word_state_filter: Option<WordFamiliarity>,
     pub word_state_search_edit: TextEdit,
+    pub word_state_visible_limit: usize,
     pub show_resolved_mistakes: bool,
 
     // v2 Settings draft & TTS runtime
@@ -284,6 +289,9 @@ pub struct AppState {
     pub review_session_done: usize,
     pub review_dictation_edit: TextEdit,
     pub review_dictation_diff: Option<DictationDiff>,
+    pub review_recall: ActiveRecallState,
+    pub wordbook_study: WordbookStudyState,
+    pub recording_level: f32,
 
     // Vocabulary Library state
     pub vocab_kind_filter: Option<ItemKind>,
@@ -443,8 +451,10 @@ impl AppState {
             curriculum_units: Vec::new(),
             unit_progress: HashMap::new(),
             word_states: HashMap::new(),
+            resolved_lemmas: HashMap::new(),
             dialogue_sessions: Vec::new(),
             ecdict_attached: false,
+            ecdict_entry_count: None,
             lexicon_count: 0,
             roadmap_cefr_filter: None,
             custom_unit_prompt_edit: TextEdit::default(),
@@ -457,6 +467,7 @@ impl AppState {
             roleplay: RoleplayState::default(),
             word_state_filter: None,
             word_state_search_edit: TextEdit::default(),
+            word_state_visible_limit: 60,
             show_resolved_mistakes: false,
             settings_draft,
             tts_state: TtsRuntimeState::default(),
@@ -522,6 +533,9 @@ impl AppState {
             review_is_recording: false,
             review_recording_elapsed_ms: 0,
             review_last_recording_path: None,
+            review_recall: ActiveRecallState::default(),
+            wordbook_study: WordbookStudyState::default(),
+            recording_level: 0.0,
             export_status: AsyncStatus::Idle,
         }
     }
@@ -581,6 +595,16 @@ impl AppState {
             let playing = audio.is_playing();
             let recording = audio.is_recording();
             let elapsed = audio.recording_elapsed_ms();
+            let level = audio.recording_level();
+            if recording {
+                if (level - self.recording_level).abs() > 0.015 {
+                    self.recording_level = level;
+                    dirty = true;
+                }
+            } else if self.recording_level != 0.0 {
+                self.recording_level = 0.0;
+                dirty = true;
+            }
             if pos != self.listening_position_ms
                 || dur != self.listening_duration_ms
                 || playing != self.listening_is_playing
@@ -670,6 +694,7 @@ impl AppState {
                 self.word_states = snap.word_states;
                 self.dialogue_sessions = snap.dialogue_sessions;
                 self.ecdict_attached = snap.ecdict_attached;
+                self.ecdict_entry_count = snap.ecdict_entry_count;
                 self.lexicon_count = snap.lexicon_count;
                 if let Some(note) = snap.ecdict_notice {
                     self.settings_draft.ecdict_notice = Some((false, note));
@@ -756,6 +781,37 @@ impl AppState {
                     self.seed_speaking_prompts();
                 }
                 self.rebuild_review_queue_if_idle();
+                self.sync_wordbook_quiz_for_current();
+            }
+            AppEvent::CardsAndStatsRefreshed(snap) => {
+                self.items = snap.items;
+                self.cards = snap.cards;
+                self.card_counts_by_item = snap.card_counts_by_item;
+                self.reviews = snap.reviews;
+                self.speaking_sessions = snap.speaking_sessions;
+                self.plan = snap.plan;
+                self.stats = snap.stats;
+                if self.speaking_selected_item_id.is_none()
+                    && self.speaking_target_text.is_empty()
+                    && let Some(first_prompt) = self
+                        .items
+                        .iter()
+                        .find(|i| i.kind == ItemKind::SpeakingPrompt)
+                {
+                    self.speaking_selected_item_id = Some(first_prompt.id);
+                    self.speaking_selected_segment_id = first_prompt.source_segment_id;
+                    self.speaking_target_text = first_prompt.text.clone();
+                }
+                self.rebuild_review_queue_if_idle();
+            }
+            AppEvent::MistakesRefreshed(snap) => {
+                self.mistakes = snap.mistakes;
+                self.items = snap.items;
+                self.cards = snap.cards;
+                self.card_counts_by_item = snap.card_counts_by_item;
+                self.plan = snap.plan;
+                self.stats = snap.stats;
+                self.rebuild_review_queue_if_idle();
             }
             AppEvent::MaterialCreated(mat) => {
                 self.loading_hint = None;
@@ -828,28 +884,38 @@ impl AppState {
             }
             AppEvent::ItemSaved { item: _, message } => {
                 self.messages.success(message);
-                self.refresh_all();
+                self.refresh_cards_and_stats();
             }
             AppEvent::CardSaved { item: _, card } => {
                 self.ai_draft_open = false;
                 self.messages
                     .success(format!("已保存词句并生成 {} 卡片", card.card_type));
-                self.refresh_all();
+                self.refresh_cards_and_stats();
             }
             AppEvent::CardRated {
                 card_id,
                 next_due_ms: _,
+                requeue_card,
+                from_review_queue,
             } => {
-                self.review_queue.retain(|c| c.id != card_id);
-                self.review_answer_shown = false;
-                self.review_dictation_edit = TextEdit::default();
-                self.review_dictation_diff = None;
-                self.review_is_recording = false;
-                self.review_recording_elapsed_ms = 0;
-                self.review_last_recording_path = None;
-                self.review_session_done = self.review_session_done.saturating_add(1);
-                self.current_review = self.review_queue.first().cloned();
-                self.refresh_all();
+                if from_review_queue && self.review_queue.iter().any(|c| c.id == card_id) {
+                    self.review_queue.retain(|c| c.id != card_id);
+                    if let Some(card) = requeue_card {
+                        self.review_queue.push(card);
+                        self.messages.info("已放回本轮队尾，稍后再巩固一次");
+                    } else {
+                        self.review_session_done = self.review_session_done.saturating_add(1);
+                    }
+                    self.review_answer_shown = false;
+                    self.review_dictation_edit = TextEdit::default();
+                    self.review_dictation_diff = None;
+                    self.review_is_recording = false;
+                    self.review_recording_elapsed_ms = 0;
+                    self.review_last_recording_path = None;
+                    self.current_review = self.review_queue.first().cloned();
+                    self.refresh_review_challenge();
+                }
+                self.refresh_cards_and_stats();
             }
             AppEvent::VocabUpdated {
                 item_id,
@@ -890,7 +956,7 @@ impl AppState {
                 self.listening_segment_status
                     .insert(segment_id, SegmentPracticeStatus::Failed(diff));
                 self.messages.warning("听写有误，已自动生成 listening 复习卡片");
-                self.refresh_all();
+                self.refresh_cards_and_stats();
             }
             AppEvent::SpeakingPromptsSeeded(count) => {
                 if count > 0 {
@@ -899,7 +965,7 @@ impl AppState {
                 } else {
                     self.messages.info("示例口语话题已存在");
                 }
-                self.refresh_all();
+                self.refresh_cards_and_stats();
             }
             AppEvent::SpeakingTargetReady(item) => {
                 self.speaking_selected_item_id = Some(item.id);
@@ -911,7 +977,7 @@ impl AppState {
                 self.speaking_status = AsyncStatus::Idle;
                 self.pending_speaking_retry = None;
                 self.messages.success("已设置口语目标句");
-                self.refresh_all();
+                self.refresh_cards_and_stats();
             }
             AppEvent::SpeakingTranscribed {
                 audio_path: _,
@@ -928,7 +994,7 @@ impl AppState {
                 self.speaking_selected_item_id = Some(session.item_id);
                 self.speaking_status = AsyncStatus::Ready(feedback);
                 self.messages.success("口语转写与纠错分析完成");
-                self.refresh_all();
+                self.refresh_cards_and_stats();
             }
             AppEvent::MistakesSaved {
                 mistake_count,
@@ -940,11 +1006,11 @@ impl AppState {
                     format!("已保存 {mistake_count} 条错误记录到错误本")
                 };
                 self.messages.success(msg);
-                self.refresh_all();
+                self.refresh_mistakes_and_cards();
             }
             AppEvent::MistakeResolved(_) => {
                 self.messages.success("已标记错误为已解决");
-                self.refresh_all();
+                self.refresh_mistakes_and_cards();
             }
             AppEvent::DataExported(path) => {
                 self.export_status = AsyncStatus::Ready(path.clone());
@@ -974,6 +1040,7 @@ impl AppState {
             } => {
                 self.active_wordbook_progress = Some(progress);
                 self.active_wordbook_batch = batch;
+                self.sync_wordbook_quiz_for_current();
             }
             AppEvent::WordStateUpdated(state) => {
                 self.word_states.insert(state.lemma.clone(), state);
@@ -1001,7 +1068,11 @@ impl AppState {
                         format!("\"{lemma}\" 已在复习队列中，未重复创建"),
                     );
                 }
-                self.refresh_all();
+                self.refresh_cards_and_stats();
+                if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
+                    let limit = self.profile.daily_new_words.max(1) as usize;
+                    self.load_wordbook_batch(wb_id, limit);
+                }
             }
             AppEvent::LexiconLookupReady {
                 surface,
@@ -1011,6 +1082,14 @@ impl AppState {
                 entry,
                 state,
             } => {
+                let surface_key = surface.trim().to_ascii_lowercase();
+                if !surface_key.is_empty() {
+                    let resolved_key = entry
+                        .as_ref()
+                        .map(|e| e.lemma.clone())
+                        .unwrap_or_else(|| surface_key.clone());
+                    self.resolved_lemmas.insert(surface_key, resolved_key);
+                }
                 let lookup = WordLookupState {
                     surface,
                     context,
@@ -1059,12 +1138,32 @@ impl AppState {
                 self.roleplay.input_edit = TextEdit::new(&transcript);
                 self.send_roleplay_turn(transcript);
             }
+            AppEvent::EcdictDownloadProgress {
+                downloaded_bytes,
+                total_bytes,
+                stage,
+            } => {
+                self.settings_draft.ecdict_downloading = true;
+                self.settings_draft.ecdict_download_stage = Some(stage);
+                if let Some(total) = total_bytes
+                    && total > 0
+                {
+                    let pct = ((downloaded_bytes as f64 / total as f64) * 90.0).clamp(0.0, 90.0);
+                    self.settings_draft.ecdict_download_pct = pct as f32;
+                }
+            }
             AppEvent::EcdictStatusChanged {
                 attached,
                 path,
+                entry_count,
                 message,
             } => {
+                self.settings_draft.ecdict_downloading = false;
+                self.settings_draft.ecdict_download_stage = None;
+                self.settings_draft.ecdict_download_pct = if attached { 100.0 } else { 0.0 };
                 self.ecdict_attached = attached;
+                self.ecdict_entry_count = entry_count;
+                self.resolved_lemmas.clear();
                 self.profile.external_ecdict_path = path;
                 self.settings_draft.ecdict_notice = Some((attached, message.clone()));
                 if attached {
@@ -1115,6 +1214,7 @@ impl AppState {
                 self.current_review = self.review_queue.first().cloned();
                 self.review_answer_shown = false;
                 self.review_session_done = 0;
+                self.refresh_review_challenge();
                 self.navigate(NavRoute::ReviewQueue);
                 self.messages.success("已加载未解决错题专项复习队列");
             }
@@ -1125,6 +1225,19 @@ impl AppState {
             } => {
                 self.apply_warmup_voice_transcript(card_id, audio_path, transcript);
             }
+            AppEvent::ReviewVoiceTranscribed {
+                card_id,
+                audio_path,
+                transcript,
+            } => {
+                self.apply_review_voice_transcript(card_id, audio_path, transcript);
+            }
+            AppEvent::GuidedSpeakingTranscribed { unit_id, transcript } => {
+                self.apply_guided_speaking_transcript(unit_id, transcript);
+            }
+            AppEvent::GuidedSpeakingFeedbackReady { unit_id, feedback } => {
+                self.apply_guided_speaking_feedback(unit_id, feedback);
+            }
             AppEvent::Error {
                 scope,
                 message,
@@ -1133,9 +1246,28 @@ impl AppState {
                 self.loading_hint = None;
                 if scope == ErrorScope::Guided
                     && let Some(gs) = self.guided.as_mut()
-                    && gs.warmup_voice_status.is_loading()
                 {
-                    gs.warmup_voice_status = AsyncStatus::Error {
+                    if gs.warmup_voice_status.is_loading() {
+                        gs.warmup_voice_status = AsyncStatus::Error {
+                            message: message.clone(),
+                            retryable,
+                        };
+                    }
+                    if gs.speaking_asr_status.is_loading() {
+                        gs.speaking_asr_status = AsyncStatus::Error {
+                            message: message.clone(),
+                            retryable,
+                        };
+                    }
+                    if gs.speaking_ai_status.is_loading() {
+                        gs.speaking_ai_status = AsyncStatus::Error {
+                            message: message.clone(),
+                            retryable,
+                        };
+                    }
+                }
+                if scope == ErrorScope::Review && self.review_recall.voice_status.is_loading() {
+                    self.review_recall.voice_status = AsyncStatus::Error {
                         message: message.clone(),
                         retryable,
                     };
@@ -1207,7 +1339,8 @@ impl AppState {
                     ecdict_notice = Some(format!("外接 ECDICT 加载失败（已继续使用内置词典）：{e}"));
                 }
                 let ecdict_attached = st.has_external_ecdict();
-                let lexicon_count = st.count_lexicon_entries().map_err(|e| e.to_string())?;
+                let ecdict_entry_count = st.external_ecdict_count();
+                let lexicon_count = st.total_builtin_lexicon_count().map_err(|e| e.to_string())?;
 
                 let materials = st.list_materials().map_err(|e| e.to_string())?;
                 let items = st.list_items(None, None).map_err(|e| e.to_string())?;
@@ -1351,6 +1484,7 @@ impl AppState {
                     word_states,
                     dialogue_sessions,
                     ecdict_attached,
+                    ecdict_entry_count,
                     ecdict_notice,
                     lexicon_count,
                 })
@@ -1836,6 +1970,7 @@ impl AppState {
         }
         self.review_queue = queue;
         self.current_review = self.review_queue.first().cloned();
+        self.refresh_review_challenge();
     }
 
     fn rebuild_review_queue_if_idle(&mut self) {
@@ -1849,14 +1984,18 @@ impl AppState {
             }
             self.review_queue = queue;
             self.current_review = self.review_queue.first().cloned();
+            self.refresh_review_challenge();
         }
     }
 
     pub fn rate_current_card(&mut self, rating: english_core::Rating) {
+        self.stop_review_recording_if_active();
         let Some(card) = self.current_review.clone() else {
             return;
         };
         let now_ms = now_utc_ms();
+        let elapsed_ms = (self.review_recall.card_started_at_ms > 0)
+            .then(|| (now_ms - self.review_recall.card_started_at_ms).max(0));
         let outcome = match schedule(&card, rating, now_ms, DEFAULT_DESIRED_RETENTION) {
             Ok(out) => out,
             Err(e) => {
@@ -1870,11 +2009,22 @@ impl AppState {
             card_id: card.id,
             rating,
             reviewed_at: now_ms,
-            elapsed_ms: None,
+            elapsed_ms,
         };
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
+
+        let requeue_card = (rating == english_core::Rating::Again).then(|| {
+            let mut updated = card.clone();
+            updated.due = outcome.next_due_ms;
+            updated.stability = outcome.stability;
+            updated.difficulty = outcome.difficulty;
+            updated.reps = outcome.reps;
+            updated.lapses = outcome.lapses;
+            updated.last_review = Some(outcome.last_review);
+            updated
+        });
 
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<i64, String> {
@@ -1899,6 +2049,8 @@ impl AppState {
                     let _ = tx.send(AppEvent::CardRated {
                         card_id: card.id,
                         next_due_ms,
+                        requeue_card,
+                        from_review_queue: true,
                     });
                 }
                 Ok(Err(message)) => {
@@ -2399,14 +2551,25 @@ impl AppState {
         let Some(card) = self.current_review.as_ref() else {
             return Err("当前无复习卡片".to_owned());
         };
-        let slice = ListeningCardFront::from_json(&card.front).map_err(|e| e.to_string())?;
-        let path = PathBuf::from(&slice.audio_path);
-        let mut hybrid = self.hybrid_audio.lock().map_err(|e| e.to_string())?;
-        let audio = hybrid.audio_mut();
-        audio.load_audio(&path).map_err(|e| e.to_string())?;
-        audio.set_rate(f64::from(self.listening_rate));
-        audio.play_segment(slice.start_ms, slice.end_ms, false);
-        self.listening_is_playing = true;
+        let fallback_text = card.back.clone();
+        if let Ok(slice) = ListeningCardFront::from_json(&card.front)
+            && !slice.audio_path.trim().is_empty()
+        {
+            let path = PathBuf::from(&slice.audio_path);
+            if path.is_file() {
+                let mut hybrid = self.hybrid_audio.lock().map_err(|e| e.to_string())?;
+                let audio = hybrid.audio_mut();
+                audio.load_audio(&path).map_err(|e| e.to_string())?;
+                audio.set_rate(f64::from(self.listening_rate));
+                audio.play_segment(slice.start_ms, slice.end_ms, false);
+                self.listening_is_playing = true;
+                return Ok(());
+            }
+        }
+        if fallback_text.trim().is_empty() {
+            return Err("该听写卡片缺少可播放的音频或文本".to_owned());
+        }
+        self.speak_english(&fallback_text);
         Ok(())
     }
 

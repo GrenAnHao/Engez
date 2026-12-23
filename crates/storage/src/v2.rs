@@ -90,8 +90,12 @@ impl Storage {
                 "INSERT OR IGNORE INTO wordbook_words (wordbook_id, lemma, ord)
                  VALUES (?1, ?2, ?3)",
             )?;
+            let mut count_update_stmt = tx.prepare(
+                "UPDATE wordbooks SET word_count = ?2 WHERE id = ?1 AND word_count != ?2",
+            )?;
             for wb in &wordbooks {
                 let wb_id = &wb.slug;
+                let expanded_lemmas = seeds::expanded_wordbook_lemmas(wb);
                 let inserted = wb_stmt.execute(params![
                     wb_id,
                     wb.slug,
@@ -99,15 +103,21 @@ impl Storage {
                     wb.description,
                     wb.cefr_range,
                     wb.goal_tag,
-                    wb.lemmas.len() as i32,
+                    expanded_lemmas.len() as i32,
                 ])?;
                 report.wordbooks_inserted += inserted;
 
-                for (idx, lemma) in wb.lemmas.iter().enumerate() {
+                for (idx, lemma) in expanded_lemmas.iter().enumerate() {
                     let link_inserted =
                         link_stmt.execute(params![wb_id, lemma.to_ascii_lowercase(), idx as i32])?;
                     report.wordbook_words_inserted += link_inserted;
                 }
+                let actual_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM wordbook_words WHERE wordbook_id = ?1",
+                    params![wb_id],
+                    |row| row.get(0),
+                )?;
+                count_update_stmt.execute(params![wb_id, actual_count])?;
             }
         }
 
@@ -145,6 +155,21 @@ impl Storage {
             .conn
             .query_row("SELECT COUNT(*) FROM lexicon_entries", [], |row| row.get(0))?;
         Ok(count.max(0) as usize)
+    }
+
+    /// Total distinct built-in dictionary coverage combining SQLite `lexicon_entries`
+    /// and the lazily decompressed extended ECDICT core pack.
+    pub fn total_builtin_lexicon_count(&self) -> Result<usize> {
+        let ext = seeds::extended_lexicon();
+        let mut stmt = self.conn.prepare("SELECT lemma FROM lexicon_entries")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let extras = rows
+            .into_iter()
+            .filter(|lemma| !ext.contains_key(&lemma.to_ascii_lowercase()))
+            .count();
+        Ok(ext.len() + extras)
     }
 
     pub fn get_learner_profile(&self) -> Result<Option<LearnerProfile>> {
@@ -223,30 +248,53 @@ impl Storage {
                 "expected stardict(word, phonetic, translation) table: {e}"
             ))
         })?;
+        let entry_count = conn
+            .query_row("SELECT COUNT(*) FROM stardict", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .ok()
+            .map(|c| c.max(0) as usize);
         self.external_ecdict = Some(conn);
+        self.external_ecdict_count = entry_count;
         Ok(())
     }
 
     pub fn detach_external_ecdict(&mut self) {
         self.external_ecdict = None;
+        self.external_ecdict_count = None;
     }
 
     pub fn has_external_ecdict(&self) -> bool {
         self.external_ecdict.is_some()
     }
 
-    /// Looks up a word in `lexicon_entries` (exact, then `lemmatize_candidates` fallback),
-    /// falling back to the attached external ECDICT `stardict` DB if present.
+    pub fn external_ecdict_count(&self) -> Option<usize> {
+        self.external_ecdict_count
+    }
+
+    /// Looks up a word by checking exact matches across SQLite `lexicon_entries`, the bundled
+    /// extended ECDICT pack, and the optional external ECDICT `stardict` DB before falling back
+    /// to lemmatized candidates across the same layers.
     pub fn lookup_lexicon(&self, word: &str) -> Result<Option<LexiconEntry>> {
         let cleaned = word.trim().to_ascii_lowercase();
         if cleaned.is_empty() {
             return Ok(None);
         }
 
+        // Exact pass across all lexicon layers so independent entries aren't hijacked by lemmatization.
         if let Some(entry) = self.lookup_lexicon_exact(&cleaned)? {
             return Ok(Some(entry));
         }
+        if let Some(entry) = seeds::lookup_extended_lexicon_exact(&cleaned) {
+            return Ok(Some(entry));
+        }
+        if let Some(ref ext) = self.external_ecdict
+            && let Some(entry) = lookup_stardict_exact(ext, &cleaned)?
+        {
+            return Ok(Some(entry));
+        }
 
+        // Lemmatized fallback pass across the same layers.
         let candidates = lemmatize_candidates(&cleaned);
         for cand in &candidates {
             if cand != &cleaned
@@ -255,11 +303,10 @@ impl Storage {
                 return Ok(Some(entry));
             }
         }
-
+        if let Some(entry) = seeds::lookup_extended_lexicon_lemmatized(&cleaned, &candidates) {
+            return Ok(Some(entry));
+        }
         if let Some(ref ext) = self.external_ecdict {
-            if let Some(entry) = lookup_stardict_exact(ext, &cleaned)? {
-                return Ok(Some(entry));
-            }
             for cand in &candidates {
                 if cand != &cleaned
                     && let Some(entry) = lookup_stardict_exact(ext, cand)?
@@ -450,9 +497,9 @@ impl Storage {
                 id: wordbook_id_or_slug.to_owned(),
             })?;
         let mut stmt = self.conn.prepare(
-            "SELECT l.lemma, l.phonetic, l.pos, l.zh_meaning, l.en_brief, l.cefr, l.freq_rank, l.example_en, l.example_zh
+            "SELECT w.lemma, l.phonetic, l.pos, l.zh_meaning, l.en_brief, l.cefr, l.freq_rank, l.example_en, l.example_zh
              FROM wordbook_words w
-             JOIN lexicon_entries l ON l.lemma = w.lemma
+             LEFT JOIN lexicon_entries l ON l.lemma = w.lemma
              LEFT JOIN user_word_states u ON u.lemma = w.lemma
              WHERE w.wordbook_id = ?1
                AND (u.state IS NULL OR u.state = 'new')
@@ -461,10 +508,41 @@ impl Storage {
         )?;
         let rows = stmt
             .query_map(params![wb.id, limit as i64], |row| {
-                Ok(map_lexicon_entry_raw(row))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<i32>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.into_iter().map(parse_lexicon_entry).collect()
+        let mut out = Vec::with_capacity(rows.len());
+        for (lemma, phonetic, pos, zh_opt, en_brief, cefr_opt, freq_rank, example_en, example_zh) in
+            rows
+        {
+            if let Some(zh_meaning) = zh_opt {
+                let cefr = cefr_opt.as_deref().and_then(|c| CefrLevel::from_str(c).ok());
+                out.push(LexiconEntry {
+                    lemma,
+                    phonetic,
+                    pos,
+                    zh_meaning,
+                    en_brief,
+                    cefr,
+                    freq_rank,
+                    example_en,
+                    example_zh,
+                });
+            } else if let Some(ext) = seeds::lookup_extended_lexicon_exact(&lemma) {
+                out.push(ext);
+            }
+        }
+        Ok(out)
     }
 
     pub fn wordbook_progress(&self, wordbook_id_or_slug: &str) -> Result<WordbookProgress> {

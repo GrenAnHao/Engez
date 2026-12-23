@@ -5,7 +5,9 @@ use rune::{El, TextStyle, col, el, row, text};
 
 use crate::events::AsyncStatus;
 use crate::state::{AppState, GrowthTab};
-use crate::views::common::{elevated_card, elevated_card_pad, page, soft_shadow};
+use crate::views::common::{
+    elevated_card, elevated_card_pad, page, render_recording_level_meter, soft_shadow,
+};
 use crate::views::word_lookup::cefr_tag_color;
 
 pub fn view(s: &AppState, ui: &UiCtx) -> El {
@@ -492,8 +494,10 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         if let Some(path) = stopped {
                             st.speaking_is_recording = false;
                             st.roleplay.last_audio_path = Some(path.clone());
-                            if st.ai.has_api_key() {
+                            if st.ai.has_asr_backend() {
                                 st.transcribe_and_send_roleplay_audio(path);
+                            } else if st.ai.has_api_key() {
+                                st.messages.info("录音完成，可回放自查或文字发送（当前接口不支持远端 Whisper，配置本地 whisper.cpp 后可自动转写）");
                             } else {
                                 st.messages.success("离线录音完成，可点击回放自查");
                             }
@@ -551,6 +555,13 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         .child(turns_view)
                         .children(feedback_panel)
                         .children(offline_shadow_box)
+                        .children(s.speaking_is_recording.then(|| {
+                            render_recording_level_meter(
+                                ui,
+                                s.recording_level,
+                                s.speaking_recording_elapsed_ms,
+                            )
+                        }))
                         .child(input_bar),
                 ),
             20.0,

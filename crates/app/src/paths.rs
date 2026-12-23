@@ -8,6 +8,8 @@ pub const APP_DIR_NAME: &str = "english-studio";
 pub const DB_FILE_NAME: &str = "english-studio.db";
 pub const AUDIO_DIR_NAME: &str = "audio";
 pub const TTS_CACHE_DIR_NAME: &str = "tts_cache";
+pub const DICT_DIR_NAME: &str = "dict";
+pub const ECDICT_DB_FILE_NAME: &str = "ecdict.sqlite";
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 
 static DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
@@ -24,6 +26,7 @@ pub struct AppPaths {
     pub db_path: PathBuf,
     pub audio_dir: PathBuf,
     pub tts_cache_dir: PathBuf,
+    pub dict_dir: PathBuf,
     pub config_path: PathBuf,
 }
 
@@ -32,14 +35,20 @@ impl AppPaths {
         let db_path = data_dir.join(DB_FILE_NAME);
         let audio_dir = data_dir.join(AUDIO_DIR_NAME);
         let tts_cache_dir = audio_dir.join(TTS_CACHE_DIR_NAME);
+        let dict_dir = data_dir.join(DICT_DIR_NAME);
         let config_path = data_dir.join(CONFIG_FILE_NAME);
         Self {
             data_dir,
             db_path,
             audio_dir,
             tts_cache_dir,
+            dict_dir,
             config_path,
         }
+    }
+
+    pub fn default_ecdict_path(&self) -> PathBuf {
+        self.dict_dir.join(ECDICT_DB_FILE_NAME)
     }
 
     /// Resolves `<data_local_dir>/english-studio/` (or `--data-dir`) so runtime data never scatters into CWD.
@@ -57,6 +66,7 @@ impl AppPaths {
         std::fs::create_dir_all(&self.data_dir)?;
         std::fs::create_dir_all(&self.audio_dir)?;
         std::fs::create_dir_all(&self.tts_cache_dir)?;
+        std::fs::create_dir_all(&self.dict_dir)?;
         Ok(())
     }
 

@@ -373,3 +373,66 @@ pub fn render_wavy_diff_panel(
                 ),
         )
 }
+
+/// Compact live microphone level indicator displayed while recording.
+pub fn render_recording_level_meter(ui: &UiCtx, level: f32, elapsed_ms: u64) -> El {
+    let theme = ui.theme();
+    let clamped = level.clamp(0.0, 1.0);
+    let bars = (0..14).map(|idx| {
+        let threshold = (idx as f32 + 1.0) / 14.0 * 0.85;
+        let lit = clamped >= threshold;
+        let bar_h = 8.0 + (idx % 4) as f32 * 2.5 + if lit { 3.0 } else { 0.0 };
+        let color = if !lit {
+            theme.color_fill_secondary
+        } else if idx >= 11 {
+            theme.error.base
+        } else if idx >= 8 {
+            theme.warning.base
+        } else {
+            theme.success.base
+        };
+        el().w(4.0).h(bar_h).radius(2.0).fill(color)
+    });
+    let cue = if clamped >= 0.08 {
+        "检测到清晰人声"
+    } else {
+        "请靠近麦克风说话"
+    };
+
+    el().w_full()
+        .radius(10.0)
+        .fill(theme.error.bg)
+        .border(1.0, theme.error.border)
+        .px(14.0)
+        .py(10.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(el().w(8.0).h(8.0).radius(4.0).fill(theme.error.base))
+                        .child(
+                            text(format!("录音中 {}", crate::state::format_mm_ss(elapsed_ms)))
+                                .font(theme.font_strong())
+                                .color(theme.error.text),
+                        )
+                        .child(
+                            row()
+                                .h(20.0)
+                                .gap(3.0)
+                                .center_y()
+                                .children(bars),
+                        ),
+                )
+                .child(
+                    text(cue)
+                        .font(theme.font_sm())
+                        .color(theme.color_text_secondary),
+                ),
+        )
+}

@@ -2,9 +2,13 @@
 
 pub mod events;
 pub mod paths;
+pub mod refresh;
+pub mod review_engine;
+pub mod shortcuts;
 pub mod state;
 pub mod state_v2;
 pub mod views;
+pub mod wordbook_study;
 
 use antd_rune::prelude::*;
 use rune::AppSpec;
@@ -27,6 +31,7 @@ pub fn build_app() -> rune::App<AppState> {
     rune::App::new(AppSpec {
         setup: Some(|st: &mut AppState, waker| st.on_setup(waker)),
         poll: Some(|st: &mut AppState, now, tx| st.poll(now, tx)),
+        on_key: Some(|st: &mut AppState, ev, tx| st.handle_global_key(ev, tx)),
         families: default_font_families(),
         ..AppSpec::new(
             "English Studio",

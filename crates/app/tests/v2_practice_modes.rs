@@ -4,9 +4,18 @@ use std::time::Duration;
 use antd_rune::prelude::*;
 use english_ai::AiConfig;
 use english_app::paths::AppPaths;
+use english_app::state::SegmentPracticeStatus;
+use english_app::state_v2::{
+    graded_listening_choice_options, graded_listening_cloze_mask,
+    resolve_graded_listening_target,
+};
+use english_app::views::build_shell;
 use english_app::{AppState, LibraryTab, NavRoute, PracticeTab};
 use english_audio::TtsEngine;
-use english_core::{CardType, CefrLevel, Mistake, MistakeSource, WordFamiliarity};
+use english_core::{
+    Card, CardType, CefrLevel, Item, ItemKind, ListeningCardFront, ListeningDrillKind, Mistake,
+    MistakeSource, WordFamiliarity,
+};
 use rune::{FakeSpeech, Speech, SpeechVoice};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -164,6 +173,36 @@ fn wordbook_graded_reader_listening_and_library_flows() {
             .unwrap_or(false)
     });
     assert_eq!(state.word_states["study"].state, WordFamiliarity::Learning);
+    assert_eq!(
+        state.word_familiarity_for_token("studies"),
+        WordFamiliarity::Learning
+    );
+
+    // Marking base lemma updates inflected reading highlights without clicking the inflected token.
+    state.mark_word_familiarity("near".to_owned(), None, WordFamiliarity::Known, true);
+    wait_until(&mut state, "near marked Known", |st| {
+        st.word_states
+            .get("near")
+            .map(|s| s.state == WordFamiliarity::Known)
+            .unwrap_or(false)
+    });
+    assert_eq!(
+        state.word_familiarity_for_token("nearest"),
+        WordFamiliarity::Known
+    );
+
+    // Guard against prefix/substring false positives ("for" must not color "forest").
+    state.mark_word_familiarity("for".to_owned(), None, WordFamiliarity::Known, true);
+    wait_until(&mut state, "for marked Known", |st| {
+        st.word_states
+            .get("for")
+            .map(|s| s.state == WordFamiliarity::Known)
+            .unwrap_or(false)
+    });
+    assert_eq!(
+        state.word_familiarity_for_token("forest"),
+        WordFamiliarity::New
+    );
 
     // 3. Graded Listening: TTS fallback plays via FakeSpeech & dictation error creates listening card.
     state.open_practice(PracticeTab::Listening);
@@ -318,4 +357,228 @@ fn roleplay_supports_mocked_ai_multiturn_and_offline_no_key_mode() {
             .iter()
             .any(|c| c.card_type == CardType::Speaking)
     );
+}
+
+#[test]
+fn graded_listening_choice_shuffle_cloze_dual_match_tts_fallback_and_auto_meaning() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    let mut state = AppState::new_with_paths(
+        paths,
+        AiConfig::default(),
+        Rc::new(antd_rune::NoopHost),
+    );
+    state.speaking_seed_attempted = true;
+
+    let fake = FakeSpeech::new();
+    fake.set_voices(vec![SpeechVoice::new("en-us", "Aria", "en-US").is_default(true)]);
+    state.set_tts_engine(TtsEngine::with_speech(Speech::fake(&fake)));
+
+    state.refresh_all();
+    wait_for_events(&mut state, 1);
+
+    let unit = state.curriculum_units[0].clone();
+
+    // 1. Listening choice options return up to 4 unique items and shuffle across lines.
+    let mut non_zero_hits = 0usize;
+    for idx in 0..unit.payload.lines.len() {
+        let opts = graded_listening_choice_options(&unit, idx, &state.curriculum_units);
+        assert_eq!(opts.len(), 4, "expected 4 distinct choices for line {idx}");
+        let uniq: std::collections::HashSet<_> = opts.iter().collect();
+        assert_eq!(uniq.len(), 4);
+        let correct = &unit.payload.lines[idx].translation;
+        let pos = opts.iter().position(|o| o == correct).unwrap();
+        if pos != 0 {
+            non_zero_hits += 1;
+        }
+    }
+    assert!(non_zero_hits > 0, "correct answer must not stay fixed at index 0");
+
+    // 2. Cloze accepts either missing word OR full sentence, flags typo, supports override.
+    let line_text = unit.payload.lines[1].text.clone();
+    let (masked, missing) = graded_listening_cloze_mask(&line_text);
+    assert!(masked.contains("_____") && !missing.is_empty());
+    assert_eq!(
+        resolve_graded_listening_target(ListeningDrillKind::Cloze, &line_text, &missing),
+        missing
+    );
+    assert_eq!(
+        resolve_graded_listening_target(ListeningDrillKind::Cloze, &line_text, &line_text),
+        line_text
+    );
+
+    state.graded_listening.unit_id = Some(unit.id.clone());
+    state.graded_listening.drill_mode = ListeningDrillKind::Cloze;
+    state.graded_listening.active_line_idx = Some(1);
+    state.submit_graded_listening_attempt(&unit, 1, missing.clone());
+    assert!(matches!(
+        state.graded_listening.line_status.get(&1),
+        Some(SegmentPracticeStatus::Passed)
+    ));
+    state.submit_graded_listening_attempt(&unit, 1, line_text.clone());
+    assert!(matches!(
+        state.graded_listening.line_status.get(&1),
+        Some(SegmentPracticeStatus::Passed)
+    ));
+    state.submit_graded_listening_attempt(&unit, 1, "zzz".to_owned());
+    assert!(matches!(
+        state.graded_listening.line_status.get(&1),
+        Some(SegmentPracticeStatus::Failed(_))
+    ));
+    state.accept_graded_listening_override(1);
+    assert!(matches!(
+        state.graded_listening.line_status.get(&1),
+        Some(SegmentPracticeStatus::Passed)
+    ));
+
+    // Render graded listening across Choice, Cloze, and Dictation cleanly.
+    let theme = state.theme();
+    let ui = UiCtx::new(
+        theme,
+        state.locale.clone(),
+        state.store.clone(),
+        Rc::clone(&state.host),
+    );
+    state.route = NavRoute::Practice(PracticeTab::Listening);
+    for mode in [
+        ListeningDrillKind::Choice,
+        ListeningDrillKind::Cloze,
+        ListeningDrillKind::ShortDictation,
+    ] {
+        state.graded_listening.drill_mode = mode;
+        let _ = build_shell(&state, &ui);
+    }
+
+    // 3. Review queue Listening card with empty audio_path falls back to TTS.
+    let listen_item = Item {
+        id: Uuid::new_v4(),
+        kind: ItemKind::ListeningClip,
+        text: "Please speak slowly.".to_owned(),
+        translation: Some("请说慢一点。".to_owned()),
+        note: None,
+        source_material_id: None,
+        source_segment_id: None,
+        tags: None,
+        created_at: 100,
+    };
+    let listen_card = Card {
+        id: Uuid::new_v4(),
+        item_id: listen_item.id,
+        card_type: CardType::Listening,
+        front: ListeningCardFront {
+            material_id: Uuid::nil(),
+            segment_id: None,
+            audio_path: String::new(),
+            start_ms: 0,
+            end_ms: 0,
+        }
+        .to_json()
+        .unwrap(),
+        back: "Please speak slowly.".to_owned(),
+        due: 0,
+        stability: 0.0,
+        difficulty: 0.0,
+        reps: 0,
+        lapses: 0,
+        last_review: None,
+        created_at: 100,
+    };
+    state.review_queue = vec![listen_card.clone()];
+    state.current_review = Some(listen_card);
+    state.play_review_listening_card().unwrap();
+    assert!(
+        fake.spoken().iter().any(|s| s.text.contains("Please speak slowly")),
+        "expected TTS fallback for empty audio_path, got {:?}",
+        fake.spoken()
+    );
+    state.route = NavRoute::ReviewQueue;
+    let _ = build_shell(&state, &ui);
+
+    // 4. add_word_to_review with empty meaning auto-fills Chinese meaning from 29k lexicon.
+    state.add_word_to_review("algorithm".to_owned(), String::new(), None, Some("library".to_owned()));
+    wait_until(&mut state, "algorithm card created", |st| {
+        st.storage
+            .lock()
+            .unwrap()
+            .list_cards()
+            .unwrap()
+            .iter()
+            .any(|c| c.card_type == CardType::Word && c.front == "algorithm")
+    });
+    let card = state
+        .storage
+        .lock()
+        .unwrap()
+        .list_cards()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.card_type == CardType::Word && c.front == "algorithm")
+        .unwrap();
+    assert_ne!(card.back, "待补充释义", "expected real ECDICT meaning");
+    assert!(card.back.contains("算法"), "got back={:?}", card.back);
+}
+
+#[test]
+fn wordbook_quiz_first_choice_spelling_browse_and_shortcuts() {
+    use english_app::wordbook_study::WordbookQuizMode;
+
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    let mut state = AppState::new_with_paths(
+        paths,
+        AiConfig::default(),
+        Rc::new(antd_rune::NoopHost),
+    );
+    state.speaking_seed_attempted = true;
+    state.refresh_all();
+    wait_for_events(&mut state, 1);
+
+    state.select_wordbook("a1-survival".to_owned());
+    wait_for_events(&mut state, 1);
+    assert!(state.active_wordbook_progress.as_ref().unwrap().total >= 500);
+    assert_eq!(state.wordbook_study.mode, WordbookQuizMode::Choice);
+    assert!(!state.wordbook_study.revealed);
+    assert_eq!(state.wordbook_study.options.len(), 4);
+
+    let theme = state.theme();
+    let ui = UiCtx::new(
+        theme,
+        state.locale.clone(),
+        state.store.clone(),
+        Rc::clone(&state.host),
+    );
+    state.route = NavRoute::Practice(PracticeTab::Wordbook);
+    let _ = build_shell(&state, &ui);
+
+    // Wrong option marks passed=Some(false) and reveals meaning.
+    let wrong_idx = (state.wordbook_study.correct_idx + 1) % 4;
+    state.wordbook_choose_option(wrong_idx);
+    assert!(state.wordbook_study.revealed);
+    assert_eq!(state.wordbook_study.passed, Some(false));
+    let _ = build_shell(&state, &ui);
+
+    // Spelling mode verifies exact lemma match.
+    let target = state.active_wordbook_batch[0].lemma.clone();
+    state.wordbook_set_mode(WordbookQuizMode::Spelling);
+    assert!(!state.wordbook_study.revealed);
+    state.wordbook_study.spelling_edit = rune::TextEdit::new(&target);
+    state.wordbook_submit_spelling();
+    assert!(state.wordbook_study.revealed);
+    assert_eq!(state.wordbook_study.passed, Some(true));
+    let _ = build_shell(&state, &ui);
+
+    // Browse mode reveals immediately.
+    state.wordbook_set_mode(WordbookQuizMode::Browse);
+    assert!(state.wordbook_study.revealed);
+    let _ = build_shell(&state, &ui);
+
+    // Keyboard shortcut Enter in Choice mode reveals answer cleanly.
+    state.wordbook_set_mode(WordbookQuizMode::Choice);
+    let mut tx = rune::Tx::default();
+    let enter_ev = rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::NONE,
+    };
+    assert!(state.handle_global_key(&enter_ev, &mut tx));
+    assert!(state.wordbook_study.revealed);
 }
