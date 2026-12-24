@@ -496,3 +496,131 @@ fn daily_goals_persist_and_ecdict_download_cancels_cleanly() {
     state.growth_tab = GrowthTab::Settings;
     let _ = build_shell(&state, &ui);
 }
+
+#[test]
+fn backup_import_restores_exported_json_into_fresh_app_state() {
+    let src_dir = tempdir().unwrap();
+    let src_paths = AppPaths::from_root(src_dir.path().to_path_buf());
+    let mut src = AppState::new_with_paths(
+        src_paths,
+        AiConfig::default(),
+        Rc::new(antd_rune::NoopHost),
+    );
+    src.speaking_seed_attempted = true;
+    src.refresh_all();
+    wait_for_events(&mut src, 1);
+    src.switch_cefr_level(CefrLevel::B1);
+    wait_for_events(&mut src, 1);
+    src.add_word_to_review(
+        "resilient".to_owned(),
+        "有弹性的；能迅速恢复的".to_owned(),
+        None,
+        Some("test".to_owned()),
+    );
+    wait_for_events(&mut src, 2);
+
+    let backup_path = src_dir.path().join("backup-v2.json");
+    src.export_all_data_to_path(backup_path.clone());
+    wait_for_events(&mut src, 1);
+    assert!(backup_path.is_file());
+
+    let dst_dir = tempdir().unwrap();
+    let dst_paths = AppPaths::from_root(dst_dir.path().to_path_buf());
+    let mut dst = AppState::new_with_paths(
+        dst_paths,
+        AiConfig::default(),
+        Rc::new(antd_rune::NoopHost),
+    );
+    dst.speaking_seed_attempted = true;
+    dst.refresh_all();
+    wait_for_events(&mut dst, 1);
+    assert_eq!(dst.cards.len(), 0);
+
+    dst.import_backup_from_path(backup_path);
+    wait_for_events(&mut dst, 2); // BackupImported + SnapshotLoaded
+    assert!(matches!(dst.import_status, AsyncStatus::Ready(_)));
+    assert_eq!(dst.profile.cefr_level, CefrLevel::B1);
+    assert!(dst.cards.iter().any(|c| c.front.eq_ignore_ascii_case("resilient")));
+
+    let theme = dst.theme();
+    let ui = UiCtx::new(
+        theme,
+        dst.locale.clone(),
+        dst.store.clone(),
+        Rc::clone(&dst.host),
+    );
+    dst.route = NavRoute::GrowthSettings;
+    dst.growth_tab = GrowthTab::Settings;
+    let _ = build_shell(&dst, &ui);
+}
+
+#[test]
+fn user_data_paths_are_separated_legacy_migrates_and_tts_cache_clears_safely() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let paths = AppPaths::from_root(root.clone());
+
+    assert!(paths.db_path.starts_with(&paths.user_dir));
+    assert!(paths.audio_dir.starts_with(&paths.user_dir));
+    assert!(paths.backup_dir.starts_with(&paths.user_dir));
+    assert!(!paths.tts_cache_dir.starts_with(&paths.user_dir));
+    assert!(!paths.tts_cache_dir.starts_with(&paths.audio_dir));
+    assert!(!paths.dict_dir.starts_with(&paths.user_dir));
+    assert!(!paths.config_path.starts_with(&paths.user_dir));
+
+    // Seed a simulated legacy flat layout.
+    std::fs::create_dir_all(root.join("audio").join("tts_cache")).unwrap();
+    std::fs::create_dir_all(root.join("dict")).unwrap();
+    std::fs::write(root.join("english-studio.db"), b"legacy-db-placeholder").unwrap();
+    std::fs::write(root.join("audio").join("tts_cache").join("sample.mp3"), b"mp3-bytes").unwrap();
+    std::fs::write(root.join("audio").join("legacy_recording.wav"), b"wav-bytes").unwrap();
+    std::fs::write(root.join("dict").join("ecdict.sqlite"), b"dict-bytes").unwrap();
+
+    paths.migrate_legacy_layout_if_needed().unwrap();
+    assert!(paths.db_path.is_file());
+    assert!(!root.join("english-studio.db").exists());
+    assert!(paths.tts_cache_dir.join("sample.mp3").is_file());
+    assert!(!root.join("audio").join("tts_cache").exists());
+    assert!(root.join("audio").join("legacy_recording.wav").is_file());
+    assert!(paths.default_ecdict_path().is_file());
+    assert!(!root.join("dict").join("ecdict.sqlite").exists());
+
+    // Clearing TTS cache removes only cache/tts/* and never touches personal files.
+    std::fs::write(paths.audio_dir.join("my_voice.wav"), b"keep-me").unwrap();
+    let (removed, bytes) = paths.clear_tts_cache().unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(bytes, 9);
+    assert!(!paths.tts_cache_dir.join("sample.mp3").exists());
+    assert!(paths.audio_dir.join("my_voice.wav").is_file());
+    assert!(paths.db_path.is_file());
+
+    // Verify user-only export excludes built-in lexicon & secrets.
+    let app_dir = tempdir().unwrap();
+    let app_paths = AppPaths::from_root(app_dir.path().to_path_buf());
+    let secret = "sk-super-secret-user-key";
+    let mut state = AppState::new_with_paths(
+        app_paths,
+        AiConfig {
+            api_key: secret.to_owned(),
+            ..AiConfig::default()
+        },
+        Rc::new(antd_rune::NoopHost),
+    );
+    state.speaking_seed_attempted = true;
+    state.refresh_all();
+    wait_for_events(&mut state, 1);
+    state.add_word_to_review("serene".to_owned(), "平静的".to_owned(), None, None);
+    wait_for_events(&mut state, 2);
+
+    let out_path = state.paths.backup_dir.join("personal.json");
+    state.export_user_data_to_path(out_path.clone());
+    wait_for_events(&mut state, 1);
+    let raw = std::fs::read_to_string(&out_path).unwrap();
+    assert!(!raw.contains(secret));
+    let decoded: DatabaseExport = serde_json::from_str(&raw).unwrap();
+    assert_eq!(decoded.backup_scope, english_storage::BackupScope::UserData);
+    assert!(decoded.lexicon_entries.is_empty());
+    assert!(decoded.wordbooks.is_empty());
+    assert!(decoded.curriculum_units.is_empty());
+    assert_eq!(decoded.cards.len(), 1);
+}

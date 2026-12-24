@@ -11,6 +11,12 @@ fn main() {
             }
         } else if let Some(raw) = arg.to_str().and_then(|s| s.strip_prefix("--data-dir=")) {
             english_app::paths::set_data_dir_override(PathBuf::from(raw));
+        } else if arg == "--user-dir" {
+            if let Some(dir) = args.next() {
+                english_app::paths::set_user_dir_override(PathBuf::from(dir));
+            }
+        } else if let Some(raw) = arg.to_str().and_then(|s| s.strip_prefix("--user-dir=")) {
+            english_app::paths::set_user_dir_override(PathBuf::from(raw));
         }
     }
     english_app::build_app().run();

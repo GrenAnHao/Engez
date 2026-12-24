@@ -3,12 +3,14 @@ use antd_rune::desktop::{
 };
 use antd_rune::icons;
 use antd_rune::prelude::*;
-use rune::{El, col, row, text};
+use rune::{El, col, el, row, text};
 use uuid::Uuid;
 
 use crate::events::ErrorScope;
 use crate::state::{AppState, SegmentPracticeStatus, format_mm_ss};
-use crate::views::common::{elevated_card, elevated_card_pad, empty_block, page};
+use crate::views::common::{
+    elevated_card, elevated_card_pad, empty_block, page, render_wavy_diff_panel, wavy_error_input,
+};
 
 #[derive(Clone, Debug)]
 struct SegmentRow {
@@ -334,6 +336,23 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
 
         let dictation_panel = s.listening_dictating_segment_id.and_then(|seg_id| {
             let seg = s.listening_segments.iter().find(|x| x.id == seg_id)?;
+            let last_attempt = s
+                .listening_dictation_last_attempt
+                .get(&seg_id)
+                .map(String::as_str);
+            let is_passed = matches!(
+                s.listening_segment_status.get(&seg_id),
+                Some(SegmentPracticeStatus::Passed)
+            );
+            let current_error_ranges: Vec<std::ops::Range<usize>> =
+                match s.listening_segment_status.get(&seg_id) {
+                    Some(SegmentPracticeStatus::Failed(diff))
+                        if last_attempt == Some(s.listening_dictation_edit.text.as_str()) =>
+                    {
+                        diff.wrong_actual_ranges.clone()
+                    }
+                    _ => Vec::new(),
+                };
             let diff_feedback = match s.listening_segment_status.get(&seg_id) {
                 Some(SegmentPracticeStatus::Passed) => Some(
                     Alert::new("听写正确！")
@@ -341,17 +360,25 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         .show_icon(true)
                         .build(ui),
                 ),
-                Some(SegmentPracticeStatus::Failed(diff)) => Some(
-                    Alert::new(format!(
-                        "听写有误（已自动生成听力卡）— 缺失: [{}] · 误写: [{}] · 原文: {}",
-                        diff.missing_words.join(", "),
-                        diff.wrong_or_extra_words.join(", "),
-                        seg.text
+                Some(SegmentPracticeStatus::Failed(diff)) => {
+                    let attempt_text =
+                        last_attempt.unwrap_or(s.listening_dictation_edit.text.as_str());
+                    let override_btn = Button::new("我答对了，标记通过")
+                        .key("listening-dictation-override")
+                        .size(ComponentSize::Small)
+                        .on_press(move |st: &mut AppState| {
+                            st.override_listening_dictation_passed(seg_id);
+                        })
+                        .build(ui);
+                    Some(render_wavy_diff_panel(
+                        ui,
+                        attempt_text,
+                        &seg.text,
+                        diff,
+                        Some("已自动生成听力复习卡片"),
+                        Some(override_btn),
                     ))
-                    .alert_type(AlertType::Warning)
-                    .show_icon(true)
-                    .build(ui),
-                ),
+                }
                 _ => None,
             };
             Some(elevated_card_pad(
@@ -363,23 +390,24 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                             .gap(12.0)
                             .child(
                                 row()
+                                    .w_full()
                                     .gap(10.0)
                                     .center_y()
                                     .child(
-                                        Input::new(
+                                        el().grow(1.0).min_w(0.0).child(wavy_error_input(
+                                            ui,
                                             "listening-dictation-input",
                                             &s.listening_dictation_edit,
-                                        )
-                                        .placeholder("输入你听到的英文句子")
-                                        .width(420.0)
-                                        .on_edit(|st: &mut AppState| {
-                                            &mut st.listening_dictation_edit
-                                        })
-                                        .on_submit(move |st: &mut AppState, _| {
-                                            let attempt = st.listening_dictation_edit.text.clone();
-                                            st.submit_listening_dictation(seg_id, attempt);
-                                        })
-                                        .build(ui),
+                                            "输入你听到的英文句子",
+                                            &current_error_ranges,
+                                            is_passed,
+                                            |st: &mut AppState| &mut st.listening_dictation_edit,
+                                            move |st: &mut AppState, _| {
+                                                let attempt =
+                                                    st.listening_dictation_edit.text.clone();
+                                                st.submit_listening_dictation(seg_id, attempt);
+                                            },
+                                        )),
                                     )
                                     .child(
                                         Button::new("提交比对")

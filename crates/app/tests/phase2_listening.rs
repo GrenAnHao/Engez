@@ -131,7 +131,26 @@ fn phase2_listening_import_dictation_and_review_card_playback() {
     let theme = state.theme();
     let ui = UiCtx::new(theme, state.locale.clone(), state.store.clone(), Rc::clone(&state.host));
     state.route = NavRoute::Practice(english_app::PracticeTab::MyMaterials);
+    state.my_materials_tab = english_app::state::MyMaterialsTab::Listening;
+    let first_failed_seg = segs[2].id;
+    state.listening_dictating_segment_id = Some(first_failed_seg);
+    state.listening_dictation_edit = rune::TextEdit::new("completely wrong dictation");
+    assert_eq!(
+        state
+            .listening_dictation_last_attempt
+            .get(&first_failed_seg)
+            .map(String::as_str),
+        Some("completely wrong dictation")
+    );
     let _ = build_shell(&state, &ui);
+
+    state.override_listening_dictation_passed(first_failed_seg);
+    assert!(matches!(
+        state.listening_segment_status.get(&first_failed_seg),
+        Some(english_app::state::SegmentPracticeStatus::Passed)
+    ));
+    let _ = build_shell(&state, &ui);
+
     state.route = NavRoute::ReviewQueue;
     let _ = build_shell(&state, &ui);
 }

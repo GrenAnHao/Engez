@@ -280,7 +280,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             ),
                     )
                     .child(
-                        Text::new("内置覆盖牛津 3000、柯林斯星级、中高考、四六级、考研、雅思、托福、GRE 及高频词；也可一键下载官方完整版 ECDICT（约 340 万词条，MIT 协议）作为离线兜底词库。压缩包约 207 MB，解压后约 600 MB，请预留至少 900 MB 临时磁盘空间（挂载后自动清理临时包）。")
+                        Paragraph::new("内置覆盖牛津 3000、柯林斯星级、中高考、四六级、考研、雅思、托福、GRE 及高频词；也可一键下载官方完整版 ECDICT（约 340 万词条，MIT 协议）作为离线兜底词库。压缩包约 207 MB，解压后约 600 MB，请预留至少 900 MB 临时磁盘空间（挂载后自动清理临时包）。")
                             .secondary()
                             .build(ui),
                     )
@@ -392,6 +392,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                     text(stage)
                                         .font(theme.font_sm())
                                         .color(theme.color_text_secondary)
+                                        .wrap()
                                 },
                             ))
                     }))
@@ -700,39 +701,152 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
         ui,
     );
 
-    // 5. v2 JSON Export
+    // 5. v2 JSON Export & Restore
+    let import_feedback = match &s.import_status {
+        AsyncStatus::Idle => None,
+        AsyncStatus::Loading(msg) => Some(
+            Alert::new(msg)
+                .key("set-import-loading")
+                .alert_type(AlertType::Info)
+                .show_icon(true)
+                .build(ui),
+        ),
+        AsyncStatus::Ready(report) => Some(
+            Alert::new(format!("恢复完成：{}", report.summary_zh()))
+                .key("set-import-success")
+                .alert_type(AlertType::Success)
+                .show_icon(true)
+                .build(ui),
+        ),
+        AsyncStatus::Error { message, .. } => Some(
+            Alert::new(format!("恢复失败：{message}"))
+                .key("set-import-error")
+                .alert_type(AlertType::Error)
+                .show_icon(true)
+                .build(ui),
+        ),
+    };
+    let export_feedback = match &s.export_status {
+        AsyncStatus::Ready(path) => Some(
+            Alert::new(format!("最近导出：{}", path.display()))
+                .key("set-export-success")
+                .alert_type(AlertType::Success)
+                .show_icon(true)
+                .build(ui),
+        ),
+        _ => None,
+    };
+
+    let path_rows = col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            text(format!(
+                "个人数据目录 (user/)：{}（含 user-data.db 与个人录音/音频）",
+                s.paths.user_dir.display()
+            ))
+            .font(theme.font_sm())
+            .color(theme.color_text_secondary)
+            .wrap(),
+        )
+        .child(
+            text(format!(
+                "语音缓存目录 (cache/tts/)：{}（可随时清理，不影响个人数据）",
+                s.paths.tts_cache_dir.display()
+            ))
+            .font(theme.font_sm())
+            .color(theme.color_text_secondary)
+            .wrap(),
+        )
+        .child(
+            text(format!(
+                "外部静态词典 (assets/dict/)：{}",
+                s.paths.dict_dir.display()
+            ))
+            .font(theme.font_sm())
+            .color(theme.color_text_secondary)
+            .wrap(),
+        )
+        .child(
+            text(format!(
+                "本地凭据配置 (config.toml)：{}（独立于个人数据与备份文件）",
+                s.paths.config_path.display()
+            ))
+            .font(theme.font_sm())
+            .color(theme.color_text_secondary)
+            .wrap(),
+        );
+
     let export_card = elevated_card(
         Card::new()
             .key("set-export-card")
-            .title("数据备份与导出（Schema v2）")
+            .title("本地数据分离与备份恢复")
             .child(
-                row()
+                col()
                     .w_full()
-                    .justify_between()
-                    .center_y()
+                    .gap(12.0)
+                    .child(path_rows)
                     .child(
-                        Text::new("导出全部 16 张表为 JSON 备份（自动排除 AI API Key 等敏感信息）。")
-                            .secondary()
-                            .build(ui),
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .center_y()
+                            .gap(16.0)
+                            .child(
+                                el().grow(1.0).min_w(0.0).child(
+                                    Paragraph::new(
+                                        "仅导出你的个人学习记录、词态、进度、错题、定制课与素材，自动剥离静态内置词典/课程、本机路径与 AI API Key。",
+                                    )
+                                    .secondary()
+                                    .build(ui),
+                                ),
+                            )
+                            .child(
+                                el().shrink_by(0.0).child(
+                                    row()
+                                        .gap(8.0)
+                                        .center_y()
+                                        .child(
+                                            Button::new("清理 TTS 缓存")
+                                                .key("set-clear-tts-cache")
+                                                .on_press(|st: &mut AppState| st.clear_tts_cache())
+                                                .build(ui),
+                                        )
+                                        .child(
+                                            FilePicker::new("set-import-backup-picker")
+                                                .label("从 JSON 备份恢复")
+                                                .allowed_extensions(["json"])
+                                                .show_selected(false)
+                                                .on_change::<AppState>(|st, paths, _| {
+                                                    if let Some(first) = paths.first() {
+                                                        st.import_backup_from_path(first.clone());
+                                                    }
+                                                })
+                                                .build(ui),
+                                        )
+                                        .child(
+                                            Button::new("导出个人数据备份（JSON）")
+                                                .key("set-export-btn")
+                                                .primary()
+                                                .icon(&icons::DOWNLOAD)
+                                                .on_press_tx(|st: &mut AppState, tx| {
+                                                    let host = Rc::clone(&st.host);
+                                                    let opts = FileDialogOptions::new()
+                                                        .title("导出个人学习数据备份 (JSON)")
+                                                        .file_name("english-studio-user-data.json")
+                                                        .filter(FileFilter::new("JSON", ["json"]));
+                                                    if let Some(path) = host.save_file(&opts) {
+                                                        st.export_user_data_to_path(path);
+                                                    }
+                                                    let _ = tx;
+                                                })
+                                                .build(ui),
+                                        ),
+                                ),
+                            ),
                     )
-                    .child(
-                        Button::new("导出完整 v2 JSON")
-                            .key("set-export-btn")
-                            .primary()
-                            .icon(&icons::DOWNLOAD)
-                            .on_press_tx(|st: &mut AppState, tx| {
-                                let host = Rc::clone(&st.host);
-                                let opts = FileDialogOptions::new()
-                                    .title("导出 English Studio v2 JSON 备份")
-                                    .file_name("english-studio-v2-backup.json")
-                                    .filter(FileFilter::new("JSON", ["json"]));
-                                if let Some(path) = host.save_file(&opts) {
-                                    st.export_all_data_to_path(path);
-                                }
-                                let _ = tx;
-                            })
-                            .build(ui),
-                    ),
+                    .children(import_feedback)
+                    .children(export_feedback),
             ),
         ui,
     );

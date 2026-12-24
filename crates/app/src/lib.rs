@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod ecdict_manager;
 pub mod events;
 pub mod paths;
 pub mod refresh;

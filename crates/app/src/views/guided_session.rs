@@ -51,25 +51,34 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         .gap(16.0)
         .child(
             row()
+                .grow(1.0)
+                .min_w(0.0)
                 .gap(10.0)
                 .center_y()
                 .child(
-                    Tag::new(gs.unit.cefr.as_str())
-                        .color(cefr_tag_color(gs.unit.cefr))
-                        .build(ui),
+                    el().shrink_by(0.0).child(
+                        Tag::new(gs.unit.cefr.as_str())
+                            .color(cefr_tag_color(gs.unit.cefr))
+                            .build(ui),
+                    ),
                 )
                 .child(
-                    text(&gs.unit.title)
-                        .font(TextStyle::new(20.0, 600.0).lh(28.0))
-                        .color(theme.color_text),
+                    el().grow(1.0).min_w(0.0).child(
+                        text(&gs.unit.title)
+                            .font(TextStyle::new(20.0, 600.0).lh(28.0))
+                            .color(theme.color_text)
+                            .wrap(),
+                    ),
                 ),
         )
         .child(
-            Button::new("退出回到学习")
-                .key("guided-exit-btn")
-                .icon(&icons::CLOSE)
-                .on_press(|st: &mut AppState| st.exit_guided_session())
-                .build(ui),
+            el().shrink_by(0.0).child(
+                Button::new("退出回到学习")
+                    .key("guided-exit-btn")
+                    .icon(&icons::CLOSE)
+                    .on_press(|st: &mut AppState| st.exit_guided_session())
+                    .build(ui),
+            ),
         );
 
     let body = match current_step {
@@ -221,7 +230,7 @@ fn render_listen_read(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                 ),
         )
         .child(
-            Text::new("提示：点击任意英文单词可离线查词并加入复习（蓝色=陌生 · 琥珀色=学习中）。")
+            Paragraph::new("提示：点击任意英文单词可离线查词并加入复习（蓝色=陌生 · 琥珀色=学习中）。")
                 .secondary()
                 .build(ui),
         )
@@ -261,7 +270,7 @@ fn render_vocab(gs: &GuidedSessionState, ui: &UiCtx) -> El {
                                 .gap(10.0)
                                 .child(
                                     el().grow(1.0).min_w(0.0).child(
-                                        Text::new(&kv.phrase)
+                                        Paragraph::new(&kv.phrase)
                                             .key(format!("guided-kv-phrase-{}", kv.lemma))
                                             .strong(true)
                                             .copyable_default()
@@ -273,6 +282,7 @@ fn render_vocab(gs: &GuidedSessionState, ui: &UiCtx) -> El {
                                 )
                                 .child(
                                     row()
+                                        .shrink_by(0.0)
                                         .gap(6.0)
                                         .center_y()
                                         .child(
@@ -340,13 +350,33 @@ fn render_vocab(gs: &GuidedSessionState, ui: &UiCtx) -> El {
         Col::new(12, card)
     });
 
+    let unit_for_batch = gs.unit.clone();
+    let batch_disabled = gs.unit.payload.key_vocab.is_empty();
     col()
         .w_full()
         .gap(16.0)
         .child(
-            text("本课核心表达")
-                .font(theme.font_lg_strong())
-                .color(theme.color_text),
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    text("本课核心表达")
+                        .font(theme.font_lg_strong())
+                        .color(theme.color_text),
+                )
+                .child(
+                    Button::new("一键全部加入复习")
+                        .key("guided-vocab-add-all")
+                        .primary()
+                        .icon(&icons::PLUS)
+                        .disabled(batch_disabled)
+                        .on_press(move |st: &mut AppState| {
+                            st.add_unit_key_vocab_to_review(&unit_for_batch);
+                        })
+                        .build(ui),
+                ),
         )
         .child(Row::new().gutter(14.0, 14.0).cols(cards).build(ui))
 }
@@ -405,13 +435,17 @@ fn render_drill(gs: &GuidedSessionState, ui: &UiCtx) -> El {
                                 .w_full()
                                 .justify_between()
                                 .center_y()
+                                .gap(12.0)
                                 .child(
-                                    Text::new("点击词块按顺序组句，也可直接在下方输入框编辑")
-                                        .secondary()
-                                        .build(ui),
+                                    el().grow(1.0).min_w(0.0).child(
+                                        Paragraph::new("点击词块按顺序组句，也可直接在下方输入框编辑")
+                                            .secondary()
+                                            .build(ui),
+                                    ),
                                 )
                                 .child(
                                     row()
+                                        .shrink_by(0.0)
                                         .gap(6.0)
                                         .child(
                                             Button::new("撤销")
@@ -727,7 +761,7 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                 .color(theme.color_text)
                 .wrap(),
         )
-        .child(Text::new(&sp.prompt_en).secondary().build(ui))
+        .child(Paragraph::new(&sp.prompt_en).secondary().build(ui))
         .child(hint_box)
         .child(
             row()
@@ -904,6 +938,7 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                                     .child(
                                         col()
                                             .grow(1.0)
+                                            .min_w(0.0)
                                             .gap(2.0)
                                             .child(
                                                 text(format!(
@@ -922,16 +957,18 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                                             ),
                                     )
                                     .child(
-                                        Button::new("存入错题本")
-                                            .key(format!("guided-speak-save-issue-{ii}"))
-                                            .size(ComponentSize::Small)
-                                            .on_press(move |st: &mut AppState| {
-                                                st.save_roleplay_issue_to_mistake(
-                                                    issue_c.clone(),
-                                                    true,
-                                                );
-                                            })
-                                            .build(ui),
+                                        el().shrink_by(0.0).child(
+                                            Button::new("存入错题本")
+                                                .key(format!("guided-speak-save-issue-{ii}"))
+                                                .size(ComponentSize::Small)
+                                                .on_press(move |st: &mut AppState| {
+                                                    st.save_roleplay_issue_to_mistake(
+                                                        issue_c.clone(),
+                                                        true,
+                                                    );
+                                                })
+                                                .build(ui),
+                                        ),
                                     ),
                             ),
                     );

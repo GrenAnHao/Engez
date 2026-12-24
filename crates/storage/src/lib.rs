@@ -11,7 +11,7 @@ use std::str::FromStr;
 use english_core::{
     Card, CardType, CurriculumUnit, DialogueSession, DialogueTurn, Item, ItemKind, LearnerProfile,
     LexiconEntry, Material, MaterialSourceType, Mistake, MistakeSource, Rating, Review, Segment,
-    SpeakingSession, UnitProgress, UserWordState, Wordbook,
+    SpeakingSession, UnitOrigin, UnitProgress, UserWordState, Wordbook,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -19,12 +19,22 @@ use uuid::Uuid;
 
 pub use error::{Result, StorageError};
 pub use schema::SCHEMA_VERSION;
-pub use v2::{SeedReport, WordbookProgress, WordbookWord};
+pub use v2::{ImportBackupReport, SeedReport, WordbookProgress, WordbookWord};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupScope {
+    #[default]
+    Full,
+    UserData,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DatabaseExport {
     pub schema_version: u32,
     pub exported_at_ms: i64,
+    #[serde(default)]
+    pub backup_scope: BackupScope,
     pub materials: Vec<Material>,
     pub segments: Vec<Segment>,
     pub items: Vec<Item>,
@@ -584,6 +594,7 @@ impl Storage {
         Ok(DatabaseExport {
             schema_version: SCHEMA_VERSION,
             exported_at_ms,
+            backup_scope: BackupScope::Full,
             materials,
             segments,
             items,
@@ -606,6 +617,341 @@ impl Storage {
     pub fn export_all_json(&self, exported_at_ms: i64) -> Result<String> {
         let export = self.export_all(exported_at_ms)?;
         Ok(serde_json::to_string_pretty(&export)?)
+    }
+
+    /// Exports only personal user-owned records (`BackupScope::UserData`), excluding
+    /// static built-in lexicon/wordbooks/units and machine-local filesystem paths.
+    pub fn export_user_data(&self, exported_at_ms: i64) -> Result<DatabaseExport> {
+        let tx = self.conn.unchecked_transaction()?;
+        let materials = query_materials(&tx)?;
+        let segments = query_all_segments(&tx)?;
+        let items = query_all_items(&tx)?;
+        let cards = query_all_cards(&tx)?;
+        let reviews = query_all_reviews(&tx)?;
+        let mistakes = query_all_mistakes(&tx)?;
+        let speaking_sessions = query_all_speaking_sessions(&tx)?;
+        let mut learner_profile = v2::query_learner_profile(&tx)?;
+        if let Some(ref mut p) = learner_profile {
+            p.external_ecdict_path = None;
+        }
+        let user_word_states = v2::query_all_word_states(&tx)?;
+        let curriculum_units: Vec<CurriculumUnit> = v2::query_all_curriculum_units(&tx)?
+            .into_iter()
+            .filter(|u| u.origin == UnitOrigin::AiGenerated)
+            .collect();
+        let unit_progress = v2::query_all_unit_progress(&tx)?;
+        let dialogue_sessions = v2::query_all_dialogue_sessions(&tx)?;
+        let dialogue_turns = v2::query_all_dialogue_turns(&tx)?;
+        tx.commit()?;
+
+        Ok(DatabaseExport {
+            schema_version: SCHEMA_VERSION,
+            exported_at_ms,
+            backup_scope: BackupScope::UserData,
+            materials,
+            segments,
+            items,
+            cards,
+            reviews,
+            mistakes,
+            speaking_sessions,
+            learner_profile,
+            lexicon_entries: Vec::new(),
+            user_word_states,
+            wordbooks: Vec::new(),
+            wordbook_words: Vec::new(),
+            curriculum_units,
+            unit_progress,
+            dialogue_sessions,
+            dialogue_turns,
+        })
+    }
+
+    pub fn export_user_data_json(&self, exported_at_ms: i64) -> Result<String> {
+        let export = self.export_user_data(exported_at_ms)?;
+        Ok(serde_json::to_string_pretty(&export)?)
+    }
+
+    /// Validates and merges a v1/v2 JSON backup inside a single SQLite transaction.
+    /// Uses `ON CONFLICT DO UPDATE` / `INSERT OR IGNORE` rather than `INSERT OR REPLACE`
+    /// so foreign-key children (`unit_progress`, `dialogue_turns`, `reviews`, etc.) are never cascade-deleted.
+    pub fn import_backup_json(&self, raw_json: &str) -> Result<ImportBackupReport> {
+        let export: DatabaseExport = serde_json::from_str(raw_json)?;
+        if export.schema_version == 0 || export.schema_version > SCHEMA_VERSION {
+            return Err(StorageError::InvalidBackup(format!(
+                "不支持的备份版本 schema_version={}（当前支持 1..={}）",
+                export.schema_version, SCHEMA_VERSION
+            )));
+        }
+
+        let mut report = ImportBackupReport::default();
+        let tx = self.conn.unchecked_transaction()?;
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO materials
+                 (id, title, source_type, source_uri, raw_text, audio_path, duration_ms, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    source_type = excluded.source_type,
+                    source_uri = excluded.source_uri,
+                    raw_text = excluded.raw_text,
+                    audio_path = excluded.audio_path,
+                    duration_ms = excluded.duration_ms,
+                    updated_at = excluded.updated_at",
+            )?;
+            for m in &export.materials {
+                stmt.execute(params![
+                    m.id.to_string(),
+                    m.title,
+                    m.source_type.as_str(),
+                    m.source_uri,
+                    m.raw_text,
+                    m.audio_path,
+                    m.duration_ms,
+                    m.created_at,
+                    m.updated_at,
+                ])?;
+                report.materials += 1;
+            }
+        }
+
+        {
+            let mut exists_mat =
+                tx.prepare("SELECT EXISTS(SELECT 1 FROM materials WHERE id = ?1)")?;
+            let mut idx_owner =
+                tx.prepare("SELECT id FROM segments WHERE material_id = ?1 AND idx = ?2")?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO segments
+                 (id, material_id, idx, start_ms, end_ms, text, translation)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                    start_ms = excluded.start_ms,
+                    end_ms = excluded.end_ms,
+                    text = excluded.text,
+                    translation = excluded.translation",
+            )?;
+            for seg in &export.segments {
+                let mid = seg.material_id.to_string();
+                let sid = seg.id.to_string();
+                let mat_ok: bool = exists_mat.query_row(params![mid], |r| r.get(0))?;
+                if !mat_ok {
+                    continue;
+                }
+                let existing_id: Option<String> = idx_owner
+                    .query_row(params![mid, seg.idx], |r| r.get(0))
+                    .optional()?;
+                if existing_id.as_deref().is_some_and(|id| id != sid) {
+                    continue;
+                }
+                stmt.execute(params![
+                    sid,
+                    mid,
+                    seg.idx,
+                    seg.start_ms,
+                    seg.end_ms,
+                    seg.text,
+                    seg.translation,
+                ])?;
+                report.segments += 1;
+            }
+        }
+
+        {
+            let mut exists_mat =
+                tx.prepare("SELECT EXISTS(SELECT 1 FROM materials WHERE id = ?1)")?;
+            let mut exists_seg =
+                tx.prepare("SELECT EXISTS(SELECT 1 FROM segments WHERE id = ?1)")?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO items
+                 (id, kind, text, translation, note, source_material_id, source_segment_id, tags, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                    kind = excluded.kind,
+                    text = excluded.text,
+                    translation = excluded.translation,
+                    note = excluded.note,
+                    source_material_id = excluded.source_material_id,
+                    source_segment_id = excluded.source_segment_id,
+                    tags = excluded.tags",
+            )?;
+            for it in &export.items {
+                let src_mat = match it.source_material_id {
+                    Some(id) => {
+                        let s = id.to_string();
+                        let ok: bool = exists_mat.query_row(params![s], |r| r.get(0))?;
+                        ok.then_some(s)
+                    }
+                    None => None,
+                };
+                let src_seg = match it.source_segment_id {
+                    Some(id) => {
+                        let s = id.to_string();
+                        let ok: bool = exists_seg.query_row(params![s], |r| r.get(0))?;
+                        ok.then_some(s)
+                    }
+                    None => None,
+                };
+                stmt.execute(params![
+                    it.id.to_string(),
+                    it.kind.as_str(),
+                    it.text,
+                    it.translation,
+                    it.note,
+                    src_mat,
+                    src_seg,
+                    it.tags,
+                    it.created_at,
+                ])?;
+                report.items += 1;
+            }
+        }
+
+        {
+            let mut exists_item =
+                tx.prepare("SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)")?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO cards
+                 (id, item_id, card_type, front, back, due, stability, difficulty, reps, lapses, last_review, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                    card_type = excluded.card_type,
+                    front = excluded.front,
+                    back = excluded.back,
+                    due = excluded.due,
+                    stability = excluded.stability,
+                    difficulty = excluded.difficulty,
+                    reps = excluded.reps,
+                    lapses = excluded.lapses,
+                    last_review = excluded.last_review",
+            )?;
+            for c in &export.cards {
+                let iid = c.item_id.to_string();
+                let item_ok: bool = exists_item.query_row(params![iid], |r| r.get(0))?;
+                if !item_ok {
+                    continue;
+                }
+                stmt.execute(params![
+                    c.id.to_string(),
+                    iid,
+                    c.card_type.as_str(),
+                    c.front,
+                    c.back,
+                    c.due,
+                    c.stability,
+                    c.difficulty,
+                    c.reps,
+                    c.lapses,
+                    c.last_review,
+                    c.created_at,
+                ])?;
+                report.cards += 1;
+            }
+        }
+
+        {
+            let mut exists_card =
+                tx.prepare("SELECT EXISTS(SELECT 1 FROM cards WHERE id = ?1)")?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO reviews (id, card_id, rating, reviewed_at, elapsed_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                    rating = excluded.rating,
+                    reviewed_at = excluded.reviewed_at,
+                    elapsed_ms = excluded.elapsed_ms",
+            )?;
+            for r in &export.reviews {
+                let cid = r.card_id.to_string();
+                let card_ok: bool = exists_card.query_row(params![cid], |row| row.get(0))?;
+                if !card_ok {
+                    continue;
+                }
+                stmt.execute(params![
+                    r.id.to_string(),
+                    cid,
+                    r.rating.as_i32(),
+                    r.reviewed_at,
+                    r.elapsed_ms,
+                ])?;
+                report.reviews += 1;
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO mistakes
+                 (id, original, corrected, error_type, source, material_id, created_at, resolved)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                    original = excluded.original,
+                    corrected = excluded.corrected,
+                    error_type = excluded.error_type,
+                    source = excluded.source,
+                    material_id = excluded.material_id,
+                    resolved = excluded.resolved",
+            )?;
+            for m in &export.mistakes {
+                stmt.execute(params![
+                    m.id.to_string(),
+                    m.original,
+                    m.corrected,
+                    m.error_type,
+                    m.source.map(|s| s.as_str().to_owned()),
+                    m.material_id.map(|u| u.to_string()),
+                    m.created_at,
+                    i32::from(m.resolved),
+                ])?;
+                report.mistakes += 1;
+            }
+        }
+
+        {
+            let mut exists_item =
+                tx.prepare("SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)")?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO speaking_sessions
+                 (id, item_id, audio_path, transcript, feedback_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                    audio_path = excluded.audio_path,
+                    transcript = excluded.transcript,
+                    feedback_json = excluded.feedback_json",
+            )?;
+            for s in &export.speaking_sessions {
+                let iid = s.item_id.to_string();
+                let item_ok: bool = exists_item.query_row(params![iid], |r| r.get(0))?;
+                if !item_ok {
+                    continue;
+                }
+                stmt.execute(params![
+                    s.id.to_string(),
+                    iid,
+                    s.audio_path,
+                    s.transcript,
+                    s.feedback_json,
+                    s.created_at,
+                ])?;
+                report.speaking_sessions += 1;
+            }
+        }
+
+        v2::upsert_v2_backup_rows(
+            &tx,
+            export.learner_profile.as_ref(),
+            &export.lexicon_entries,
+            &export.user_word_states,
+            &export.wordbooks,
+            &export.wordbook_words,
+            &export.curriculum_units,
+            &export.unit_progress,
+            &export.dialogue_sessions,
+            &export.dialogue_turns,
+            &mut report,
+        )?;
+
+        tx.commit()?;
+        Ok(report)
     }
 }
 

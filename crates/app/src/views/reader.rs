@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::events::ErrorScope;
 use crate::state::AppState;
 use crate::views::common::{elevated_card, elevated_card_pad, empty_block, page};
-use crate::views::right_panel;
+use crate::views::{right_panel, word_lookup};
 
 pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
@@ -35,6 +35,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         if let Ok(id) = Uuid::parse_str(val) {
                             st.active_material_id = Some(id);
                             st.selection_popover_open = false;
+                            st.reader_lookup_popover = None;
                         }
                     })
                     .build(ui),
@@ -157,6 +158,14 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 row()
                     .gap(8.0)
                     .child(
+                        Button::new("离线查词")
+                            .key("sel-offline-lookup")
+                            .size(ComponentSize::Small)
+                            .icon(&icons::SEARCH)
+                            .on_press(|st: &mut AppState| st.lookup_selected_text_offline())
+                            .build(ui),
+                    )
+                    .child(
                         Button::new("加入词句库")
                             .key("sel-add-vocab")
                             .size(ComponentSize::Small)
@@ -200,7 +209,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 .build(ui),
             action_bar_content,
         )
-        .width(320.0)
+        .width(400.0)
         .placement(Placement::Bottom)
         .open(s.selection_popover_open && !s.selected_text.is_empty())
         .on_open_change::<AppState>(|st, open, _| st.selection_popover_open = open)
@@ -327,6 +336,11 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         .children(import_card)
         .children(error_banner)
         .children(right_panel::render_ai_explain_card(s, ui))
+        .children(
+            s.reader_lookup_popover
+                .as_ref()
+                .map(|lp| word_lookup::render_offline_lookup_card(s, ui, lp)),
+        )
         .child(content);
 
     page(ui, None, "材料库", subtitle, extra, body)

@@ -10,7 +10,7 @@ use english_core::{
     LearnerProfile, LexiconEntry, Material, Mistake, Review, Segment, SpeakingSession, StudyStats,
     UnitProgress, UserWordState, Wordbook,
 };
-use english_storage::WordbookProgress;
+use english_storage::{ImportBackupReport, WordbookProgress};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -141,6 +141,7 @@ pub enum AppEvent {
     },
     MistakeResolved(Uuid),
     DataExported(PathBuf),
+    BackupImported(ImportBackupReport),
 
     // v2 events
     ProfileSaved {
@@ -158,6 +159,12 @@ pub enum AppEvent {
         lemma: String,
         created_new: bool,
         word_state: UserWordState,
+    },
+    UnitKeyVocabEnrolled {
+        unit_title: String,
+        created_count: usize,
+        existing_count: usize,
+        word_states: Vec<UserWordState>,
     },
     LexiconLookupReady {
         surface: String,

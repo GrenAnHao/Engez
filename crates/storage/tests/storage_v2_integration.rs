@@ -587,3 +587,374 @@ fn builtin_units_have_rich_depth_and_in_place_upgrade_preserves_progress() {
     assert_eq!(prog.stage, UnitStage::Completed);
     assert_eq!(prog.best_score, Some(88));
 }
+
+#[test]
+fn backup_json_round_trip_restores_all_user_tables_into_fresh_db() {
+    use english_core::{
+        Card, CardType, DialogueMode, DialogueRole, DialogueSession, DialogueTurn, Item, ItemKind,
+        Material, MaterialSourceType, Mistake, MistakeSource, Rating, Review, Segment,
+        SpeakingSession, UnitOrigin, UnitPayload,
+    };
+    use uuid::Uuid;
+
+    let (_src_dir, src) = setup_seeded();
+    let builtin_units = src.list_curriculum_units(None, None).unwrap();
+    let builtin_unit = builtin_units[0].clone();
+    let builtin_lexicon_count = src.count_lexicon_entries().unwrap();
+
+    // Profile
+    let mut profile = LearnerProfile::default();
+    profile.cefr_level = CefrLevel::B1;
+    profile.daily_minutes = 35;
+    profile.daily_new_words = 22;
+    profile.onboarding_completed = true;
+    profile.updated_at = 5_000;
+    src.upsert_learner_profile(&profile).unwrap();
+
+    // Material + Segment + Item + Card + Review + Mistake + SpeakingSession
+    let mat_id = Uuid::new_v4();
+    let seg_id = Uuid::new_v4();
+    let item_id = Uuid::new_v4();
+    let card_id = Uuid::new_v4();
+    let review_id = Uuid::new_v4();
+    let mistake_id = Uuid::new_v4();
+    let speaking_id = Uuid::new_v4();
+    src.insert_material(&Material {
+        id: mat_id,
+        title: "Roundtrip Article".to_owned(),
+        source_type: MaterialSourceType::Article,
+        source_uri: None,
+        raw_text: Some("Good morning, this is a backup roundtrip test.".to_owned()),
+        audio_path: None,
+        duration_ms: None,
+        created_at: 1_000,
+        updated_at: 1_000,
+    })
+    .unwrap();
+    src.replace_segments(
+        mat_id,
+        &[Segment {
+            id: seg_id,
+            material_id: mat_id,
+            idx: 0,
+            start_ms: 0,
+            end_ms: 2_000,
+            text: "Good morning.".to_owned(),
+            translation: Some("早上好。".to_owned()),
+        }],
+    )
+    .unwrap();
+    src.insert_item(&Item {
+        id: item_id,
+        kind: ItemKind::Sentence,
+        text: "Good morning.".to_owned(),
+        translation: Some("早上好。".to_owned()),
+        note: Some("note".to_owned()),
+        source_material_id: Some(mat_id),
+        source_segment_id: Some(seg_id),
+        tags: Some("backup".to_owned()),
+        created_at: 1_100,
+    })
+    .unwrap();
+    src.insert_card(&Card {
+        id: card_id,
+        item_id,
+        card_type: CardType::Sentence,
+        front: "早上好。".to_owned(),
+        back: "Good morning.".to_owned(),
+        due: 9_000,
+        stability: 2.5,
+        difficulty: 4.0,
+        reps: 1,
+        lapses: 0,
+        last_review: Some(1_200),
+        created_at: 1_100,
+    })
+    .unwrap();
+    src.insert_review(&Review {
+        id: review_id,
+        card_id,
+        rating: Rating::Good,
+        reviewed_at: 1_200,
+        elapsed_ms: Some(1_500),
+    })
+    .unwrap();
+    src.insert_mistake(&Mistake {
+        id: mistake_id,
+        original: "I go yesterday".to_owned(),
+        corrected: "I went yesterday".to_owned(),
+        error_type: Some("tense".to_owned()),
+        source: Some(MistakeSource::Speaking),
+        material_id: Some(mat_id),
+        created_at: 1_300,
+        resolved: false,
+    })
+    .unwrap();
+    src.insert_speaking_session(&SpeakingSession {
+        id: speaking_id,
+        item_id,
+        audio_path: "audio/test.wav".to_owned(),
+        transcript: Some("Good morning.".to_owned()),
+        feedback_json: Some("{}".to_owned()),
+        created_at: 1_400,
+    })
+    .unwrap();
+
+    // Word state + AI unit + progress on both builtin & AI units
+    src.upsert_word_state(&UserWordState {
+        lemma: "coffee".to_owned(),
+        surface_sample: Some("coffees".to_owned()),
+        state: WordFamiliarity::Known,
+        seen_count: 5,
+        lookup_count: 2,
+        updated_at: 2_000,
+    })
+    .unwrap();
+    let ai_unit = CurriculumUnit {
+        id: "ai-backup-unit".to_owned(),
+        slug: "ai-backup-unit".to_owned(),
+        title: "AI 备份测试课".to_owned(),
+        cefr: CefrLevel::B1,
+        goal_tag: "daily".to_owned(),
+        ord: 99,
+        est_minutes: 10,
+        origin: UnitOrigin::AiGenerated,
+        summary: "backup test".to_owned(),
+        payload: UnitPayload {
+            lines: Vec::new(),
+            key_vocab: Vec::new(),
+            exercises: Vec::new(),
+            speaking_prompts: Vec::new(),
+        },
+        created_at: 2_100,
+    };
+    src.insert_curriculum_unit(&ai_unit).unwrap();
+    src.upsert_unit_progress(&UnitProgress {
+        unit_id: builtin_unit.id.clone(),
+        stage: UnitStage::Completed,
+        best_score: Some(92),
+        last_step_idx: 5,
+        completed_at: Some(2_200),
+        updated_at: 2_200,
+    })
+    .unwrap();
+    src.upsert_unit_progress(&UnitProgress {
+        unit_id: ai_unit.id.clone(),
+        stage: UnitStage::InProgress,
+        best_score: Some(70),
+        last_step_idx: 2,
+        completed_at: None,
+        updated_at: 2_300,
+    })
+    .unwrap();
+
+    // Dialogue session & turn
+    let dlg_id = Uuid::new_v4();
+    let turn_id = Uuid::new_v4();
+    src.insert_dialogue_session(&DialogueSession {
+        id: dlg_id,
+        scenario_id: "cafe".to_owned(),
+        scenario_title: "Cafe".to_owned(),
+        cefr: CefrLevel::A1,
+        mode: DialogueMode::OfflineShadow,
+        created_at: 3_000,
+        updated_at: 3_100,
+    })
+    .unwrap();
+    src.insert_dialogue_turn(&DialogueTurn {
+        id: turn_id,
+        session_id: dlg_id,
+        turn_idx: 0,
+        role: DialogueRole::User,
+        text: "A latte please.".to_owned(),
+        translation: Some("请给我一杯拿铁。".to_owned()),
+        natural_rewrite: None,
+        issues_json: None,
+        hints_json: None,
+        audio_path: None,
+        created_at: 3_050,
+    })
+    .unwrap();
+
+    let json = src.export_all_json(9_999).unwrap();
+
+    // Restore into a fresh seeded DB
+    let (_dst_dir, dst) = setup_seeded();
+    let report = dst.import_backup_json(&json).unwrap();
+    assert!(report.profile_restored);
+    assert_eq!(report.materials, 1);
+    assert_eq!(report.segments, 1);
+    assert_eq!(report.items, 1);
+    assert_eq!(report.cards, 1);
+    assert_eq!(report.reviews, 1);
+    assert_eq!(report.mistakes, 1);
+    assert_eq!(report.speaking_sessions, 1);
+    assert_eq!(report.word_states, 1);
+    assert_eq!(report.ai_units, 1);
+    assert_eq!(report.unit_progress, 2);
+    assert_eq!(report.dialogue_sessions, 1);
+    assert_eq!(report.dialogue_turns, 1);
+
+    assert_eq!(dst.count_lexicon_entries().unwrap(), builtin_lexicon_count);
+    assert_eq!(dst.list_curriculum_units(None, None).unwrap().len(), 16);
+    assert_eq!(dst.get_learner_profile().unwrap().unwrap().cefr_level, CefrLevel::B1);
+    assert_eq!(dst.get_unit_progress(&builtin_unit.id).unwrap().unwrap().best_score, Some(92));
+    assert_eq!(dst.get_unit_progress(&ai_unit.id).unwrap().unwrap().best_score, Some(70));
+    assert_eq!(dst.dialogue_turns(dlg_id).unwrap().len(), 1);
+    assert_eq!(dst.list_all_reviews().unwrap().len(), 1);
+
+    // Idempotent second import must not wipe child rows via cascade deletes
+    let report2 = dst.import_backup_json(&json).unwrap();
+    assert_eq!(report2.cards, 1);
+    assert_eq!(dst.get_unit_progress(&builtin_unit.id).unwrap().unwrap().best_score, Some(92));
+    assert_eq!(dst.get_unit_progress(&ai_unit.id).unwrap().unwrap().best_score, Some(70));
+    assert_eq!(dst.dialogue_turns(dlg_id).unwrap().len(), 1);
+    assert_eq!(dst.list_all_reviews().unwrap().len(), 1);
+}
+
+#[test]
+fn backup_json_import_rejects_invalid_and_future_schema_atomically() {
+    let (_dir, storage) = setup_seeded();
+    let mut profile = LearnerProfile::default();
+    profile.cefr_level = CefrLevel::B2;
+    profile.updated_at = 1_000;
+    storage.upsert_learner_profile(&profile).unwrap();
+
+    assert!(storage.import_backup_json("{not valid json").is_err());
+
+    let future = r#"{"schema_version":999,"exported_at_ms":1,"materials":[],"segments":[],"items":[],"cards":[],"reviews":[],"mistakes":[],"speaking_sessions":[]}"#;
+    assert!(matches!(
+        storage.import_backup_json(future),
+        Err(StorageError::InvalidBackup(_))
+    ));
+
+    assert_eq!(
+        storage.get_learner_profile().unwrap().unwrap().cefr_level,
+        CefrLevel::B2
+    );
+}
+
+#[test]
+fn export_user_data_excludes_builtin_assets_and_local_paths_and_restores_cleanly() {
+    use english_core::{
+        Card, CardType, Item, ItemKind, Material, MaterialSourceType, UnitOrigin, UnitPayload,
+    };
+    use english_storage::{BackupScope, DatabaseExport};
+    use uuid::Uuid;
+
+    let (_src_dir, src) = setup_seeded();
+    let builtin_lex_count = src.count_lexicon_entries().unwrap();
+    let builtin_unit_count = src.list_curriculum_units(None, None).unwrap().len();
+    assert!(builtin_lex_count > 300);
+    assert_eq!(builtin_unit_count, 15);
+
+    let mut profile = LearnerProfile::default();
+    profile.cefr_level = CefrLevel::B1;
+    profile.external_ecdict_path = Some("C:/Users/private/ecdict.sqlite".to_owned());
+    profile.onboarding_completed = true;
+    profile.updated_at = 5_000;
+    src.upsert_learner_profile(&profile).unwrap();
+
+    let mat_id = Uuid::new_v4();
+    let item_id = Uuid::new_v4();
+    let card_id = Uuid::new_v4();
+    src.insert_material(&Material {
+        id: mat_id,
+        title: "Personal Note".to_owned(),
+        source_type: MaterialSourceType::Article,
+        source_uri: None,
+        raw_text: Some("My own English sentence.".to_owned()),
+        audio_path: None,
+        duration_ms: None,
+        created_at: 1_000,
+        updated_at: 1_000,
+    })
+    .unwrap();
+    src.insert_item(&Item {
+        id: item_id,
+        kind: ItemKind::Word,
+        text: "clarity".to_owned(),
+        translation: Some("清晰".to_owned()),
+        note: None,
+        source_material_id: Some(mat_id),
+        source_segment_id: None,
+        tags: None,
+        created_at: 1_000,
+    })
+    .unwrap();
+    src.insert_card(&Card {
+        id: card_id,
+        item_id,
+        card_type: CardType::Word,
+        front: "clarity".to_owned(),
+        back: "清晰".to_owned(),
+        due: 9_000,
+        stability: 1.0,
+        difficulty: 5.0,
+        reps: 1,
+        lapses: 0,
+        last_review: Some(1_100),
+        created_at: 1_000,
+    })
+    .unwrap();
+    src.upsert_word_state(&UserWordState {
+        lemma: "clarity".to_owned(),
+        surface_sample: Some("clarity".to_owned()),
+        state: WordFamiliarity::Learning,
+        seen_count: 2,
+        lookup_count: 1,
+        updated_at: 1_200,
+    })
+    .unwrap();
+    src.insert_curriculum_unit(&CurriculumUnit {
+        id: "ai-personal-unit".to_owned(),
+        slug: "ai-personal-unit".to_owned(),
+        title: "Personal AI Lesson".to_owned(),
+        cefr: CefrLevel::B1,
+        goal_tag: "work".to_owned(),
+        ord: 20,
+        est_minutes: 10,
+        origin: UnitOrigin::AiGenerated,
+        summary: "custom".to_owned(),
+        payload: UnitPayload {
+            lines: Vec::new(),
+            key_vocab: Vec::new(),
+            exercises: Vec::new(),
+            speaking_prompts: Vec::new(),
+        },
+        created_at: 1_300,
+    })
+    .unwrap();
+
+    let json = src.export_user_data_json(2_000).unwrap();
+    assert!(!json.contains("C:/Users/private/ecdict.sqlite"));
+    let parsed: DatabaseExport = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.backup_scope, BackupScope::UserData);
+    assert!(parsed.lexicon_entries.is_empty());
+    assert!(parsed.wordbooks.is_empty());
+    assert!(parsed.wordbook_words.is_empty());
+    assert_eq!(parsed.curriculum_units.len(), 1);
+    assert_eq!(parsed.curriculum_units[0].origin, UnitOrigin::AiGenerated);
+    assert_eq!(parsed.cards.len(), 1);
+    assert_eq!(parsed.user_word_states.len(), 1);
+
+    // Restoring into another machine's DB preserves its own local external_ecdict_path & builtins.
+    let (_dst_dir, dst) = setup_seeded();
+    let mut dst_profile = LearnerProfile::default();
+    dst_profile.external_ecdict_path = Some("/local/machine/ecdict.sqlite".to_owned());
+    dst_profile.updated_at = 1_000;
+    dst.upsert_learner_profile(&dst_profile).unwrap();
+
+    let report = dst.import_backup_json(&json).unwrap();
+    assert_eq!(report.cards, 1);
+    assert_eq!(report.word_states, 1);
+    assert_eq!(report.ai_units, 1);
+    assert_eq!(dst.count_lexicon_entries().unwrap(), builtin_lex_count);
+    assert_eq!(dst.list_curriculum_units(None, None).unwrap().len(), builtin_unit_count + 1);
+    let merged_profile = dst.get_learner_profile().unwrap().unwrap();
+    assert_eq!(merged_profile.cefr_level, CefrLevel::B1);
+    assert_eq!(
+        merged_profile.external_ecdict_path.as_deref(),
+        Some("/local/machine/ecdict.sqlite")
+    );
+}

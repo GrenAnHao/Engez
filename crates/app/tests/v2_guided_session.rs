@@ -1045,3 +1045,63 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
         Some(&GuidedStep::UnitDrill)
     );
 }
+
+#[test]
+fn batch_enroll_unit_key_vocab_deduplicates_and_renders_in_guided_and_reader() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    let mut state = AppState::new_with_paths(
+        paths,
+        AiConfig::default(),
+        Rc::new(antd_rune::NoopHost),
+    );
+    state.speaking_seed_attempted = true;
+    state.refresh_all();
+    wait_for_events(&mut state, 1);
+
+    let unit = state
+        .curriculum_units
+        .iter()
+        .find(|u| u.slug == "a1-first-cafe")
+        .unwrap()
+        .clone();
+    let expected_count = unit.payload.key_vocab.len();
+    assert!(expected_count >= 5);
+
+    // First batch enroll creates all key_vocab cards.
+    state.add_unit_key_vocab_to_review(&unit);
+    wait_for_events(&mut state, 2); // UnitKeyVocabEnrolled + CardsAndStatsRefreshed
+    assert_eq!(state.cards.len(), expected_count);
+
+    // Second batch enroll creates 0 duplicate cards.
+    state.add_unit_key_vocab_to_review(&unit);
+    wait_for_events(&mut state, 2);
+    assert_eq!(state.cards.len(), expected_count);
+    assert!(state.messages.items.iter().any(|m| {
+        m.key.as_deref() == Some("unit-vocab-batch")
+            && m.content.contains(&format!("{expected_count} 个核心词组均已在复习队列中"))
+    }));
+
+    // Render smoke test for Guided Step 3 & Graded Reader batch buttons.
+    let theme = state.theme();
+    let ui = UiCtx::new(
+        theme,
+        state.locale.clone(),
+        state.store.clone(),
+        Rc::clone(&state.host),
+    );
+    state.start_guided_session(&unit.id);
+    while state
+        .guided
+        .as_ref()
+        .and_then(|g| g.session.current_step())
+        != Some(&GuidedStep::UnitVocab)
+    {
+        state.guided_next_step();
+    }
+    let _ = build_shell(&state, &ui);
+
+    state.graded_reader_unit_id = Some(unit.id);
+    state.open_practice(english_app::PracticeTab::GradedReader);
+    let _ = build_shell(&state, &ui);
+}

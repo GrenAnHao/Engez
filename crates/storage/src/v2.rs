@@ -42,6 +42,77 @@ pub struct WordbookProgress {
     pub remaining: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ImportBackupReport {
+    pub materials: usize,
+    pub segments: usize,
+    pub items: usize,
+    pub cards: usize,
+    pub reviews: usize,
+    pub mistakes: usize,
+    pub speaking_sessions: usize,
+    pub word_states: usize,
+    pub unit_progress: usize,
+    pub dialogue_sessions: usize,
+    pub dialogue_turns: usize,
+    pub ai_units: usize,
+    pub profile_restored: bool,
+}
+
+impl ImportBackupReport {
+    pub fn total_records(&self) -> usize {
+        self.materials
+            + self.segments
+            + self.items
+            + self.cards
+            + self.reviews
+            + self.mistakes
+            + self.speaking_sessions
+            + self.word_states
+            + self.unit_progress
+            + self.dialogue_sessions
+            + self.dialogue_turns
+            + self.ai_units
+            + usize::from(self.profile_restored)
+    }
+
+    pub fn summary_zh(&self) -> String {
+        let mut parts = Vec::new();
+        if self.cards > 0 {
+            parts.push(format!("{} 张卡片", self.cards));
+        }
+        if self.reviews > 0 {
+            parts.push(format!("{} 条复习记录", self.reviews));
+        }
+        if self.word_states > 0 {
+            parts.push(format!("{} 个词态", self.word_states));
+        }
+        if self.unit_progress > 0 {
+            parts.push(format!("{} 课进度", self.unit_progress));
+        }
+        if self.ai_units > 0 {
+            parts.push(format!("{} 节定制课", self.ai_units));
+        }
+        if self.materials > 0 {
+            parts.push(format!("{} 份材料", self.materials));
+        }
+        if self.mistakes > 0 {
+            parts.push(format!("{} 条错题", self.mistakes));
+        }
+        if self.dialogue_sessions > 0 {
+            parts.push(format!("{} 段情景对话", self.dialogue_sessions));
+        }
+        if self.profile_restored {
+            parts.push("学习画像已恢复".to_owned());
+        }
+        if parts.is_empty() {
+            "未包含可恢复的新记录".to_owned()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
 impl Storage {
     /// Idempotently seeds bundled offline lexicon, wordbooks, curriculum units, and validates
     /// bundled roleplay scenarios. Never overwrites existing user progress or profile rows.
@@ -1244,4 +1315,308 @@ fn parse_dialogue_turn(r: DialogueTurnRaw) -> Result<DialogueTurn> {
         audio_path: r.9,
         created_at: r.10,
     })
+}
+
+pub(crate) fn upsert_v2_backup_rows(
+    conn: &Connection,
+    profile: Option<&LearnerProfile>,
+    lexicon_entries: &[LexiconEntry],
+    user_word_states: &[UserWordState],
+    wordbooks: &[Wordbook],
+    wordbook_words: &[WordbookWord],
+    curriculum_units: &[CurriculumUnit],
+    unit_progress: &[UnitProgress],
+    dialogue_sessions: &[DialogueSession],
+    dialogue_turns: &[DialogueTurn],
+    report: &mut ImportBackupReport,
+) -> Result<()> {
+    if let Some(p) = profile {
+        let goals_json = serde_json::to_string(&p.goals)?;
+        conn.execute(
+            "INSERT INTO learner_profile (
+                id, goals_json, cefr_level, daily_minutes, active_wordbook_id, daily_new_words,
+                placement_vocab_est, onboarding_completed, tts_mode, tts_voice, tts_rate,
+                external_ecdict_path, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                goals_json = excluded.goals_json,
+                cefr_level = excluded.cefr_level,
+                daily_minutes = excluded.daily_minutes,
+                active_wordbook_id = excluded.active_wordbook_id,
+                daily_new_words = excluded.daily_new_words,
+                placement_vocab_est = excluded.placement_vocab_est,
+                onboarding_completed = excluded.onboarding_completed,
+                tts_mode = excluded.tts_mode,
+                tts_voice = excluded.tts_voice,
+                tts_rate = excluded.tts_rate,
+                external_ecdict_path = COALESCE(excluded.external_ecdict_path, learner_profile.external_ecdict_path),
+                updated_at = excluded.updated_at",
+            params![
+                goals_json,
+                p.cefr_level.as_str(),
+                p.daily_minutes,
+                p.active_wordbook_id,
+                p.daily_new_words,
+                p.placement_vocab_est,
+                i32::from(p.onboarding_completed),
+                p.tts_mode.as_str(),
+                p.tts_voice,
+                p.tts_rate,
+                p.external_ecdict_path,
+                p.updated_at,
+            ],
+        )?;
+        report.profile_restored = true;
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "INSERT OR IGNORE INTO lexicon_entries
+             (lemma, phonetic, pos, zh_meaning, en_brief, cefr, freq_rank, example_en, example_zh)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        for entry in lexicon_entries {
+            stmt.execute(params![
+                entry.lemma.to_ascii_lowercase(),
+                entry.phonetic,
+                entry.pos,
+                entry.zh_meaning,
+                entry.en_brief,
+                entry.cefr.map(|c| c.as_str()),
+                entry.freq_rank,
+                entry.example_en,
+                entry.example_zh,
+            ])?;
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "INSERT INTO user_word_states
+             (lemma, surface_sample, state, seen_count, lookup_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(lemma) DO UPDATE SET
+                surface_sample = COALESCE(excluded.surface_sample, user_word_states.surface_sample),
+                state = excluded.state,
+                seen_count = MAX(user_word_states.seen_count, excluded.seen_count),
+                lookup_count = MAX(user_word_states.lookup_count, excluded.lookup_count),
+                updated_at = MAX(user_word_states.updated_at, excluded.updated_at)",
+        )?;
+        for ws in user_word_states {
+            stmt.execute(params![
+                ws.lemma.to_ascii_lowercase(),
+                ws.surface_sample,
+                ws.state.as_str(),
+                ws.seen_count,
+                ws.lookup_count,
+                ws.updated_at,
+            ])?;
+            report.word_states += 1;
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "INSERT OR IGNORE INTO wordbooks
+             (id, slug, title, description, cefr_range, goal_tag, word_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for wb in wordbooks {
+            stmt.execute(params![
+                wb.id,
+                wb.slug,
+                wb.title,
+                wb.description,
+                wb.cefr_range,
+                wb.goal_tag,
+                wb.word_count,
+            ])?;
+        }
+    }
+
+    {
+        let mut exists_wb = conn.prepare("SELECT EXISTS(SELECT 1 FROM wordbooks WHERE id = ?1)")?;
+        let mut stmt = conn.prepare(
+            "INSERT OR IGNORE INTO wordbook_words (wordbook_id, lemma, ord)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for ww in wordbook_words {
+            let wb_ok: bool = exists_wb.query_row(params![ww.wordbook_id], |r| r.get(0))?;
+            if wb_ok {
+                stmt.execute(params![
+                    ww.wordbook_id,
+                    ww.lemma.to_ascii_lowercase(),
+                    ww.ord,
+                ])?;
+            }
+        }
+    }
+
+    {
+        let mut insert_builtin = conn.prepare(
+            "INSERT OR IGNORE INTO curriculum_units
+             (id, slug, title, cefr, goal_tag, ord, est_minutes, origin, summary, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?;
+        let mut slug_owner = conn.prepare("SELECT id FROM curriculum_units WHERE slug = ?1")?;
+        let mut upsert_ai = conn.prepare(
+            "INSERT INTO curriculum_units
+             (id, slug, title, cefr, goal_tag, ord, est_minutes, origin, summary, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                cefr = excluded.cefr,
+                goal_tag = excluded.goal_tag,
+                ord = excluded.ord,
+                est_minutes = excluded.est_minutes,
+                summary = excluded.summary,
+                payload_json = excluded.payload_json",
+        )?;
+        for u in curriculum_units {
+            let payload_json = serde_json::to_string(&u.payload)?;
+            if u.origin == UnitOrigin::Builtin {
+                insert_builtin.execute(params![
+                    u.id,
+                    u.slug,
+                    u.title,
+                    u.cefr.as_str(),
+                    u.goal_tag,
+                    u.ord,
+                    u.est_minutes,
+                    u.origin.as_str(),
+                    u.summary,
+                    payload_json,
+                    u.created_at,
+                ])?;
+            } else {
+                let existing_id: Option<String> = slug_owner
+                    .query_row(params![u.slug], |r| r.get(0))
+                    .optional()?;
+                if existing_id.as_deref().is_some_and(|id| id != u.id) {
+                    continue;
+                }
+                upsert_ai.execute(params![
+                    u.id,
+                    u.slug,
+                    u.title,
+                    u.cefr.as_str(),
+                    u.goal_tag,
+                    u.ord,
+                    u.est_minutes,
+                    u.origin.as_str(),
+                    u.summary,
+                    payload_json,
+                    u.created_at,
+                ])?;
+                report.ai_units += 1;
+            }
+        }
+    }
+
+    {
+        let mut exists_unit =
+            conn.prepare("SELECT EXISTS(SELECT 1 FROM curriculum_units WHERE id = ?1)")?;
+        let mut stmt = conn.prepare(
+            "INSERT INTO unit_progress
+             (unit_id, stage, best_score, last_step_idx, completed_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(unit_id) DO UPDATE SET
+                stage = excluded.stage,
+                best_score = excluded.best_score,
+                last_step_idx = excluded.last_step_idx,
+                completed_at = excluded.completed_at,
+                updated_at = excluded.updated_at",
+        )?;
+        for p in unit_progress {
+            let unit_ok: bool = exists_unit.query_row(params![p.unit_id], |r| r.get(0))?;
+            if unit_ok {
+                stmt.execute(params![
+                    p.unit_id,
+                    p.stage.as_str(),
+                    p.best_score,
+                    p.last_step_idx,
+                    p.completed_at,
+                    p.updated_at,
+                ])?;
+                report.unit_progress += 1;
+            }
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "INSERT INTO dialogue_sessions
+             (id, scenario_id, scenario_title, cefr, mode, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                scenario_id = excluded.scenario_id,
+                scenario_title = excluded.scenario_title,
+                cefr = excluded.cefr,
+                mode = excluded.mode,
+                updated_at = excluded.updated_at",
+        )?;
+        for s in dialogue_sessions {
+            stmt.execute(params![
+                s.id.to_string(),
+                s.scenario_id,
+                s.scenario_title,
+                s.cefr.as_str(),
+                s.mode.as_str(),
+                s.created_at,
+                s.updated_at,
+            ])?;
+            report.dialogue_sessions += 1;
+        }
+    }
+
+    {
+        let mut exists_session =
+            conn.prepare("SELECT EXISTS(SELECT 1 FROM dialogue_sessions WHERE id = ?1)")?;
+        let mut idx_owner = conn.prepare(
+            "SELECT id FROM dialogue_turns WHERE session_id = ?1 AND turn_idx = ?2",
+        )?;
+        let mut stmt = conn.prepare(
+            "INSERT INTO dialogue_turns
+             (id, session_id, turn_idx, role, text, translation, natural_rewrite, issues_json, hints_json, audio_path, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                role = excluded.role,
+                text = excluded.text,
+                translation = excluded.translation,
+                natural_rewrite = excluded.natural_rewrite,
+                issues_json = excluded.issues_json,
+                hints_json = excluded.hints_json,
+                audio_path = excluded.audio_path",
+        )?;
+        for t in dialogue_turns {
+            let sid = t.session_id.to_string();
+            let tid = t.id.to_string();
+            let session_ok: bool = exists_session.query_row(params![sid], |r| r.get(0))?;
+            if !session_ok {
+                continue;
+            }
+            let existing_id: Option<String> = idx_owner
+                .query_row(params![sid, t.turn_idx], |r| r.get(0))
+                .optional()?;
+            if existing_id.as_deref().is_some_and(|id| id != tid) {
+                continue;
+            }
+            stmt.execute(params![
+                tid,
+                sid,
+                t.turn_idx,
+                t.role.as_str(),
+                t.text,
+                t.translation,
+                t.natural_rewrite,
+                t.issues_json,
+                t.hints_json,
+                t.audio_path,
+                t.created_at,
+            ])?;
+            report.dialogue_turns += 1;
+        }
+    }
+
+    Ok(())
 }

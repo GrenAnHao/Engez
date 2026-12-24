@@ -1,6 +1,6 @@
 use antd_rune::icons;
 use antd_rune::prelude::*;
-use rune::{El, col, row, text};
+use rune::{El, col, el, row, text};
 
 use crate::state::AppState;
 use crate::views::common::{elevated_card_pad, empty_block, page};
@@ -68,7 +68,21 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                 .text_btn()
                                 .on_press(|st: &mut AppState| st.stop_all_audio())
                                 .build(ui),
-                        ),
+                        )
+                        .children(active_unit.filter(|u| !u.payload.key_vocab.is_empty()).map(
+                            |u| {
+                                let unit_clone = u.clone();
+                                let count = u.payload.key_vocab.len();
+                                Button::new(format!("核心词组全入复习 ({count})"))
+                                    .key("gr-vocab-add-all")
+                                    .size(ComponentSize::Small)
+                                    .icon(&icons::PLUS)
+                                    .on_press(move |st: &mut AppState| {
+                                        st.add_unit_key_vocab_to_review(&unit_clone);
+                                    })
+                                    .build(ui)
+                            },
+                        )),
                 )
                 .child(
                     row()
@@ -114,12 +128,16 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     .center_y()
                     .gap(12.0)
                     .child(
-                        text(&unit.summary)
-                            .font(theme.font_sm())
-                            .color(theme.color_text_secondary),
+                        el().grow(1.0).min_w(0.0).child(
+                            text(&unit.summary)
+                                .font(theme.font_sm())
+                                .color(theme.color_text_secondary)
+                                .wrap(),
+                        ),
                     )
                     .child(
                         row()
+                            .shrink_by(0.0)
                             .gap(6.0)
                             .center_y()
                             .child(Tag::new("蓝=陌生").color(TagColor::Processing).build(ui))

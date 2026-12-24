@@ -7,7 +7,7 @@ use rune::{Cursor, El, TextStyle, col, el, row, text};
 
 use crate::state::{AppState, GrowthTab, NavRoute};
 use crate::state_v2::WordLookupState;
-use crate::views::common::soft_shadow;
+use crate::views::common::{elevated_card_pad, soft_shadow};
 
 /// Renders a paragraph of `UnitLine` text as clickable LingQ-style tokens with an anchored
 /// offline lookup `Popover` on the currently selected token.
@@ -317,44 +317,17 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
                                     .center_y()
                                     .gap(6.0)
                                     .child(
-                                        row()
-                                            .gap(6.0)
-                                            .center_y()
-                                            .child(
-                                                text(&dp.phrase)
-                                                    .font(theme.font_strong())
-                                                    .color(theme.color_text),
-                                            )
-                                            .child(Tag::new(badge_label).color(badge_color).build(ui)),
+                                        el().grow(1.0).min_w(0.0).child(
+                                            text(&dp.phrase)
+                                                .font(theme.font_strong())
+                                                .color(theme.color_text)
+                                                .wrap(),
+                                        ),
                                     )
                                     .child(
-                                        row()
-                                            .gap(4.0)
-                                            .child(
-                                                Button::new("朗读")
-                                                    .key(format!("pop-phrase-tts-{lemma}-{pi}"))
-                                                    .size(ComponentSize::Small)
-                                                    .text_btn()
-                                                    .icon(&icons::PLAY_CIRCLE)
-                                                    .on_press(move |st: &mut AppState| {
-                                                        st.speak_english(&speak_p);
-                                                    })
-                                                    .build(ui),
-                                            )
-                                            .child(
-                                                Button::new("短语入复习")
-                                                    .key(format!("pop-phrase-rev-{lemma}-{pi}"))
-                                                    .size(ComponentSize::Small)
-                                                    .on_press(move |st: &mut AppState| {
-                                                        st.add_word_to_review(
-                                                            add_p.clone(),
-                                                            add_m.clone(),
-                                                            Some(add_ctx.clone()),
-                                                            Some("phrase".to_owned()),
-                                                        );
-                                                    })
-                                                    .build(ui),
-                                            ),
+                                        el().shrink_by(0.0).child(
+                                            Tag::new(badge_label).color(badge_color).build(ui),
+                                        ),
                                     ),
                             )
                             .child(
@@ -368,7 +341,37 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
                                     .font(theme.font_sm())
                                     .color(theme.color_text_secondary)
                                     .wrap()
-                            })),
+                            }))
+                            .child(
+                                row()
+                                    .gap(6.0)
+                                    .center_y()
+                                    .child(
+                                        Button::new("朗读")
+                                            .key(format!("pop-phrase-tts-{lemma}-{pi}"))
+                                            .size(ComponentSize::Small)
+                                            .text_btn()
+                                            .icon(&icons::PLAY_CIRCLE)
+                                            .on_press(move |st: &mut AppState| {
+                                                st.speak_english(&speak_p);
+                                            })
+                                            .build(ui),
+                                    )
+                                    .child(
+                                        Button::new("短语入复习")
+                                            .key(format!("pop-phrase-rev-{lemma}-{pi}"))
+                                            .size(ComponentSize::Small)
+                                            .on_press(move |st: &mut AppState| {
+                                                st.add_word_to_review(
+                                                    add_p.clone(),
+                                                    add_m.clone(),
+                                                    Some(add_ctx.clone()),
+                                                    Some("phrase".to_owned()),
+                                                );
+                                            })
+                                            .build(ui),
+                                    ),
+                            ),
                     ),
             );
         }
@@ -391,13 +394,15 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
                 .gap(8.0)
                 .child(el().grow(1.0).min_w(0.0).child(meta))
                 .child(
-                    Button::new("朗读")
-                        .key(format!("pop-tts-{lemma}"))
-                        .size(ComponentSize::Small)
-                        .text_btn()
-                        .icon(&icons::PLAY_CIRCLE)
-                        .on_press(move |st: &mut AppState| st.speak_english(&speak_word))
-                        .build(ui),
+                    el().shrink_by(0.0).child(
+                        Button::new("朗读")
+                            .key(format!("pop-tts-{lemma}"))
+                            .size(ComponentSize::Small)
+                            .text_btn()
+                            .icon(&icons::PLAY_CIRCLE)
+                            .on_press(move |st: &mut AppState| st.speak_english(&speak_word))
+                            .build(ui),
+                    ),
                 ),
         )
         .child(Paragraph::new(&meaning).build(ui))
@@ -419,13 +424,15 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
                     ),
                 )
                 .child(
-                    Button::new("朗读例句")
-                        .key(format!("pop-ex-tts-{lemma}"))
-                        .size(ComponentSize::Small)
-                        .text_btn()
-                        .icon(&icons::PLAY_CIRCLE)
-                        .on_press(move |st: &mut AppState| st.speak_english(&speak_ex))
-                        .build(ui),
+                    el().shrink_by(0.0).child(
+                        Button::new("朗读例句")
+                            .key(format!("pop-ex-tts-{lemma}"))
+                            .size(ComponentSize::Small)
+                            .text_btn()
+                            .icon(&icons::PLAY_CIRCLE)
+                            .on_press(move |st: &mut AppState| st.speak_english(&speak_ex))
+                            .build(ui),
+                    ),
                 )
         }))
         .child(
@@ -509,6 +516,25 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
                         .build(ui)
                 }),
         )
+}
+
+pub fn render_offline_lookup_card(s: &AppState, ui: &UiCtx, lookup: &WordLookupState) -> El {
+    elevated_card_pad(
+        Card::new()
+            .key("reader-offline-lookup-card")
+            .title(format!("离线词典 · {}", lookup_title(lookup)))
+            .extra(
+                Button::new("关闭")
+                    .key("reader-offline-lookup-close")
+                    .text_btn()
+                    .size(ComponentSize::Small)
+                    .on_press(|st: &mut AppState| st.reader_lookup_popover = None)
+                    .build(ui),
+            )
+            .child(build_lookup_popover_body(s, ui, lookup)),
+        18.0,
+        ui,
+    )
 }
 
 pub const fn cefr_tag_color(cefr: CefrLevel) -> TagColor {

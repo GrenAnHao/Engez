@@ -238,7 +238,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                 ),
                         )
                         .child(
-                            Text::new(format!("原句：{}", m.original))
+                            Paragraph::new(format!("原句：{}", m.original))
                                 .secondary()
                                 .build(ui),
                         )
@@ -274,8 +274,8 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
 fn prompt_export(st: &mut AppState, tx: &mut rune::Tx) {
     let host = Rc::clone(&st.host);
     let opts = FileDialogOptions::new()
-        .title("导出学习数据 (JSON)")
-        .file_name("english-studio-export.json")
+        .title("导出个人学习数据 (JSON)")
+        .file_name("english-studio-user-data.json")
         .filter(FileFilter::new("JSON", ["json"]));
     host.request_save_file(
         HostState::Any(st),
@@ -285,7 +285,7 @@ fn prompt_export(st: &mut AppState, tx: &mut rune::Tx) {
             if let Some(st) = state.cast::<AppState>()
                 && let Some(path) = picked
             {
-                st.export_all_data_to_path(path);
+                st.export_user_data_to_path(path);
             }
         }),
     );

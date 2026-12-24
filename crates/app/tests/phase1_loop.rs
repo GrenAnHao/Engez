@@ -180,7 +180,22 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
     wait_for_events(&mut state, 2); // CardSaved + SnapshotLoaded
     assert_eq!(state.card_counts_by_item.get(&first_item_id).copied(), Some(2));
 
-    // Render smoke test across Phase 1 routes.
+    // Render smoke test across Phase 1 routes including offline reader lookup card.
+    state.set_reader_selection(
+        "coffee".to_owned(),
+        "I drink coffee every morning.".to_owned(),
+    );
+    state.lookup_selected_text_offline();
+    wait_for_events(&mut state, 1);
+    assert!(
+        state
+            .reader_lookup_popover
+            .as_ref()
+            .and_then(|p| p.entry.as_ref())
+            .is_some_and(|e| e.lemma == "coffee"),
+        "expected offline lookup result for coffee"
+    );
+
     let theme = state.theme();
     let ui = UiCtx::new(theme, state.locale.clone(), state.store.clone(), Rc::clone(&state.host));
     for route in [

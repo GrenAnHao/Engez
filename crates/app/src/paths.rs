@@ -5,69 +5,189 @@ use std::sync::OnceLock;
 use uuid::Uuid;
 
 pub const APP_DIR_NAME: &str = "english-studio";
+/// Legacy database filename kept for automatic migration into `<user_dir>/user-data.db`.
 pub const DB_FILE_NAME: &str = "english-studio.db";
+pub const USER_DIR_NAME: &str = "user";
+pub const USER_DB_FILE_NAME: &str = "user-data.db";
+pub const BACKUPS_DIR_NAME: &str = "backups";
 pub const AUDIO_DIR_NAME: &str = "audio";
-pub const TTS_CACHE_DIR_NAME: &str = "tts_cache";
+pub const CACHE_DIR_NAME: &str = "cache";
+pub const TTS_CACHE_DIR_NAME: &str = "tts";
+pub const LEGACY_TTS_CACHE_DIR_NAME: &str = "tts_cache";
+pub const ASSETS_DIR_NAME: &str = "assets";
 pub const DICT_DIR_NAME: &str = "dict";
 pub const ECDICT_DB_FILE_NAME: &str = "ecdict.sqlite";
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 
 static DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+static USER_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
-/// Overrides the application data directory for this process (used by `--data-dir`).
+/// Overrides the application root directory for this process (used by `--data-dir`).
 pub fn set_data_dir_override(path: PathBuf) {
     let _ = DATA_DIR_OVERRIDE.set(path);
 }
 
-/// Filesystem paths under the application data directory.
+/// Overrides the personal user-data directory for this process (used by `--user-dir`).
+pub fn set_user_dir_override(path: PathBuf) {
+    let _ = USER_DIR_OVERRIDE.set(path);
+}
+
+/// Separated filesystem layout distinguishing personal user data (`user/`),
+/// disposable caches (`cache/`), downloadable static assets (`assets/`),
+/// and local credentials/configuration (`config.toml`).
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub data_dir: PathBuf,
+    pub user_dir: PathBuf,
     pub db_path: PathBuf,
     pub audio_dir: PathBuf,
+    pub backup_dir: PathBuf,
+    pub cache_dir: PathBuf,
     pub tts_cache_dir: PathBuf,
+    pub assets_dir: PathBuf,
     pub dict_dir: PathBuf,
     pub config_path: PathBuf,
 }
 
 impl AppPaths {
-    pub fn from_root(data_dir: PathBuf) -> Self {
-        let db_path = data_dir.join(DB_FILE_NAME);
-        let audio_dir = data_dir.join(AUDIO_DIR_NAME);
-        let tts_cache_dir = audio_dir.join(TTS_CACHE_DIR_NAME);
-        let dict_dir = data_dir.join(DICT_DIR_NAME);
+    pub fn from_roots(data_dir: PathBuf, user_dir: PathBuf) -> Self {
+        let db_path = user_dir.join(USER_DB_FILE_NAME);
+        let audio_dir = user_dir.join(AUDIO_DIR_NAME);
+        let backup_dir = user_dir.join(BACKUPS_DIR_NAME);
+        let cache_dir = data_dir.join(CACHE_DIR_NAME);
+        let tts_cache_dir = cache_dir.join(TTS_CACHE_DIR_NAME);
+        let assets_dir = data_dir.join(ASSETS_DIR_NAME);
+        let dict_dir = assets_dir.join(DICT_DIR_NAME);
         let config_path = data_dir.join(CONFIG_FILE_NAME);
         Self {
             data_dir,
+            user_dir,
             db_path,
             audio_dir,
+            backup_dir,
+            cache_dir,
             tts_cache_dir,
+            assets_dir,
             dict_dir,
             config_path,
         }
+    }
+
+    pub fn from_root(data_dir: PathBuf) -> Self {
+        let user_dir = data_dir.join(USER_DIR_NAME);
+        Self::from_roots(data_dir, user_dir)
     }
 
     pub fn default_ecdict_path(&self) -> PathBuf {
         self.dict_dir.join(ECDICT_DB_FILE_NAME)
     }
 
-    /// Resolves `<data_local_dir>/english-studio/` (or `--data-dir`) so runtime data never scatters into CWD.
+    pub fn legacy_ecdict_path(&self) -> PathBuf {
+        self.data_dir.join(DICT_DIR_NAME).join(ECDICT_DB_FILE_NAME)
+    }
+
+    /// Resolves `<data_local_dir>/english-studio/` (or `--data-dir` / `--user-dir` /
+    /// `ENGLISH_STUDIO_USER_DIR`) so personal data never mixes with static assets or caches.
     pub fn default_app_dirs() -> Self {
-        if let Some(root) = DATA_DIR_OVERRIDE.get() {
-            return Self::from_root(root.clone());
-        }
-        let base = dirs::data_local_dir()
-            .or_else(dirs::data_dir)
-            .unwrap_or_else(std::env::temp_dir);
-        Self::from_root(base.join(APP_DIR_NAME))
+        let data_dir = if let Some(root) = DATA_DIR_OVERRIDE.get() {
+            root.clone()
+        } else {
+            let base = dirs::data_local_dir()
+                .or_else(dirs::data_dir)
+                .unwrap_or_else(std::env::temp_dir);
+            base.join(APP_DIR_NAME)
+        };
+        let user_dir = if let Some(override_dir) = USER_DIR_OVERRIDE.get() {
+            override_dir.clone()
+        } else if let Some(env_dir) = std::env::var_os("ENGLISH_STUDIO_USER_DIR")
+            && !env_dir.is_empty()
+        {
+            PathBuf::from(env_dir)
+        } else {
+            data_dir.join(USER_DIR_NAME)
+        };
+        Self::from_roots(data_dir, user_dir)
     }
 
     pub fn ensure_dirs(&self) -> io::Result<()> {
         std::fs::create_dir_all(&self.data_dir)?;
+        std::fs::create_dir_all(&self.user_dir)?;
         std::fs::create_dir_all(&self.audio_dir)?;
+        std::fs::create_dir_all(&self.backup_dir)?;
+        std::fs::create_dir_all(&self.cache_dir)?;
         std::fs::create_dir_all(&self.tts_cache_dir)?;
+        std::fs::create_dir_all(&self.assets_dir)?;
         std::fs::create_dir_all(&self.dict_dir)?;
         Ok(())
+    }
+
+    /// Migrates pre-separation files into the separated layout without moving legacy
+    /// user recordings (so absolute `.wav`/`.mp3` paths recorded in SQLite stay playable).
+    pub fn migrate_legacy_layout_if_needed(&self) -> io::Result<()> {
+        self.ensure_dirs()?;
+
+        // 1. Legacy SQLite DB + sidecars (`english-studio.db` -> `<user_dir>/user-data.db`).
+        let legacy_db = self.data_dir.join(DB_FILE_NAME);
+        if !self.db_path.exists() && legacy_db.is_file() && legacy_db != self.db_path {
+            move_file_with_fallback(&legacy_db, &self.db_path)?;
+            for suffix in ["-wal", "-shm", ".v1.bak"] {
+                let src = self.data_dir.join(format!("{DB_FILE_NAME}{suffix}"));
+                let dst = self.user_dir.join(format!("{USER_DB_FILE_NAME}{suffix}"));
+                if src.is_file() && !dst.exists() {
+                    let _ = move_file_with_fallback(&src, &dst);
+                }
+            }
+        }
+
+        // 2. Legacy TTS cache (`<data_dir>/audio/tts_cache` -> `<data_dir>/cache/tts`).
+        let legacy_tts = self
+            .data_dir
+            .join(AUDIO_DIR_NAME)
+            .join(LEGACY_TTS_CACHE_DIR_NAME);
+        if legacy_tts.is_dir() && legacy_tts != self.tts_cache_dir {
+            for entry in std::fs::read_dir(&legacy_tts)? {
+                let entry = entry?;
+                let src = entry.path();
+                if !src.is_file() {
+                    continue;
+                }
+                let dst = self.tts_cache_dir.join(entry.file_name());
+                if !dst.exists() {
+                    let _ = move_file_with_fallback(&src, &dst);
+                }
+            }
+            let _ = std::fs::remove_dir(&legacy_tts);
+        }
+
+        // 3. Legacy downloaded ECDICT (`<data_dir>/dict/ecdict.sqlite` -> `<data_dir>/assets/dict/ecdict.sqlite`).
+        let legacy_dict = self.legacy_ecdict_path();
+        let new_dict = self.default_ecdict_path();
+        if !new_dict.exists() && legacy_dict.is_file() && legacy_dict != new_dict {
+            move_file_with_fallback(&legacy_dict, &new_dict)?;
+        }
+
+        Ok(())
+    }
+
+    /// Removes all cached TTS audio files under `cache/tts/` without touching personal data.
+    /// Returns `(removed_files, reclaimed_bytes)`.
+    pub fn clear_tts_cache(&self) -> io::Result<(usize, u64)> {
+        if !self.tts_cache_dir.is_dir() {
+            return Ok((0, 0));
+        }
+        let mut removed = 0usize;
+        let mut reclaimed = 0u64;
+        for entry in std::fs::read_dir(&self.tts_cache_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file() {
+                let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                std::fs::remove_file(&path)?;
+                removed += 1;
+                reclaimed = reclaimed.saturating_add(bytes);
+            }
+        }
+        Ok((removed, reclaimed))
     }
 
     /// Copies an external audio file into `<audio_dir>/<uuid>.<ext>` and returns the destination path.
@@ -87,6 +207,22 @@ impl AppPaths {
     /// Allocates a unique WAV recording path under `<audio_dir>/<uuid>.wav`.
     pub fn next_recording_path(&self) -> PathBuf {
         self.audio_dir.join(format!("{}.wav", Uuid::new_v4()))
+    }
+}
+
+fn move_file_with_fallback(src: &Path, dst: &Path) -> io::Result<()> {
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            std::fs::copy(src, dst)?;
+            std::fs::remove_file(src)?;
+            Ok(())
+        }
     }
 }
 

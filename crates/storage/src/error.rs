@@ -31,4 +31,7 @@ pub enum StorageError {
 
     #[error("invalid seed asset: {0}")]
     SeedAsset(String),
+
+    #[error("invalid backup file: {0}")]
+    InvalidBackup(String),
 }

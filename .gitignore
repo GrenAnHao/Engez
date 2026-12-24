@@ -27,3 +27,13 @@ desktop.ini
 
 # Logs
 *.log
+
+# Local runtime data & exports (never commit user data into the repo)
+/dist/
+/data/
+/user/
+/cache/
+/my-engez-data/
+*-backup.json
+*-user-data.json
+*.backup.json

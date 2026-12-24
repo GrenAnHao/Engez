@@ -20,7 +20,7 @@ use english_core::{
     build_daily_plan, compare_dictation, compute_study_stats, infer_card_type, parse_subtitles,
     schedule, utc_date_from_ms, utc_day_start_ms, DEFAULT_DESIRED_RETENTION,
 };
-use english_storage::{Storage, WordbookProgress, seeds};
+use english_storage::{ImportBackupReport, Storage, WordbookProgress, seeds};
 use rune::{FakeMicrophone, TextEdit, Tx, Waker};
 use uuid::Uuid;
 
@@ -308,6 +308,7 @@ pub struct AppState {
     pub listening_active_segment_id: Option<Uuid>,
     pub listening_dictating_segment_id: Option<Uuid>,
     pub listening_dictation_edit: TextEdit,
+    pub listening_dictation_last_attempt: HashMap<Uuid, String>,
     pub listening_segment_status: HashMap<Uuid, SegmentPracticeStatus>,
     pub listening_loop: bool,
     pub listening_rate: f32,
@@ -336,8 +337,9 @@ pub struct AppState {
     pub review_recording_elapsed_ms: u64,
     pub review_last_recording_path: Option<PathBuf>,
 
-    // JSON export state
+    // JSON export & restore state
     pub export_status: AsyncStatus<PathBuf>,
+    pub import_status: AsyncStatus<ImportBackupReport>,
 }
 
 impl AppState {
@@ -380,7 +382,7 @@ impl AppState {
         host: Rc<dyn DesktopHost>,
         native_host: Option<Rc<RuneNativeHost<AppState>>>,
     ) -> Self {
-        let _ = paths.ensure_dirs();
+        let _ = paths.migrate_legacy_layout_if_needed();
         let storage = Storage::open(&paths.db_path).expect("failed to open sqlite database");
         storage.migrate().expect("failed to migrate sqlite schema");
         let ai = AiClient::from_config(ai_config.clone()).expect("failed to initialize AI client");
@@ -512,6 +514,7 @@ impl AppState {
             listening_active_segment_id: None,
             listening_dictating_segment_id: None,
             listening_dictation_edit: TextEdit::default(),
+            listening_dictation_last_attempt: HashMap::new(),
             listening_segment_status: HashMap::new(),
             listening_loop: false,
             listening_rate: 1.0,
@@ -539,6 +542,7 @@ impl AppState {
             wordbook_study: WordbookStudyState::default(),
             recording_level: 0.0,
             export_status: AsyncStatus::Idle,
+            import_status: AsyncStatus::Idle,
         }
     }
 
@@ -1019,6 +1023,12 @@ impl AppState {
                 self.messages
                     .success(format!("数据已导出至 {}", path.display()));
             }
+            AppEvent::BackupImported(report) => {
+                let summary = report.summary_zh();
+                self.import_status = AsyncStatus::Ready(report);
+                self.messages.success(format!("备份恢复完成：{summary}"));
+                self.refresh_all();
+            }
             AppEvent::ProfileSaved {
                 profile,
                 toast,
@@ -1070,6 +1080,43 @@ impl AppState {
                         format!("\"{lemma}\" 已在复习队列中，未重复创建"),
                     );
                 }
+                self.refresh_cards_and_stats();
+                if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
+                    let limit = self.profile.daily_new_words.max(1) as usize;
+                    self.load_wordbook_batch(wb_id, limit);
+                }
+            }
+            AppEvent::UnitKeyVocabEnrolled {
+                unit_title,
+                created_count,
+                existing_count,
+                word_states,
+            } => {
+                for ws in word_states {
+                    if let Some(ref mut gs) = self.guided {
+                        gs.vocab_marked.insert(ws.lemma.clone(), ws.state);
+                    }
+                    self.word_states.insert(ws.lemma.clone(), ws);
+                }
+                if let Some(ref mut gs) = self.guided {
+                    gs.words_added_count += created_count;
+                }
+                let msg = if created_count > 0 && existing_count > 0 {
+                    format!("「{unit_title}」已新增 {created_count} 张核心词组卡片（{existing_count} 张已在队列中）")
+                } else if created_count > 0 {
+                    format!("「{unit_title}」已将 {created_count} 个核心词组全部加入 FSRS 复习")
+                } else {
+                    format!("「{unit_title}」的 {existing_count} 个核心词组均已在复习队列中")
+                };
+                self.toast_keyed(
+                    "unit-vocab-batch",
+                    if created_count > 0 {
+                        NoticeKind::Success
+                    } else {
+                        NoticeKind::Info
+                    },
+                    msg,
+                );
                 self.refresh_cards_and_stats();
                 if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
                     let limit = self.profile.daily_new_words.max(1) as usize;
@@ -1298,10 +1345,17 @@ impl AppState {
                         retryable,
                     };
                 } else if scope == ErrorScope::Settings {
-                    self.settings_draft.test_status = AsyncStatus::Error {
-                        message: message.clone(),
-                        retryable,
-                    };
+                    if self.import_status.is_loading() {
+                        self.import_status = AsyncStatus::Error {
+                            message: message.clone(),
+                            retryable,
+                        };
+                    } else {
+                        self.settings_draft.test_status = AsyncStatus::Error {
+                            message: message.clone(),
+                            retryable,
+                        };
+                    }
                 } else if scope == ErrorScope::Stats {
                     self.export_status = AsyncStatus::Error {
                         message: message.clone(),
@@ -1317,6 +1371,8 @@ impl AppState {
     pub fn refresh_all(&mut self) {
         let storage = Arc::clone(&self.storage);
         let seeded_once = Arc::clone(&self.seeded_once);
+        let legacy_ecdict_path = self.paths.legacy_ecdict_path();
+        let default_ecdict_path = self.paths.default_ecdict_path();
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
         if !self.initial_route_resolved {
@@ -1332,14 +1388,35 @@ impl AppState {
                     st.seed_builtin_assets(now_ms).map_err(|e| e.to_string())?;
                 }
 
-                let profile = st.get_learner_profile().map_err(|e| e.to_string())?;
+                let mut profile = st.get_learner_profile().map_err(|e| e.to_string())?;
                 let mut ecdict_notice = None;
-                if let Some(ref p) = profile
+                if let Some(ref mut p) = profile
                     && let Some(ref dict_path) = p.external_ecdict_path
                     && !st.has_external_ecdict()
-                    && let Err(e) = st.attach_external_ecdict(Path::new(dict_path))
                 {
-                    ecdict_notice = Some(format!("外接 ECDICT 加载失败（已继续使用内置词典）：{e}"));
+                    let candidate = Path::new(dict_path);
+                    let resolved = if !candidate.is_file()
+                        && candidate == legacy_ecdict_path.as_path()
+                        && default_ecdict_path.is_file()
+                    {
+                        default_ecdict_path.clone()
+                    } else {
+                        candidate.to_path_buf()
+                    };
+                    match st.attach_external_ecdict(&resolved) {
+                        Ok(()) => {
+                            if resolved != candidate {
+                                p.external_ecdict_path =
+                                    Some(resolved.to_string_lossy().into_owned());
+                                p.updated_at = now_ms;
+                                let _ = st.upsert_learner_profile(p);
+                            }
+                        }
+                        Err(e) => {
+                            ecdict_notice =
+                                Some(format!("外接 ECDICT 加载失败（已继续使用内置词典）：{e}"));
+                        }
+                    }
                 }
                 let ecdict_attached = st.has_external_ecdict();
                 let ecdict_entry_count = st.external_ecdict_count();
@@ -2454,6 +2531,8 @@ impl AppState {
             return;
         };
 
+        self.listening_dictation_last_attempt
+            .insert(segment_id, attempt.clone());
         let diff = compare_dictation(&seg.text, &attempt);
         if diff.passed {
             self.listening_segment_status
@@ -3283,6 +3362,12 @@ impl AppState {
             audio.play();
             self.listening_is_playing = true;
         }
+    }
+
+    pub fn override_listening_dictation_passed(&mut self, segment_id: Uuid) {
+        self.listening_segment_status
+            .insert(segment_id, SegmentPracticeStatus::Passed);
+        self.messages.success("已手动标记本句听写通过");
     }
 
     pub fn open_listening_from_plan(&mut self, material_id: Uuid, segment_id: Uuid) {
