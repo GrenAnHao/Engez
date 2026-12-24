@@ -201,7 +201,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             }))
     } else {
         col().child(
-            Text::new("停止录音后自动转写并分析表达与语法（不做音素评分）。")
+            Paragraph::new("停止录音后自动转写并分析表达与语法（不做音素评分）。")
                 .secondary()
                 .build(ui),
         )

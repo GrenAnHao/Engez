@@ -54,18 +54,23 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                 .center_y()
                                 .gap(8.0)
                                 .child(
-                                    text(&wb.title)
-                                        .font(theme.font_strong())
-                                        .color(theme.color_text),
+                                    el().grow(1.0).min_w(0.0).child(
+                                        text(&wb.title)
+                                            .font(theme.font_strong())
+                                            .color(theme.color_text)
+                                            .wrap(),
+                                    ),
                                 )
                                 .child(
-                                    Tag::new(&wb.cefr_range)
-                                        .color(if selected {
-                                            TagColor::Processing
-                                        } else {
-                                            TagColor::Default
-                                        })
-                                        .build(ui),
+                                    el().shrink_by(0.0).child(
+                                        Tag::new(&wb.cefr_range)
+                                            .color(if selected {
+                                                TagColor::Processing
+                                            } else {
+                                                TagColor::Default
+                                            })
+                                            .build(ui),
+                                    ),
                                 ),
                         )
                         .child(
@@ -117,25 +122,31 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                             .w_full()
                             .justify_between()
                             .center_y()
+                            .gap(12.0)
                             .child(
-                                text(format!(
-                                    "进度：{done} / {}  （已掌握 {} · 学习中 {} · 剩余 {}）",
-                                    p.total, p.known, p.learning, p.remaining
-                                ))
-                                .font(theme.font_strong())
-                                .color(theme.color_text),
+                                el().grow(1.0).min_w(0.0).child(
+                                    text(format!(
+                                        "进度：{done} / {}  （已掌握 {} · 学习中 {} · 剩余 {}）",
+                                        p.total, p.known, p.learning, p.remaining
+                                    ))
+                                    .font(theme.font_strong())
+                                    .color(theme.color_text)
+                                    .wrap(),
+                                ),
                             )
                             .child(
-                                Button::new("加载下一组新词")
-                                    .key("wb-load-next-batch")
-                                    .size(ComponentSize::Small)
-                                    .on_press(|st: &mut AppState| {
-                                        if let Some(id) = st.profile.active_wordbook_id.clone() {
-                                            let limit = st.profile.daily_new_words.max(1) as usize;
-                                            st.load_wordbook_batch(id, limit);
-                                        }
-                                    })
-                                    .build(ui),
+                                el().shrink_by(0.0).child(
+                                    Button::new("加载下一组新词")
+                                        .key("wb-load-next-batch")
+                                        .size(ComponentSize::Small)
+                                        .on_press(|st: &mut AppState| {
+                                            if let Some(id) = st.profile.active_wordbook_id.clone() {
+                                                let limit = st.profile.daily_new_words.max(1) as usize;
+                                                st.load_wordbook_batch(id, limit);
+                                            }
+                                        })
+                                        .build(ui),
+                                ),
                             ),
                     )
                     .child(Progress::new(pct).show_info(true).build(ui)),
@@ -220,7 +231,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         .build(ui),
                 )
                 .child(
-                    Text::new(&word.zh_meaning)
+                    Paragraph::new(&word.zh_meaning)
                         .key(format!("wb-spell-prompt-{}", word.lemma))
                         .strong(true)
                         .map_part(TypographyPart::Text, |node, _| {
@@ -448,7 +459,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                 .w_full()
                                 .gap(8.0)
                                 .child(
-                                    Text::new(&word.zh_meaning)
+                                    Paragraph::new(&word.zh_meaning)
                                         .key(format!("wb-meaning-{}", word.lemma))
                                         .strong(true)
                                         .map_part(TypographyPart::Text, |node, _| {

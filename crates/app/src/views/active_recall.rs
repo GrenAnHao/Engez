@@ -318,24 +318,28 @@ fn render_inner(
                         .center_y()
                         .gap(12.0)
                         .child(
-                            text(instruction)
-                                .font(theme.font_sm())
-                                .color(theme.color_text_secondary)
-                                .wrap(),
+                            el().grow(1.0).min_w(0.0).child(
+                                text(instruction)
+                                    .font(theme.font_sm())
+                                    .color(theme.color_text_secondary)
+                                    .wrap(),
+                            ),
                         )
                         .children(show_prompt_audio.then(|| {
-                            Button::new(audio_label)
-                                .key(format!("{key_prefix}-play-audio"))
-                                .size(ComponentSize::Small)
-                                .icon(&icons::PLAY_CIRCLE)
-                                .on_press(move |st: &mut AppState| {
-                                    if is_guided {
-                                        st.guided_warmup_play_audio();
-                                    } else {
-                                        st.review_play_audio();
-                                    }
-                                })
-                                .build(ui)
+                            el().shrink_by(0.0).child(
+                                Button::new(audio_label)
+                                    .key(format!("{key_prefix}-play-audio"))
+                                    .size(ComponentSize::Small)
+                                    .icon(&icons::PLAY_CIRCLE)
+                                    .on_press(move |st: &mut AppState| {
+                                        if is_guided {
+                                            st.guided_warmup_play_audio();
+                                        } else {
+                                            st.review_play_audio();
+                                        }
+                                    })
+                                    .build(ui),
+                            )
                         })),
                 )
                 .child(
@@ -790,9 +794,10 @@ fn render_inner(
                             .center_y()
                             .gap(10.0)
                             .child(
-                                row()
-                                    .gap(8.0)
-                                    .center_y()
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(4.0)
                                     .child(
                                         text(&meta.english_target)
                                             .font(theme.font_lg_strong())
@@ -803,22 +808,25 @@ fn render_inner(
                                         text(ph)
                                             .font(theme.font_sm())
                                             .color(theme.color_text_secondary)
+                                            .wrap()
                                     })),
                             )
                             .child(
-                                Button::new("朗读")
-                                    .key(format!("{key_prefix}-ref-tts"))
-                                    .text_btn()
-                                    .size(ComponentSize::Small)
-                                    .icon(&icons::PLAY_CIRCLE)
-                                    .on_press(move |st: &mut AppState| {
-                                        if is_guided {
-                                            st.guided_warmup_play_audio();
-                                        } else {
-                                            st.review_play_audio();
-                                        }
-                                    })
-                                    .build(ui),
+                                el().shrink_by(0.0).child(
+                                    Button::new("朗读")
+                                        .key(format!("{key_prefix}-ref-tts"))
+                                        .text_btn()
+                                        .size(ComponentSize::Small)
+                                        .icon(&icons::PLAY_CIRCLE)
+                                        .on_press(move |st: &mut AppState| {
+                                            if is_guided {
+                                                st.guided_warmup_play_audio();
+                                            } else {
+                                                st.review_play_audio();
+                                            }
+                                        })
+                                        .build(ui),
+                                ),
                             ),
                     )
                     .children((!meta.meaning_zh.is_empty()).then(|| {

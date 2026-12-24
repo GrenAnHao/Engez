@@ -24,7 +24,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         )
         .child(Title::new("定制你的英语学习路线", 2).build(ui))
         .child(
-            Text::new("无需自己找资料。告诉我们你的目标与当前水平，立即解锁分级词书、精读、精听与口语情景。")
+            Paragraph::new("无需自己找资料。告诉我们你的目标与当前水平，立即解锁分级词书、精读、精听与口语情景。")
                 .secondary()
                 .build(ui),
         );
@@ -118,8 +118,11 @@ fn render_goals_step(s: &AppState, ui: &UiCtx) -> El {
                         .w_full()
                         .justify_between()
                         .center_y()
+                        .gap(12.0)
                         .child(
                             col()
+                                .grow(1.0)
+                                .min_w(0.0)
                                 .gap(4.0)
                                 .child(
                                     text(goal.label_zh())
@@ -129,7 +132,8 @@ fn render_goals_step(s: &AppState, ui: &UiCtx) -> El {
                                 .child(
                                     text(desc)
                                         .font(theme.font_sm())
-                                        .color(theme.color_text_secondary),
+                                        .color(theme.color_text_secondary)
+                                        .wrap(),
                                 ),
                         )
                         .children(selected.then(|| {
@@ -221,6 +225,8 @@ fn render_level_step(s: &AppState, ui: &UiCtx) -> El {
                             .gap(12.0)
                             .child(
                                 col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
                                     .gap(4.0)
                                     .child(
                                         row()
@@ -243,7 +249,8 @@ fn render_level_step(s: &AppState, ui: &UiCtx) -> El {
                                             stage.default_rate, stage.default_wordbook_slug
                                         ))
                                         .font(theme.font_sm())
-                                        .color(theme.color_text_secondary),
+                                        .color(theme.color_text_secondary)
+                                        .wrap(),
                                     ),
                             )
                             .children(selected.then(|| {

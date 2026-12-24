@@ -25,7 +25,7 @@ pub fn page(
     body: El,
 ) -> El {
     let theme = ui.theme();
-    let mut left = col().gap(4.0);
+    let mut left = col().grow(1.0).min_w(0.0).gap(4.0);
     if let Some(eb) = eyebrow {
         left = left.child(
             text(eb)
@@ -35,7 +35,7 @@ pub fn page(
     }
     left = left.child(Title::new(title, 2).build(ui));
     if let Some(sub) = subtitle {
-        left = left.child(Text::new(sub).secondary().build(ui));
+        left = left.child(Paragraph::new(sub).secondary().build(ui));
     }
 
     let mut header = row()
@@ -45,7 +45,7 @@ pub fn page(
         .gap(16.0)
         .child(left);
     if let Some(ex) = extra {
-        header = header.child(ex);
+        header = header.child(el().shrink_by(0.0).child(ex));
     }
 
     col().w_full().gap(24.0).child(header).child(body)
@@ -100,7 +100,8 @@ pub fn kpi_row(ui: &UiCtx, items: Vec<KpiItem<'_>>) -> El {
             inner = inner.child(
                 text(hint)
                     .font(theme.font_sm())
-                    .color(theme.color_text_tertiary),
+                    .color(theme.color_text_tertiary)
+                    .wrap(),
             );
         }
         let card = soft_shadow(

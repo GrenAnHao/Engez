@@ -345,6 +345,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                         .child(
                                             col()
                                                 .grow(1.0)
+                                                .min_w(0.0)
                                                 .gap(4.0)
                                                 .child(
                                                     text(format!(
@@ -366,23 +367,25 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                                 ),
                                         )
                                         .child(
-                                            Button::new(if saved {
-                                                "已保存"
-                                            } else {
-                                                "保存到错题本"
-                                            })
-                                            .key(format!("rp-save-issue-{ii}"))
-                                            .size(ComponentSize::Small)
-                                            .disabled(saved)
-                                            .on_press(move |st: &mut AppState| {
-                                                let create_card =
-                                                    st.roleplay.create_card_with_issue;
-                                                st.save_roleplay_issue_to_mistake(
-                                                    issue_clone.clone(),
-                                                    create_card,
-                                                );
-                                            })
-                                            .build(ui),
+                                            el().shrink_by(0.0).child(
+                                                Button::new(if saved {
+                                                    "已保存"
+                                                } else {
+                                                    "保存到错题本"
+                                                })
+                                                .key(format!("rp-save-issue-{ii}"))
+                                                .size(ComponentSize::Small)
+                                                .disabled(saved)
+                                                .on_press(move |st: &mut AppState| {
+                                                    let create_card =
+                                                        st.roleplay.create_card_with_issue;
+                                                    st.save_roleplay_issue_to_mistake(
+                                                        issue_clone.clone(),
+                                                        create_card,
+                                                    );
+                                                })
+                                                .build(ui),
+                                            ),
                                         ),
                                 ),
                         );
@@ -437,19 +440,26 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                 .w_full()
                                 .justify_between()
                                 .center_y()
+                                .gap(10.0)
                                 .child(
-                                    text(line)
-                                        .font(theme.font_base())
-                                        .color(theme.color_text)
-                                        .wrap(),
+                                    el().grow(1.0).min_w(0.0).child(
+                                        text(line)
+                                            .font(theme.font_base())
+                                            .color(theme.color_text)
+                                            .wrap(),
+                                    ),
                                 )
                                 .child(
-                                    Button::new("示范")
-                                        .key(format!("rp-shadow-tts-{li}"))
-                                        .size(ComponentSize::Small)
-                                        .icon(&icons::PLAY_CIRCLE)
-                                        .on_press(move |st: &mut AppState| st.speak_english(&tts_l))
-                                        .build(ui),
+                                    el().shrink_by(0.0).child(
+                                        Button::new("示范")
+                                            .key(format!("rp-shadow-tts-{li}"))
+                                            .size(ComponentSize::Small)
+                                            .icon(&icons::PLAY_CIRCLE)
+                                            .on_press(move |st: &mut AppState| {
+                                                st.speak_english(&tts_l)
+                                            })
+                                            .build(ui),
+                                    ),
                                 ),
                         )
                 }))
@@ -460,7 +470,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             .gap(10.0)
             .center_y()
             .child(
-                el().grow(1.0).child(
+                el().grow(1.0).min_w(0.0).child(
                     Input::new("rp-input", &s.roleplay.input_edit)
                         .placeholder(if has_ai {
                             "输入你的英文回复，或点击右侧录音发言..."
@@ -550,7 +560,8 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         .child(
                             text(format!("场景：{}", sc.setting))
                                 .font(TextStyle::new(13.0, 400.0).lh(20.0))
-                                .color(theme.color_text_secondary),
+                                .color(theme.color_text_secondary)
+                                .wrap(),
                         )
                         .child(turns_view)
                         .children(feedback_panel)

@@ -1,7 +1,7 @@
 use antd_rune::icons;
 use antd_rune::prelude::*;
 use english_core::WordFamiliarity;
-use rune::{El, col, el, row};
+use rune::{El, col, el, row, text};
 
 use crate::state::{AppState, LibraryTab};
 use crate::views::common::{elevated_card, empty_block, page, soft_shadow};
@@ -105,42 +105,51 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
                                     .center_y()
                                     .gap(10.0)
                                     .child(
-                                        row()
-                                            .gap(10.0)
-                                            .center_y()
+                                        col()
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .gap(4.0)
                                             .child(
-                                                Text::new(&ws.lemma)
-                                                    .key(format!("ws-lemma-{}", ws.lemma))
-                                                    .strong(true)
-                                                    .copyable_default()
+                                                Flex::new()
+                                                    .wrap(true)
+                                                    .align(FlexAlign::Center)
+                                                    .gap(FlexGap::Px(8.0))
+                                                    .child(
+                                                        Text::new(&ws.lemma)
+                                                            .key(format!("ws-lemma-{}", ws.lemma))
+                                                            .strong(true)
+                                                            .copyable_default()
+                                                            .build(ui),
+                                                    )
+                                                    .child(
+                                                        Tag::new(ws.state.label_zh())
+                                                            .color(match ws.state {
+                                                                WordFamiliarity::Known => TagColor::Success,
+                                                                WordFamiliarity::Learning => TagColor::Warning,
+                                                                WordFamiliarity::Ignored => TagColor::Default,
+                                                                WordFamiliarity::New => TagColor::Processing,
+                                                            })
+                                                            .build(ui),
+                                                    )
+                                                    .child(
+                                                        text(format!(
+                                                            "见过 {} 次 · 查词 {} 次",
+                                                            ws.seen_count, ws.lookup_count
+                                                        ))
+                                                        .font(theme.font_sm())
+                                                        .color(theme.color_text_secondary),
+                                                    )
                                                     .build(ui),
                                             )
                                             .children(brief_meaning.map(|m| {
-                                                Text::new(m)
+                                                Paragraph::new(m)
                                                     .secondary()
                                                     .build(ui)
-                                            }))
-                                            .child(
-                                                Tag::new(ws.state.label_zh())
-                                                    .color(match ws.state {
-                                                        WordFamiliarity::Known => TagColor::Success,
-                                                        WordFamiliarity::Learning => TagColor::Warning,
-                                                        WordFamiliarity::Ignored => TagColor::Default,
-                                                        WordFamiliarity::New => TagColor::Processing,
-                                                    })
-                                                    .build(ui),
-                                            )
-                                            .child(
-                                                Paragraph::new(format!(
-                                                    "见过 {} 次 · 查词 {} 次",
-                                                    ws.seen_count, ws.lookup_count
-                                                ))
-                                                .secondary()
-                                                .build(ui),
-                                            ),
+                                            })),
                                     )
                                     .child(
                                         row()
+                                            .shrink_by(0.0)
                                             .gap(6.0)
                                             .child(
                                                 Button::new("发音")

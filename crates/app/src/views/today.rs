@@ -61,24 +61,28 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                 .child(
                                     text(format!("今天有 {total_to_review} 张卡片待复习"))
                                         .font(TextStyle::new(20.0, 600.0).lh(28.0))
-                                        .color(theme.color_text),
+                                        .color(theme.color_text)
+                                        .wrap(),
                                 )
                                 .child(
                                     text(format!(
                                         "其中新卡 {new_in_queue} 张 · 按 FSRS 记忆曲线自动排期"
                                     ))
                                     .font(theme.font_base())
-                                    .color(theme.color_text_secondary),
+                                    .color(theme.color_text_secondary)
+                                    .wrap(),
                                 ),
                         )
                         .child(
-                            Button::new(format!("开始复习（{total_to_review} 张）"))
-                                .key("today-start-review")
-                                .primary()
-                                .icon(&icons::PLAY_CIRCLE)
-                                .size(ComponentSize::Large)
-                                .on_press(|st: &mut AppState| st.start_review_queue())
-                                .build(ui),
+                            el().shrink_by(0.0).child(
+                                Button::new(format!("开始复习（{total_to_review} 张）"))
+                                    .key("today-start-review")
+                                    .primary()
+                                    .icon(&icons::PLAY_CIRCLE)
+                                    .size(ComponentSize::Large)
+                                    .on_press(|st: &mut AppState| st.start_review_queue())
+                                    .build(ui),
+                            ),
                         ),
                 ),
             theme,
@@ -128,7 +132,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                                 .color(theme.color_text),
                                         )
                                         .child(
-                                            Text::new(
+                                            Paragraph::new(
                                                 "去材料库阅读并收藏词句，或在听力页听写错句，系统会自动加入复习队列。",
                                             )
                                             .secondary()
@@ -138,6 +142,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         )
                         .child(
                             row()
+                                .shrink_by(0.0)
                                 .gap(10.0)
                                 .center_y()
                                 .child(

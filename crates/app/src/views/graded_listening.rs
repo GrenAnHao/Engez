@@ -175,6 +175,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                             .child(
                                 col()
                                     .grow(1.0)
+                                    .min_w(0.0)
                                     .gap(4.0)
                                     .child(
                                         row()
@@ -201,21 +202,23 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                                 }
                                             }))
                                             .child(
-                                                text(
-                                                    if s.graded_listening.blind_mode
-                                                        && !matches!(
-                                                            status,
-                                                            Some(SegmentPracticeStatus::Passed)
-                                                        )
-                                                    {
-                                                        "••••••••••（盲听中）"
-                                                    } else {
-                                                        line.text.as_str()
-                                                    },
-                                                )
-                                                .font(theme.font_base())
-                                                .color(theme.color_text)
-                                                .wrap(),
+                                                el().grow(1.0).min_w(0.0).child(
+                                                    text(
+                                                        if s.graded_listening.blind_mode
+                                                            && !matches!(
+                                                                status,
+                                                                Some(SegmentPracticeStatus::Passed)
+                                                            )
+                                                        {
+                                                            "••••••••••（盲听中）"
+                                                        } else {
+                                                            line.text.as_str()
+                                                        },
+                                                    )
+                                                    .font(theme.font_base())
+                                                    .color(theme.color_text)
+                                                    .wrap(),
+                                                ),
                                             ),
                                     )
                                     .children(
@@ -228,11 +231,13 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                             text(&line.translation)
                                                 .font(theme.font_sm())
                                                 .color(theme.color_text_secondary)
+                                                .wrap()
                                         }),
                                     ),
                             )
                             .child(
                                 row()
+                                    .shrink_by(0.0)
                                     .gap(8.0)
                                     .child(
                                         Button::new("播放")

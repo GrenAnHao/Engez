@@ -25,6 +25,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 .child(
                     col()
                         .grow(1.0)
+                        .min_w(0.0)
                         .gap(8.0)
                         .child(
                             row()
@@ -53,7 +54,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                             .wrap(),
                         )
                         .child(
-                            Text::new(
+                            Paragraph::new(
                                 rec_unit
                                     .as_ref()
                                     .map(|u| {
@@ -72,6 +73,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 )
                 .child(
                     row()
+                        .shrink_by(0.0)
                         .gap(10.0)
                         .center_y()
                         .children(rec_unit.as_ref().map(|u| {
@@ -334,7 +336,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     .w_full()
                     .gap(12.0)
                     .child(
-                        Text::new("输入任何你想练的真实场景，AI 会结合你的 CEFR 等级与近期错题生成一节包含双语文本、核心词组、练习题与开口提示的微课。")
+                        Paragraph::new("输入任何你想练的真实场景，AI 会结合你的 CEFR 等级与近期错题生成一节包含双语文本、核心词组、练习题与开口提示的微课。")
                             .secondary()
                             .build(ui),
                     )
@@ -344,7 +346,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                             .gap(10.0)
                             .center_y()
                             .child(
-                                el().grow(1.0).child(
+                                el().grow(1.0).min_w(0.0).child(
                                     Input::new("ai-custom-topic-input", &s.custom_unit_prompt_edit)
                                         .placeholder("例如：下周全英文产品评审汇报 / 酒店办理入住与换房")
                                         .on_edit(|st: &mut AppState| &mut st.custom_unit_prompt_edit)
