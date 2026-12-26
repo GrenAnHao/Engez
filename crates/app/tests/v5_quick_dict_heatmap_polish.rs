@@ -1,8 +1,11 @@
+mod common;
+
 use std::rc::Rc;
 use std::time::Duration;
 
 use antd_rune::prelude::*;
 use english_ai::AiConfig;
+use english_app::events::AsyncStatus;
 use english_app::paths::{AppPaths, load_input_device_id};
 use english_app::state_phonetics::{PhonemeChartTab, PhoneticsSubTab};
 use english_app::state_quick_dict::QuickDictResult;
@@ -20,28 +23,12 @@ use rune::{Key, KeyEvent, Mods, Tx};
 use tempfile::tempdir;
 use uuid::Uuid;
 
-fn wait_for_events(state: &mut AppState, expected_min: usize) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(6);
-    let mut seen = 0;
-    while seen < expected_min && std::time::Instant::now() < deadline {
-        seen += state.drain_events();
-        if seen < expected_min {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    assert!(
-        seen >= expected_min,
-        "expected >= {expected_min} events, got {seen}"
-    );
-}
-
 fn new_test_state(dir: &std::path::Path) -> AppState {
     let paths = AppPaths::from_root(dir.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
     state.speaking_seed_attempted = true;
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
     state
 }
 
@@ -90,7 +77,9 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
 
     // 1. Exact word lookup with CMUdict stress info.
     state.quick_dict_search_term("habit");
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "quick dict result habit", |s| {
+        s.quick_dict.result.as_ref().is_some_and(|r| r.query == "habit")
+    });
     let res = state.quick_dict.result.as_ref().expect("habit result");
     assert_eq!(res.entry.as_ref().unwrap().lemma, "habit");
     assert!(res.cmu.is_some());
@@ -98,21 +87,33 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
 
     // 2. Inflected word lookup (studies -> study).
     state.quick_dict_search_term("studies");
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "quick dict result studies", |s| {
+        s.quick_dict.result.as_ref().is_some_and(|r| r.query == "studies")
+    });
     let res = state.quick_dict.result.as_ref().expect("studies result");
     assert_eq!(res.entry.as_ref().unwrap().lemma, "study");
     assert_eq!(res.matched_via_lemma.as_deref(), Some("study"));
 
     // 3. Multi-word phrase lookup (pay by card).
     state.quick_dict_search_term("pay by card");
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "quick dict result pay by card", |s| {
+        s.quick_dict
+            .result
+            .as_ref()
+            .is_some_and(|r| r.query == "pay by card")
+    });
     let res = state.quick_dict.result.as_ref().expect("phrase result");
     assert!(res.phrases.iter().any(|p| p.phrase.eq_ignore_ascii_case("pay by card")));
     assert!(res.intonation_guide.is_some());
 
     // 4. Not-found lookup renders friendly empty state cleanly.
     state.quick_dict_search_term("zxqvbnm");
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "quick dict result zxqvbnm", |s| {
+        s.quick_dict
+            .result
+            .as_ref()
+            .is_some_and(|r| r.query == "zxqvbnm")
+    });
     let res = state.quick_dict.result.as_ref().expect("missing result");
     assert!(res.entry.is_none());
     assert!(res.phrases.is_empty());
@@ -143,14 +144,34 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
 
     // 6. LingQ 4-state switching & FSRS review enrollment sync with quick dict result.
     state.quick_dict_search_term("habit");
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "quick dict reload habit", |s| {
+        s.quick_dict.result.as_ref().is_some_and(|r| r.query == "habit")
+    });
     state.mark_word_familiarity(
         "habit".to_owned(),
         Some("habit".to_owned()),
         WordFamiliarity::Known,
         true,
     );
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "habit marked Known", |s| {
+        let mem_ok = s
+            .quick_dict
+            .result
+            .as_ref()
+            .and_then(|r| r.word_state.as_ref())
+            .is_some_and(|ws| ws.state == WordFamiliarity::Known);
+        let db_ok = s
+            .storage
+            .lock()
+            .unwrap()
+            .list_word_states(None)
+            .ok()
+            .is_some_and(|rows| {
+                rows.iter()
+                    .any(|ws| ws.lemma == "habit" && ws.state == WordFamiliarity::Known)
+            });
+        mem_ok && db_ok
+    });
     assert_eq!(
         state.quick_dict.result.as_ref().unwrap().word_state.as_ref().unwrap().state,
         WordFamiliarity::Known
@@ -161,7 +182,24 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
         None,
         Some("quick_dict".to_owned()),
     );
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "habit added to review", |s| {
+        let mem_ok = s
+            .word_states
+            .get("habit")
+            .is_some_and(|ws| ws.state == WordFamiliarity::Learning)
+            && s.cards.iter().any(|c| c.front.eq_ignore_ascii_case("habit"));
+        let db_ok = s
+            .storage
+            .lock()
+            .unwrap()
+            .list_word_states(None)
+            .ok()
+            .is_some_and(|rows| {
+                rows.iter()
+                    .any(|ws| ws.lemma == "habit" && ws.state == WordFamiliarity::Learning)
+            });
+        mem_ok && db_ok
+    });
     assert_eq!(
         state.word_states.get("habit").unwrap().state,
         WordFamiliarity::Learning
@@ -325,7 +363,10 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
 
     let export_path = dir.path().join("backup-user.json");
     state.export_user_data_to_path(export_path.clone());
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "backup-user.json exported", |s| {
+        matches!(&s.export_status, AsyncStatus::Ready(p) if p == &export_path)
+            && export_path.is_file()
+    });
     let raw_backup = std::fs::read_to_string(&export_path).unwrap();
     assert!(!raw_backup.contains("phys-id-1"));
     assert!(!raw_backup.contains("input_device_id"));
@@ -368,7 +409,12 @@ fn quick_dict_drawer_clears_titlebar_and_swaps_results_without_ghosting() {
     state.route = NavRoute::Learn;
     state.quick_dict.open = true;
     state.quick_dict_search_term("zzzzzz");
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "quick dict zzzzzz", |s| {
+        s.quick_dict
+            .result
+            .as_ref()
+            .is_some_and(|r| r.query == "zzzzzz")
+    });
     assert!(state.quick_dict.result.as_ref().unwrap().entry.is_none());
 
     let mut rt = rune::Runtime::new(
@@ -415,7 +461,12 @@ fn quick_dict_drawer_clears_titlebar_and_swaps_results_without_ghosting() {
     // Switch query from not-found `zzzzzz` to multi-word phrase `pay by card`.
     rt.update(|st, _| {
         st.quick_dict_search_term("pay by card");
-        wait_for_events(st, 1);
+        common::wait_until(st, "quick dict swap to pay by card", |s| {
+            s.quick_dict
+                .result
+                .as_ref()
+                .is_some_and(|r| r.query == "pay by card")
+        });
     });
     rt.frame(0.016);
 

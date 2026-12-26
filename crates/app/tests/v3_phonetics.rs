@@ -1,5 +1,6 @@
+mod common;
+
 use std::rc::Rc;
-use std::time::Duration;
 
 use antd_rune::prelude::*;
 use english_ai::AiConfig;
@@ -14,21 +15,6 @@ use english_core::{CefrLevel, MinimalPairDrillKind, PhonemeCategory, PhonemeMast
 use rune::{Key, KeyEvent, Mods, Tx};
 use tempfile::tempdir;
 
-fn wait_for_events(state: &mut AppState, expected_min: usize) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut seen = 0;
-    while seen < expected_min && std::time::Instant::now() < deadline {
-        seen += state.drain_events();
-        if seen < expected_min {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    assert!(
-        seen >= expected_min,
-        "expected >= {expected_min} events, got {seen}"
-    );
-}
-
 #[test]
 fn renders_all_48_vocal_tract_diagrams_and_all_phonetics_sub_views() {
     let dir = tempdir().unwrap();
@@ -36,8 +22,7 @@ fn renders_all_48_vocal_tract_diagrams_and_all_phonetics_sub_views() {
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
     state.speaking_seed_attempted = true;
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     let theme = state.theme();
     let ui = UiCtx::new(
@@ -87,7 +72,9 @@ fn renders_all_48_vocal_tract_diagrams_and_all_phonetics_sub_views() {
         .unwrap()
         .correct_choice;
     state.submit_minimal_pair_choice(1 - expected); // intentional wrong answer
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "confusion recorded", |s| {
+        !s.phonetics.confusions.is_empty()
+    });
     let _ = build_shell(&state, &ui);
     assert!(!state.phonetics.confusions.is_empty());
 
@@ -130,7 +117,9 @@ fn renders_all_48_vocal_tract_diagrams_and_all_phonetics_sub_views() {
             .target_index;
         state.submit_diagnostic_choice(target);
     }
-    wait_for_events(&mut state, 2);
+    common::wait_until(&mut state, "diagnostic saved", |s| {
+        s.phonetics.diagnostics.len() == 1
+    });
     assert!(state.phonetics.diagnostic_summary.is_some());
     assert_eq!(state.phonetics.diagnostics.len(), 1);
     let _ = build_shell(&state, &ui);
@@ -143,14 +132,12 @@ fn phonetics_shortcuts_and_beginner_onboarding_behave_cleanly() {
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
     state.speaking_seed_attempted = true;
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     // A1 onboarding enables kickstart card and persists dismissal.
     state.onboarding.selected_cefr = CefrLevel::A1;
     state.onboarding.start_with_phonetics = true;
-    state.complete_onboarding();
-    wait_for_events(&mut state, 2);
+    common::complete_onboarding_and_wait(&mut state);
     assert!(!state.profile.phonetics_onboarding_done);
     assert!(state.phonetics.kickstart_opted_in);
 
@@ -165,21 +152,33 @@ fn phonetics_shortcuts_and_beginner_onboarding_behave_cleanly() {
     let _ = build_shell(&state, &ui);
 
     state.mark_phonetics_onboarding_done(true);
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "phonetics onboarding done persisted", |s| {
+        s.storage
+            .lock()
+            .unwrap()
+            .get_learner_profile()
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.phonetics_onboarding_done)
+            && s.messages
+                .items
+                .iter()
+                .any(|m| m.key.as_deref() == Some("profile-saved"))
+    });
     assert!(state.profile.phonetics_onboarding_done);
     assert!(!state.phonetics.kickstart_opted_in);
 
     // Upgraded A2-C1 user without opt-in gets phonetics_onboarding_done = true.
     state.onboarding.selected_cefr = CefrLevel::B1;
     state.onboarding.start_with_phonetics = false;
-    state.complete_onboarding();
-    wait_for_events(&mut state, 2);
+    common::complete_onboarding_and_wait(&mut state);
     assert!(state.profile.phonetics_onboarding_done);
 
     // Manual phoneme mastery status update persists.
     state.set_phoneme_mastery_status("v", PhonemeMasteryStatus::Mastered);
-    wait_for_events(&mut state, 1);
-    assert_eq!(state.phonetics.status_of("v"), PhonemeMasteryStatus::Mastered);
+    common::wait_until(&mut state, "phoneme mastery status updated", |s| {
+        s.phonetics.status_of("v") == PhonemeMasteryStatus::Mastered
+    });
 
     // Keyboard shortcuts on Minimal Pairs: Space, 1/2, R, Enter.
     state.set_minimal_pair_drill_kind(MinimalPairDrillKind::AbChoice);

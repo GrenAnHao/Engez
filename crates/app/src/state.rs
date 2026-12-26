@@ -215,6 +215,7 @@ pub struct AppState {
     pub onboarding_completed: bool,
     pub v1_upgrade_banner: bool,
     pub initial_route_resolved: bool,
+    pub snapshot_seq: u64,
     pub onboarding: OnboardingState,
 
     // v2 bundled read-only seeds & cached snapshots
@@ -467,6 +468,7 @@ impl AppState {
             onboarding_completed: false,
             v1_upgrade_banner: false,
             initial_route_resolved: false,
+            snapshot_seq: 0,
             onboarding: OnboardingState::default(),
             placement_bank,
             builtin_lexicon,
@@ -963,6 +965,7 @@ impl AppState {
                 }
                 self.rebuild_review_queue_if_idle();
                 self.sync_wordbook_quiz_for_current();
+                self.snapshot_seq = self.snapshot_seq.saturating_add(1);
             }
             AppEvent::CardsAndStatsRefreshed(snap) => {
                 self.items = snap.items;

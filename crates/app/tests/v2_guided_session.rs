@@ -1,3 +1,5 @@
+mod common;
+
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -18,33 +20,6 @@ use rune::FakeMicrophone;
 use tempfile::tempdir;
 use uuid::Uuid;
 
-fn wait_for_events(state: &mut AppState, expected_min: usize) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut seen = 0;
-    while seen < expected_min && std::time::Instant::now() < deadline {
-        seen += state.drain_events();
-        if seen < expected_min {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    assert!(
-        seen >= expected_min,
-        "expected >= {expected_min} events, got {seen}"
-    );
-}
-
-fn wait_until(state: &mut AppState, mut pred: impl FnMut(&AppState) -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !pred(state) && std::time::Instant::now() < deadline {
-        state.drain_events();
-        if !pred(state) {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    state.drain_events();
-    assert!(pred(state), "timed out waiting for expected state");
-}
-
 #[test]
 fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
     let dir = tempdir().unwrap();
@@ -53,14 +28,12 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
     state.speaking_seed_attempted = true;
 
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     // 1. Day-1 A1 learner with 0 due cards: WarmupReview is skipped gracefully.
     state.onboarding.selected_goals = vec![LearnerGoal::Daily];
     state.onboarding.selected_cefr = CefrLevel::A1;
-    state.complete_onboarding();
-    wait_for_events(&mut state, 2);
+    common::complete_onboarding_and_wait(&mut state);
 
     let first_a1 = state.recommended_unit().unwrap().clone();
     assert_eq!(first_a1.cefr, CefrLevel::A1);
@@ -104,13 +77,28 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
         }
         let _ = build_shell(&state, &ui);
         state.guided_next_step();
-        wait_for_events(&mut state, 1); // UnitProgressSaved
+        state.drain_events();
     }
 
-    wait_until(&mut state, |s| {
-        s.unit_progress
-            .get(&first_a1.id)
-            .is_some_and(|p| p.stage == UnitStage::Completed && p.best_score == Some(100))
+    let first_a1_id = first_a1.id.clone();
+    common::wait_until(&mut state, "A1 unit Completed persisted in memory and SQLite", |s| {
+        let mem_ok = s
+            .unit_progress
+            .get(&first_a1_id)
+            .is_some_and(|p| p.stage == UnitStage::Completed && p.best_score == Some(100));
+        let db_ok = s
+            .storage
+            .lock()
+            .unwrap()
+            .list_unit_progress()
+            .unwrap()
+            .into_iter()
+            .any(|p| {
+                p.unit_id == first_a1_id
+                    && p.stage == UnitStage::Completed
+                    && p.best_score == Some(100)
+            });
+        mem_ok && db_ok
     });
     let prog = state.unit_progress.get(&first_a1.id).unwrap();
     assert_eq!(prog.stage, UnitStage::Completed);
@@ -160,8 +148,8 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
         })
         .unwrap();
     }
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
+    assert_eq!(state.profile.cefr_level, CefrLevel::B1);
 
     let b1_unit = state.recommended_unit().unwrap().clone();
     assert_eq!(b1_unit.cefr, CefrLevel::B1);
@@ -171,7 +159,16 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
         Some(&GuidedStep::WarmupReview)
     );
     state.guided_rate_warmup_card(Rating::Good);
-    wait_for_events(&mut state, 2); // UnitProgressSaved + CardRated
+    common::wait_until(&mut state, "warmup rating review persisted", |s| {
+        !s.reviews.is_empty()
+            && !s
+                .storage
+                .lock()
+                .unwrap()
+                .list_all_reviews()
+                .unwrap()
+                .is_empty()
+    });
     assert_eq!(
         state.guided.as_ref().unwrap().session.current_step(),
         Some(&GuidedStep::UnitListenRead)
@@ -302,8 +299,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
         .unwrap();
     }
 
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     let unit = state.recommended_unit().unwrap().clone();
     state.start_guided_session(&unit.id);
@@ -535,8 +531,7 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
         })
         .unwrap();
     }
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     // Start the first A1 unit ("a1-cafe-order"), which has MultipleChoice (0), Cloze (1), WordOrder (2).
     let cafe_unit = state
@@ -777,8 +772,7 @@ fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
             .unwrap();
         }
     }
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     // 1. A2 unit filters out Dictation via active_drill_indices() and enriches 29k phonetic.
     let a2_unit = state
@@ -931,8 +925,7 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
         })
         .unwrap();
     }
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     // 1. Standalone Review Queue uses unified ActiveRecall engine (Choice -> Typing -> Voice).
     state.start_review_queue();
@@ -1016,7 +1009,10 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
 
     // Rate card via FSRS and verify elapsed_ms persisted via incremental refresh.
     state.rate_current_card(Rating::Good);
-    wait_for_events(&mut state, 2); // CardRated + CardsAndStatsRefreshed
+    common::wait_until(&mut state, "review rating persisted", |s| {
+        s.reviews.len() == 1
+            && s.storage.lock().unwrap().list_all_reviews().unwrap().len() == 1
+    });
     let reviews = state.storage.lock().unwrap().list_all_reviews().unwrap();
     assert_eq!(reviews.len(), 1);
     assert!(reviews[0].elapsed_ms.is_some());
@@ -1047,10 +1043,25 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
 
     // Skip drills with 0 score -> mastery gate keeps unit InProgress (not Completed).
     state.guided_next_step();
-    wait_until(&mut state, |s| {
-        s.unit_progress
-            .get(&cafe.id)
-            .is_some_and(|p| p.best_score == Some(0))
+    let cafe_id = cafe.id.clone();
+    common::wait_until(&mut state, "cafe unit mastery gate persisted", |s| {
+        let mem_ok = s
+            .unit_progress
+            .get(&cafe_id)
+            .is_some_and(|p| p.stage == UnitStage::InProgress && p.best_score == Some(0));
+        let db_ok = s
+            .storage
+            .lock()
+            .unwrap()
+            .list_unit_progress()
+            .unwrap()
+            .into_iter()
+            .any(|p| {
+                p.unit_id == cafe_id
+                    && p.stage == UnitStage::InProgress
+                    && p.best_score == Some(0)
+            });
+        mem_ok && db_ok
     });
     assert_eq!(state.guided.as_ref().unwrap().final_score, Some(0));
     let prog = state.unit_progress.get(&cafe.id).unwrap();
@@ -1077,8 +1088,7 @@ fn batch_enroll_unit_key_vocab_deduplicates_and_renders_in_guided_and_reader() {
         Rc::new(antd_rune::NoopHost),
     );
     state.speaking_seed_attempted = true;
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     let unit = state
         .curriculum_units
@@ -1091,17 +1101,20 @@ fn batch_enroll_unit_key_vocab_deduplicates_and_renders_in_guided_and_reader() {
 
     // First batch enroll creates all key_vocab cards.
     state.add_unit_key_vocab_to_review(&unit);
-    wait_for_events(&mut state, 2); // UnitKeyVocabEnrolled + CardsAndStatsRefreshed
+    common::wait_until(&mut state, "key vocab cards enrolled", |s| {
+        s.cards.len() == expected_count
+    });
     assert_eq!(state.cards.len(), expected_count);
 
     // Second batch enroll creates 0 duplicate cards.
+    let expected_toast = format!("{expected_count} 个核心词组均已在复习队列中");
     state.add_unit_key_vocab_to_review(&unit);
-    wait_for_events(&mut state, 2);
+    common::wait_until(&mut state, "duplicate batch enroll toast", |s| {
+        s.messages.items.iter().any(|m| {
+            m.key.as_deref() == Some("unit-vocab-batch") && m.content.contains(&expected_toast)
+        })
+    });
     assert_eq!(state.cards.len(), expected_count);
-    assert!(state.messages.items.iter().any(|m| {
-        m.key.as_deref() == Some("unit-vocab-batch")
-            && m.content.contains(&format!("{expected_count} 个核心词组均已在复习队列中"))
-    }));
 
     // Render smoke test for Guided Step 3 & Graded Reader batch buttons.
     let theme = state.theme();

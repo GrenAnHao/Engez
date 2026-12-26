@@ -1,3 +1,5 @@
+mod common;
+
 use std::sync::{Arc, Mutex};
 use std::rc::Rc;
 use std::time::Duration;
@@ -16,21 +18,6 @@ use rune::TextEdit;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-fn wait_for_events(state: &mut AppState, expected_min: usize) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut seen = 0;
-    while seen < expected_min && std::time::Instant::now() < deadline {
-        seen += state.drain_events();
-        if seen < expected_min {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    assert!(
-        seen >= expected_min,
-        "expected >= {expected_min} events, got {seen}"
-    );
-}
 
 async fn spawn_ping_server() -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -88,8 +75,7 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
         host,
     );
     state.speaking_seed_attempted = true;
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     // 0. Default AI config points to DeepSeek, and presets populate draft fields cleanly.
     let def_cfg = AiConfig::default();
@@ -109,8 +95,11 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
     assert_eq!(state.settings_draft.model_edit.text, "deepseek-chat");
 
     // 1. CEFR switch persists and updates StageProfile defaults.
+    let before_seq = state.snapshot_seq;
     state.switch_cefr_level(CefrLevel::C1);
-    wait_for_events(&mut state, 2); // ProfileSaved + SnapshotLoaded
+    common::wait_until(&mut state, "CEFR switch to C1 persisted", |s| {
+        s.snapshot_seq > before_seq && s.profile.cefr_level == CefrLevel::C1
+    });
     assert_eq!(state.profile.cefr_level, CefrLevel::C1);
     assert!(state.listening_rate >= 1.1);
 
@@ -122,7 +111,9 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
     state.settings_draft.api_key_edit = TextEdit::new(secret);
     state.settings_draft.model_edit = TextEdit::new("deepseek-chat");
     state.save_and_test_ai_config(true);
-    wait_for_events(&mut state, 2); // AiConfigSaved + AiConnectionTested
+    common::wait_until(&mut state, "AI config saved and tested", |s| {
+        cfg_path.is_file() && matches!(s.settings_draft.test_status, AsyncStatus::Ready(_))
+    });
     assert!(cfg_path.is_file());
     let cfg_raw = std::fs::read_to_string(&cfg_path).unwrap();
     assert!(cfg_raw.contains("chat_path = \"/custom/chat\""));
@@ -153,7 +144,7 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
         .unwrap();
     }
     state.attach_external_ecdict_path(good_dict);
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "good ECDICT attached", |s| s.ecdict_attached);
     assert!(state.ecdict_attached);
     assert!(
         state
@@ -168,17 +159,23 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
     let bad_dict = dir.path().join("bad.sqlite");
     std::fs::write(&bad_dict, b"not a sqlite db").unwrap();
     state.attach_external_ecdict_path(bad_dict);
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "bad ECDICT rejected", |s| !s.ecdict_attached);
     assert!(!state.ecdict_attached);
 
+    state.settings_draft.ecdict_notice = None;
     state.detach_external_ecdict();
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "ECDICT detached", |s| {
+        s.settings_draft.ecdict_notice.is_some() && !s.ecdict_attached
+    });
     assert!(!state.ecdict_attached);
 
     // 4. Full v2 JSON export excludes secrets.
     let export_path = dir.path().join("v2-export.json");
     state.export_all_data_to_path(export_path.clone());
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "v2 export finished", |s| {
+        matches!(&s.export_status, AsyncStatus::Ready(p) if p == &export_path)
+            && export_path.is_file()
+    });
     let raw = std::fs::read_to_string(&export_path).unwrap();
     assert!(!raw.contains(secret), "secret key must never appear in export");
     let decoded: DatabaseExport = serde_json::from_str(&raw).unwrap();
@@ -210,8 +207,7 @@ fn tts_slider_drag_does_not_spam_toasts_and_profile_toasts_deduplicate() {
         Rc::new(antd_rune::NoopHost),
     );
     state.speaking_seed_attempted = true;
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     // Simulating rapid slider drag (on_change) must produce zero toasts and zero DB spam.
     for i in 0..10 {
@@ -224,7 +220,18 @@ fn tts_slider_drag_does_not_spam_toasts_and_profile_toasts_deduplicate() {
 
     // Commit on release persists once and shows a single keyed toast.
     state.commit_tts_rate_preference(0.80);
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "tts rate 0.80 committed", |s| {
+        s.messages.items.iter().any(|m| {
+            m.key.as_deref() == Some("profile-saved") && m.content.contains("0.80×")
+        }) && s
+            .storage
+            .lock()
+            .unwrap()
+            .get_learner_profile()
+            .ok()
+            .flatten()
+            .is_some_and(|p| (p.tts_rate - 0.80).abs() < 1e-4)
+    });
     assert!((state.profile.tts_rate - 0.80).abs() < 1e-4);
     let stored = state.storage.lock().unwrap().get_learner_profile().unwrap().unwrap();
     assert!((stored.tts_rate - 0.80).abs() < 1e-4);
@@ -234,7 +241,19 @@ fn tts_slider_drag_does_not_spam_toasts_and_profile_toasts_deduplicate() {
     // Subsequent commits update the same keyed toast in-place instead of stacking.
     for rate in [0.85f32, 0.90, 0.95] {
         state.commit_tts_rate_preference(rate);
-        wait_for_events(&mut state, 1);
+        let rate_label = format!("{rate:.2}×");
+        common::wait_until(&mut state, "tts rate commit toast updated", |s| {
+            s.messages.items.iter().any(|m| {
+                m.key.as_deref() == Some("profile-saved") && m.content.contains(&rate_label)
+            }) && s
+                .storage
+                .lock()
+                .unwrap()
+                .get_learner_profile()
+                .ok()
+                .flatten()
+                .is_some_and(|p| (p.tts_rate - f64::from(rate)).abs() < 1e-4)
+        });
     }
     assert_eq!(state.messages.items.len(), 1);
     assert!(
@@ -244,9 +263,12 @@ fn tts_slider_drag_does_not_spam_toasts_and_profile_toasts_deduplicate() {
     );
 
     // Rapid CEFR switches must also never stack duplicate "已保存学习画像" toasts.
+    let before_seq = state.snapshot_seq;
     state.switch_cefr_level(CefrLevel::A2);
     state.switch_cefr_level(CefrLevel::B1);
-    wait_for_events(&mut state, 4);
+    common::wait_until(&mut state, "both CEFR switches completed", |s| {
+        s.snapshot_seq >= before_seq + 2
+    });
     let profile_toasts = state
         .messages
         .items
@@ -315,8 +337,7 @@ fn ecdict_one_click_download_extracts_validates_and_attaches() {
         Rc::new(antd_rune::NoopHost),
     );
     state.speaking_seed_attempted = true;
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
     assert!(state.lexicon_count >= 25_000);
     assert!(
         state
@@ -420,12 +441,19 @@ fn daily_goals_persist_and_ecdict_download_cancels_cleanly() {
         Rc::new(antd_rune::NoopHost),
     );
     state.speaking_seed_attempted = true;
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     // 1. Daily goal updates persist and clamp.
     state.set_daily_goals(30, 25);
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "daily goals persisted", |s| {
+        s.storage
+            .lock()
+            .unwrap()
+            .get_learner_profile()
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.daily_minutes == 30 && p.daily_new_words == 25)
+    });
     assert_eq!(state.profile.daily_minutes, 30);
     assert_eq!(state.profile.daily_new_words, 25);
     let stored = state.storage.lock().unwrap().get_learner_profile().unwrap().unwrap();
@@ -507,25 +535,37 @@ fn backup_import_restores_exported_json_into_fresh_app_state() {
         Rc::new(antd_rune::NoopHost),
     );
     src.speaking_seed_attempted = true;
-    src.refresh_all();
-    wait_for_events(&mut src, 1);
+    common::refresh_and_wait(&mut src);
+    let before_seq = src.snapshot_seq;
     src.switch_cefr_level(CefrLevel::B1);
-    wait_for_events(&mut src, 1);
+    common::wait_until(&mut src, "src CEFR switch to B1", |s| {
+        s.snapshot_seq > before_seq && s.profile.cefr_level == CefrLevel::B1
+    });
     src.add_word_to_review(
         "resilient".to_owned(),
         "有弹性的；能迅速恢复的".to_owned(),
         None,
         Some("test".to_owned()),
     );
-    wait_for_events(&mut src, 2);
+    common::wait_until(&mut src, "resilient card enrolled", |s| {
+        s.cards
+            .iter()
+            .any(|c| c.front.eq_ignore_ascii_case("resilient"))
+            && s.storage
+                .lock()
+                .unwrap()
+                .list_cards()
+                .unwrap()
+                .iter()
+                .any(|c| c.front.eq_ignore_ascii_case("resilient"))
+    });
 
     let backup_path = src_dir.path().join("backup-v2.json");
     src.export_all_data_to_path(backup_path.clone());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !backup_path.is_file() && std::time::Instant::now() < deadline {
-        src.drain_events();
-        std::thread::sleep(std::time::Duration::from_millis(15));
-    }
+    common::wait_until(&mut src, "backup-v2.json exported", |s| {
+        matches!(&s.export_status, AsyncStatus::Ready(p) if p == &backup_path)
+            && backup_path.is_file()
+    });
     assert!(backup_path.is_file());
 
     let dst_dir = tempdir().unwrap();
@@ -536,12 +576,14 @@ fn backup_import_restores_exported_json_into_fresh_app_state() {
         Rc::new(antd_rune::NoopHost),
     );
     dst.speaking_seed_attempted = true;
-    dst.refresh_all();
-    wait_for_events(&mut dst, 1);
+    common::refresh_and_wait(&mut dst);
     assert_eq!(dst.cards.len(), 0);
 
+    let before_import = dst.snapshot_seq;
     dst.import_backup_from_path(backup_path);
-    wait_for_events(&mut dst, 2); // BackupImported + SnapshotLoaded
+    common::wait_until(&mut dst, "backup import SnapshotLoaded", |s| {
+        s.snapshot_seq > before_import && matches!(s.import_status, AsyncStatus::Ready(_))
+    });
     assert!(matches!(dst.import_status, AsyncStatus::Ready(_)));
     assert_eq!(dst.profile.cefr_level, CefrLevel::B1);
     assert!(dst.cards.iter().any(|c| c.front.eq_ignore_ascii_case("resilient")));
@@ -611,14 +653,17 @@ fn user_data_paths_are_separated_legacy_migrates_and_tts_cache_clears_safely() {
         Rc::new(antd_rune::NoopHost),
     );
     state.speaking_seed_attempted = true;
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
     state.add_word_to_review("serene".to_owned(), "平静的".to_owned(), None, None);
-    wait_for_events(&mut state, 2);
+    common::wait_until(&mut state, "serene card enrolled", |s| {
+        s.cards.len() == 1 && s.storage.lock().unwrap().list_cards().unwrap().len() == 1
+    });
 
     let out_path = state.paths.backup_dir.join("personal.json");
     state.export_user_data_to_path(out_path.clone());
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "personal.json exported", |s| {
+        matches!(&s.export_status, AsyncStatus::Ready(p) if p == &out_path) && out_path.is_file()
+    });
     let raw = std::fs::read_to_string(&out_path).unwrap();
     assert!(!raw.contains(secret));
     let decoded: DatabaseExport = serde_json::from_str(&raw).unwrap();

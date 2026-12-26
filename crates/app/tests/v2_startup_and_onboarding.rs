@@ -1,5 +1,6 @@
+mod common;
+
 use std::rc::Rc;
-use std::time::Duration;
 
 use antd_rune::prelude::*;
 use english_ai::AiConfig;
@@ -12,21 +13,6 @@ use rusqlite::Connection;
 use tempfile::tempdir;
 use uuid::Uuid;
 
-fn wait_for_events(state: &mut AppState, expected_min: usize) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut seen = 0;
-    while seen < expected_min && std::time::Instant::now() < deadline {
-        seen += state.drain_events();
-        if seen < expected_min {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    assert!(
-        seen >= expected_min,
-        "expected >= {expected_min} events, got {seen}"
-    );
-}
-
 #[test]
 fn clean_startup_seeds_assets_and_routes_to_onboarding() {
     let dir = tempdir().unwrap();
@@ -35,8 +21,7 @@ fn clean_startup_seeds_assets_and_routes_to_onboarding() {
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
     state.speaking_seed_attempted = true;
 
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     assert_eq!(state.route, NavRoute::Onboarding);
     assert!(!state.v1_upgrade_banner);
@@ -50,8 +35,7 @@ fn clean_startup_seeds_assets_and_routes_to_onboarding() {
     state.toggle_onboarding_goal(LearnerGoal::Career);
     state.onboarding.selected_cefr = CefrLevel::B1;
     state.onboarding.daily_minutes = 20;
-    state.complete_onboarding();
-    wait_for_events(&mut state, 2); // ProfileSaved + SnapshotLoaded
+    common::complete_onboarding_and_wait(&mut state);
 
     assert_eq!(state.route, NavRoute::Learn);
     assert!(state.onboarding_completed);
@@ -82,8 +66,7 @@ fn clean_startup_seeds_assets_and_routes_to_onboarding() {
         host2,
     );
     state2.speaking_seed_attempted = true;
-    state2.refresh_all();
-    wait_for_events(&mut state2, 1);
+    common::refresh_and_wait(&mut state2);
     assert_eq!(state2.route, NavRoute::Learn);
     assert_eq!(state2.profile.cefr_level, CefrLevel::B1);
 }
@@ -132,8 +115,7 @@ fn v1_database_upgrade_sets_banner_and_adaptive_placement_test_persists() {
         host,
     );
     state.speaking_seed_attempted = true;
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     assert_eq!(state.route, NavRoute::Onboarding);
     assert!(state.v1_upgrade_banner);
@@ -159,8 +141,7 @@ fn v1_database_upgrade_sets_banner_and_adaptive_placement_test_persists() {
     assert!(result.recommended_level >= CefrLevel::B2);
     assert_eq!(result.total_questions, 10);
 
-    state.complete_onboarding();
-    wait_for_events(&mut state, 2); // ProfileSaved + SnapshotLoaded
+    common::complete_onboarding_and_wait(&mut state);
     assert_eq!(state.route, NavRoute::Learn);
     assert!(!state.v1_upgrade_banner);
     assert!(state.profile.cefr_level >= CefrLevel::B2);

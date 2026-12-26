@@ -1,3 +1,5 @@
+mod common;
+
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -18,28 +20,12 @@ use rune::{FakeMicrophone, Key, KeyEvent, Mods, Tx};
 use tempfile::tempdir;
 use uuid::Uuid;
 
-fn wait_for_events(state: &mut AppState, expected_min: usize) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(6);
-    let mut seen = 0;
-    while seen < expected_min && std::time::Instant::now() < deadline {
-        seen += state.drain_events();
-        if seen < expected_min {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    assert!(
-        seen >= expected_min,
-        "expected >= {expected_min} events, got {seen}"
-    );
-}
-
 fn new_test_state(dir: &std::path::Path) -> AppState {
     let paths = AppPaths::from_root(dir.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
     state.speaking_seed_attempted = true;
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
     state
 }
 
@@ -87,12 +73,13 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
     }];
     state.wordbook_study.spelling_edit = rune::TextEdit::new("recieve");
     state.wordbook_submit_spelling();
-    wait_for_events(&mut state, 1);
-    assert!(state.mistakes.iter().any(|m| {
-        m.source == Some(MistakeSource::Spelling)
-            && m.error_tag.as_deref() == Some(MistakeErrorTag::SPELLING_TRANSPOSITION)
-            && m.corrected == "receive"
-    }));
+    common::wait_until(&mut state, "spelling mistake captured", |s| {
+        s.mistakes.iter().any(|m| {
+            m.source == Some(MistakeSource::Spelling)
+                && m.error_tag.as_deref() == Some(MistakeErrorTag::SPELLING_TRANSPOSITION)
+                && m.corrected == "receive"
+        })
+    });
 
     // 2. Minimal-pair wrong choice -> pronunciation + canonical phoneme_pair_key
     state.start_minimal_pair_pack("cn-dental-fricative");
@@ -105,7 +92,11 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
         .unwrap()
         .correct_choice;
     state.submit_minimal_pair_choice(1 - expected);
-    wait_for_events(&mut state, 2);
+    common::wait_until(&mut state, "pronunciation mistake captured", |s| {
+        s.mistakes
+            .iter()
+            .any(|m| m.source == Some(MistakeSource::Pronunciation) && m.phoneme_pair_key.is_some())
+    });
     let pron_mistake = state
         .mistakes
         .iter()
@@ -123,16 +114,22 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
     // 3. Graded listening dictation failure + 1-click cause tagging
     let unit = state.curriculum_units.first().cloned().unwrap();
     state.submit_graded_listening_attempt(&unit, 0, "wrong attempt".to_owned());
-    wait_for_events(&mut state, 2);
+    common::wait_until(&mut state, "listening mistake captured", |s| {
+        s.mistakes_ui
+            .last_graded_listening_mistake_id
+            .contains_key(&0)
+    });
     let listen_mid = *state
         .mistakes_ui
         .last_graded_listening_mistake_id
         .get(&0)
         .expect("expected listening mistake id");
     state.tag_listening_mistake(listen_mid, MistakeErrorTag::LISTENING_LINKING);
-    wait_for_events(&mut state, 1);
-    let tagged = state.mistakes.iter().find(|m| m.id == listen_mid).unwrap();
-    assert_eq!(tagged.error_tag.as_deref(), Some(MistakeErrorTag::LISTENING_LINKING));
+    common::wait_until(&mut state, "listening mistake tagged", |s| {
+        s.mistakes.iter().any(|m| {
+            m.id == listen_mid && m.error_tag.as_deref() == Some(MistakeErrorTag::LISTENING_LINKING)
+        })
+    });
 
     // 4. Offline remediation builds without AI, rotates formats, and handles shortcuts
     state.route = NavRoute::Library;
@@ -149,8 +146,15 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
     assert_eq!(first_kind, RemediationDrillKind::Spelling);
     state.mistakes_ui.remediation_input_edit = rune::TextEdit::new("receive");
     state.submit_remediation_typing();
-    wait_for_events(&mut state, 1);
-    assert!(state.mistakes_ui.remediation_last_feedback.as_ref().unwrap().passed);
+    common::wait_until(&mut state, "remediation typing persisted", |s| {
+        s.mistakes_ui
+            .remediation_last_feedback
+            .as_ref()
+            .is_some_and(|f| f.passed)
+            && s.mistakes
+                .iter()
+                .any(|m| m.corrected == "receive" && m.correct_streak >= 1)
+    });
 
     // Ctrl chord ignored; plain Enter advances
     let mut tx = Tx::default();
@@ -326,7 +330,13 @@ fn shadowing_state_machine_analysis_whisper_diff_and_charts() {
         other => panic!("expected Ready ASR status, got {other:?}"),
     }
     state.shadowing_save_missed_words_to_mistakes();
-    wait_for_events(&mut state, 2);
+    common::wait_until(&mut state, "shadowing missed words captured", |s| {
+        s.mistakes
+            .iter()
+            .filter(|m| m.error_tag.as_deref() == Some(MistakeErrorTag::SPEAKING_MISSED_WORD))
+            .count()
+            >= 2
+    });
 
     // Headless render in both light & dark themes across reference-curve and CMUdict-guide modes.
     let ref_a = analyze_audio_file(&ref_wav, None).unwrap();
