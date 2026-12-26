@@ -1,0 +1,176 @@
+[
+  {
+    "id": "cn-dental-fricative",
+    "title": "咬舌齿间音 /θ/-/s/ 与 /ð/-/z/",
+    "subtitle": "think vs sink · breathe vs breeze",
+    "phoneme_pairs": [["th", "s"], ["dh", "z"]],
+    "quick_diagnostic": true,
+    "why_confused_zh": "汉语没有把舌尖放到上下齿之间的摩擦音，初学者本能地把舌尖缩回口腔，用最接近的 /s/ 或 /z/ 代替，导致 think 和 sink 听起来完全一样。",
+    "articulation_tip_zh": "发 /θ/、/ð/ 时舌尖轻贴上下门牙间并微微露出，气流柔软发散；发 /s/、/z/ 时舌尖退回上齿龈内侧，气流尖锐集中。清浊区别仅在于声带是否振动。",
+    "pairs": [
+      { "word_a": "think", "ipa_a": "/θɪŋk/", "zh_a": "思考", "phoneme_a": "th", "word_b": "sink", "ipa_b": "/sɪŋk/", "zh_b": "下沉", "phoneme_b": "s" },
+      { "word_a": "thank", "ipa_a": "/θæŋk/", "zh_a": "感谢", "phoneme_a": "th", "word_b": "sank", "ipa_b": "/sæŋk/", "zh_b": "下沉（过去式）", "phoneme_b": "s" },
+      { "word_a": "thick", "ipa_a": "/θɪk/", "zh_a": "厚的", "phoneme_a": "th", "word_b": "sick", "ipa_b": "/sɪk/", "zh_b": "生病的", "phoneme_b": "s" },
+      { "word_a": "thumb", "ipa_a": "/θʌm/", "zh_a": "拇指", "phoneme_a": "th", "word_b": "sum", "ipa_b": "/sʌm/", "zh_b": "总和", "phoneme_b": "s" },
+      { "word_a": "mouth", "ipa_a": "/maʊθ/", "zh_a": "嘴", "phoneme_a": "th", "word_b": "mouse", "ipa_b": "/maʊs/", "zh_b": "老鼠", "phoneme_b": "s" },
+      { "word_a": "path", "ipa_a": "/pæθ/", "zh_a": "小路", "phoneme_a": "th", "word_b": "pass", "ipa_b": "/pæs/", "zh_b": "通过", "phoneme_b": "s" },
+      { "word_a": "thing", "ipa_a": "/θɪŋ/", "zh_a": "事情", "phoneme_a": "th", "word_b": "sing", "ipa_b": "/sɪŋ/", "zh_b": "唱歌", "phoneme_b": "s" },
+      { "word_a": "math", "ipa_a": "/mæθ/", "zh_a": "数学", "phoneme_a": "th", "word_b": "mass", "ipa_b": "/mæs/", "zh_b": "质量/大量", "phoneme_b": "s" },
+      { "word_a": "breathe", "ipa_a": "/briːð/", "zh_a": "呼吸", "phoneme_a": "dh", "word_b": "breeze", "ipa_b": "/briːz/", "zh_b": "微风", "phoneme_b": "z" },
+      { "word_a": "clothing", "ipa_a": "/ˈkloʊðɪŋ/", "zh_a": "衣物", "phoneme_a": "dh", "word_b": "closing", "ipa_b": "/ˈkloʊzɪŋ/", "zh_b": "关闭/结尾", "phoneme_b": "z" },
+      { "word_a": "then", "ipa_a": "/ðen/", "zh_a": "那么", "phoneme_a": "dh", "word_b": "zen", "ipa_b": "/zen/", "zh_b": "禅", "phoneme_b": "z" }
+    ]
+  },
+  {
+    "id": "cn-labiodental-v-w",
+    "title": "咬唇浊摩擦 /v/ 与圆唇 /w/",
+    "subtitle": "vine vs wine · vest vs west",
+    "phoneme_pairs": [["v", "w"]],
+    "quick_diagnostic": true,
+    "why_confused_zh": "普通话声母没有 /v/，学习者看到字母 v 容易习惯性圆唇滑读成 /w/，造成 vine/wine、very/wery、vest/west 混淆。",
+    "articulation_tip_zh": "发 /v/ 时上牙轻咬下嘴唇内侧并振动声带，能听到明显摩擦嗡鸣；发 /w/ 时牙齿绝不碰下唇，而是双唇收圆前撅迅速滑开。",
+    "pairs": [
+      { "word_a": "vine", "ipa_a": "/vaɪn/", "zh_a": "藤蔓", "phoneme_a": "v", "word_b": "wine", "ipa_b": "/waɪn/", "zh_b": "葡萄酒", "phoneme_b": "w" },
+      { "word_a": "vest", "ipa_a": "/vest/", "zh_a": "背心", "phoneme_a": "v", "word_b": "west", "ipa_b": "/west/", "zh_b": "西方", "phoneme_b": "w" },
+      { "word_a": "vet", "ipa_a": "/vet/", "zh_a": "兽医", "phoneme_a": "v", "word_b": "wet", "ipa_b": "/wet/", "zh_b": "湿的", "phoneme_b": "w" },
+      { "word_a": "veil", "ipa_a": "/veɪl/", "zh_a": "面纱", "phoneme_a": "v", "word_b": "whale", "ipa_b": "/weɪl/", "zh_b": "鲸鱼", "phoneme_b": "w" },
+      { "word_a": "vow", "ipa_a": "/vaʊ/", "zh_a": "誓言", "phoneme_a": "v", "word_b": "wow", "ipa_b": "/waʊ/", "zh_b": "哇", "phoneme_b": "w" },
+      { "word_a": "verse", "ipa_a": "/vɝːs/", "zh_a": "诗句", "phoneme_a": "v", "word_b": "worse", "ipa_b": "/wɝːs/", "zh_b": "更差的", "phoneme_b": "w" },
+      { "word_a": "vary", "ipa_a": "/ˈveri/", "zh_a": "变化", "phoneme_a": "v", "word_b": "wary", "ipa_b": "/ˈweri/", "zh_b": "谨慎的", "phoneme_b": "w" },
+      { "word_a": "vent", "ipa_a": "/vent/", "zh_a": "通风口", "phoneme_a": "v", "word_b": "went", "ipa_b": "/went/", "zh_b": "去（过去式）", "phoneme_b": "w" },
+      { "word_a": "veal", "ipa_a": "/viːl/", "zh_a": "小牛肉", "phoneme_a": "v", "word_b": "wheel", "ipa_b": "/wiːl/", "zh_b": "车轮", "phoneme_b": "w" },
+      { "word_a": "viper", "ipa_a": "/ˈvaɪpər/", "zh_a": "毒蛇", "phoneme_a": "v", "word_b": "wiper", "ipa_b": "/ˈwaɪpər/", "zh_b": "雨刷", "phoneme_b": "w" }
+    ]
+  },
+  {
+    "id": "cn-liquid-l-n-r",
+    "title": "边音 /l/、鼻音 /n/ 与卷舌 /r/",
+    "subtitle": "light vs night · light vs right",
+    "phoneme_pairs": [["l", "n"], ["l", "r"]],
+    "quick_diagnostic": true,
+    "why_confused_zh": "部分方言地区不区分 n/l，同时日语/汉语听感迁移容易让学习者在 /l/ 与 /r/ 之间失准，导致 light、night、right 三词混听。",
+    "articulation_tip_zh": "/l/ 舌尖抵上齿龈、气流从舌两侧绕出（口腔音）；/n/ 舌尖同样抵上齿龈但气流走鼻腔；/r/ 舌尖悬空微卷不碰上腭，且嘴唇轻圆。",
+    "pairs": [
+      { "word_a": "light", "ipa_a": "/laɪt/", "zh_a": "光/轻的", "phoneme_a": "l", "word_b": "night", "ipa_b": "/naɪt/", "zh_b": "夜晚", "phoneme_b": "n" },
+      { "word_a": "low", "ipa_a": "/loʊ/", "zh_a": "低的", "phoneme_a": "l", "word_b": "no", "ipa_b": "/noʊ/", "zh_b": "不", "phoneme_b": "n" },
+      { "word_a": "line", "ipa_a": "/laɪn/", "zh_a": "线条", "phoneme_a": "l", "word_b": "nine", "ipa_b": "/naɪn/", "zh_b": "九", "phoneme_b": "n" },
+      { "word_a": "let", "ipa_a": "/let/", "zh_a": "让/允许", "phoneme_a": "l", "word_b": "net", "ipa_b": "/net/", "zh_b": "网", "phoneme_b": "n" },
+      { "word_a": "lot", "ipa_a": "/lɑːt/", "zh_a": "许多", "phoneme_a": "l", "word_b": "not", "ipa_b": "/nɑːt/", "zh_b": "不", "phoneme_b": "n" },
+      { "word_a": "light", "ipa_a": "/laɪt/", "zh_a": "光线", "phoneme_a": "l", "word_b": "right", "ipa_b": "/raɪt/", "zh_b": "正确/右边", "phoneme_b": "r" },
+      { "word_a": "lock", "ipa_a": "/lɑːk/", "zh_a": "锁", "phoneme_a": "l", "word_b": "rock", "ipa_b": "/rɑːk/", "zh_b": "岩石", "phoneme_b": "r" },
+      { "word_a": "long", "ipa_a": "/lɔːŋ/", "zh_a": "长的", "phoneme_a": "l", "word_b": "wrong", "ipa_b": "/rɔːŋ/", "zh_b": "错误的", "phoneme_b": "r" },
+      { "word_a": "play", "ipa_a": "/pleɪ/", "zh_a": "玩耍", "phoneme_a": "l", "word_b": "pray", "ipa_b": "/preɪ/", "zh_b": "祈祷", "phoneme_b": "r" },
+      { "word_a": "glass", "ipa_a": "/ɡlæs/", "zh_a": "玻璃杯", "phoneme_a": "l", "word_b": "grass", "ipa_b": "/ɡræs/", "zh_b": "草地", "phoneme_b": "r" },
+      { "word_a": "fly", "ipa_a": "/flaɪ/", "zh_a": "飞", "phoneme_a": "l", "word_b": "fry", "ipa_b": "/fraɪ/", "zh_b": "油炸", "phoneme_b": "r" }
+    ]
+  },
+  {
+    "id": "cn-vowel-ih-iy",
+    "title": "松短 /ɪ/ 与紧长 /iː/",
+    "subtitle": "ship vs sheep · pill vs peel",
+    "phoneme_pairs": [["ih", "iy"]],
+    "quick_diagnostic": true,
+    "why_confused_zh": "汉语只有一个「衣」音，学习者常以为 /ɪ/ 只是缩短版的 /iː/，忽略了舌位高低和肌肉松紧才是核心差异。",
+    "articulation_tip_zh": "发 /iː/ 嘴角拉开微笑、舌前部紧贴高处；发 /ɪ/ 下巴略放松、嘴角回收到自然状态、声音短促松弛，听起来略带一点「诶」的影子。",
+    "pairs": [
+      { "word_a": "ship", "ipa_a": "/ʃɪp/", "zh_a": "船", "phoneme_a": "ih", "word_b": "sheep", "ipa_b": "/ʃiːp/", "zh_b": "绵羊", "phoneme_b": "iy" },
+      { "word_a": "pill", "ipa_a": "/pɪl/", "zh_a": "药丸", "phoneme_a": "ih", "word_b": "peel", "ipa_b": "/piːl/", "zh_b": "果皮/削皮", "phoneme_b": "iy" },
+      { "word_a": "sit", "ipa_a": "/sɪt/", "zh_a": "坐", "phoneme_a": "ih", "word_b": "seat", "ipa_b": "/siːt/", "zh_b": "座位", "phoneme_b": "iy" },
+      { "word_a": "bit", "ipa_a": "/bɪt/", "zh_a": "一点", "phoneme_a": "ih", "word_b": "beat", "ipa_b": "/biːt/", "zh_b": "敲打/击败", "phoneme_b": "iy" },
+      { "word_a": "fill", "ipa_a": "/fɪl/", "zh_a": "填满", "phoneme_a": "ih", "word_b": "feel", "ipa_b": "/fiːl/", "zh_b": "感觉", "phoneme_b": "iy" },
+      { "word_a": "slip", "ipa_a": "/slɪp/", "zh_a": "滑倒", "phoneme_a": "ih", "word_b": "sleep", "ipa_b": "/sliːp/", "zh_b": "睡觉", "phoneme_b": "iy" },
+      { "word_a": "fit", "ipa_a": "/fɪt/", "zh_a": "合身/健康", "phoneme_a": "ih", "word_b": "feet", "ipa_b": "/fiːt/", "zh_b": "脚（复数）", "phoneme_b": "iy" },
+      { "word_a": "hit", "ipa_a": "/hɪt/", "zh_a": "击打", "phoneme_a": "ih", "word_b": "heat", "ipa_b": "/hiːt/", "zh_b": "热量", "phoneme_b": "iy" },
+      { "word_a": "lip", "ipa_a": "/lɪp/", "zh_a": "嘴唇", "phoneme_a": "ih", "word_b": "leap", "ipa_b": "/liːp/", "zh_b": "跳跃", "phoneme_b": "iy" },
+      { "word_a": "rich", "ipa_a": "/rɪtʃ/", "zh_a": "富有的", "phoneme_a": "ih", "word_b": "reach", "ipa_b": "/riːtʃ/", "zh_b": "到达", "phoneme_b": "iy" }
+    ]
+  },
+  {
+    "id": "cn-vowel-ae-e",
+    "title": "大口 /æ/ 与半开 /e/",
+    "subtitle": "bad vs bed · man vs men",
+    "phoneme_pairs": [["ae", "eh"]],
+    "quick_diagnostic": true,
+    "why_confused_zh": "汉语没有 /æ/ 这种既靠前又张大嘴的元音，学习者开口度不足时，bad、man、pan 会直接退化成 bed、men、pen。",
+    "articulation_tip_zh": "发 /æ/ 时下巴明显拉开（约两指宽）并把舌前部压低；发 /e/ 时开口减小一半（约一指宽），声音干净短促。",
+    "pairs": [
+      { "word_a": "bad", "ipa_a": "/bæd/", "zh_a": "坏的", "phoneme_a": "ae", "word_b": "bed", "ipa_b": "/bed/", "zh_b": "床", "phoneme_b": "eh" },
+      { "word_a": "man", "ipa_a": "/mæn/", "zh_a": "男人", "phoneme_a": "ae", "word_b": "men", "ipa_b": "/men/", "zh_b": "男人们", "phoneme_b": "eh" },
+      { "word_a": "pan", "ipa_a": "/pæn/", "zh_a": "平底锅", "phoneme_a": "ae", "word_b": "pen", "ipa_b": "/pen/", "zh_b": "钢笔", "phoneme_b": "eh" },
+      { "word_a": "sad", "ipa_a": "/sæd/", "zh_a": "伤心的", "phoneme_a": "ae", "word_b": "said", "ipa_b": "/sed/", "zh_b": "说（过去式）", "phoneme_b": "eh" },
+      { "word_a": "bag", "ipa_a": "/bæɡ/", "zh_a": "包", "phoneme_a": "ae", "word_b": "beg", "ipa_b": "/beɡ/", "zh_b": "恳求", "phoneme_b": "eh" },
+      { "word_a": "bat", "ipa_a": "/bæt/", "zh_a": "球拍/蝙蝠", "phoneme_a": "ae", "word_b": "bet", "ipa_b": "/bet/", "zh_b": "打赌", "phoneme_b": "eh" },
+      { "word_a": "mat", "ipa_a": "/mæt/", "zh_a": "垫子", "phoneme_a": "ae", "word_b": "met", "ipa_b": "/met/", "zh_b": "遇见（过去式）", "phoneme_b": "eh" },
+      { "word_a": "land", "ipa_a": "/lænd/", "zh_a": "陆地", "phoneme_a": "ae", "word_b": "lend", "ipa_b": "/lend/", "zh_b": "借出", "phoneme_b": "eh" },
+      { "word_a": "band", "ipa_a": "/bænd/", "zh_a": "乐队", "phoneme_a": "ae", "word_b": "bend", "ipa_b": "/bend/", "zh_b": "弯曲", "phoneme_b": "eh" },
+      { "word_a": "flash", "ipa_a": "/flæʃ/", "zh_a": "闪光", "phoneme_a": "ae", "word_b": "flesh", "ipa_b": "/fleʃ/", "zh_b": "果肉/血肉", "phoneme_b": "eh" }
+    ]
+  },
+  {
+    "id": "cn-vowel-uh-uw",
+    "title": "松短 /ʊ/ 与紧长 /uː/",
+    "subtitle": "full vs fool · pull vs pool",
+    "phoneme_pairs": [["uh", "uw"]],
+    "quick_diagnostic": false,
+    "why_confused_zh": "和 /ɪ/-/iː/ 一样，汉语只有一个「乌」音，容易把松弛的 /ʊ/ 发成撅嘴紧绷的 /uː/，导致 full 与 fool、pull 与 pool 不分。",
+    "articulation_tip_zh": "发 /uː/ 时双唇紧收成小圆孔并略前突；发 /ʊ/ 时嘴唇和脸颊完全放松微圆，声音短促偏央，不要用力撅嘴。",
+    "pairs": [
+      { "word_a": "full", "ipa_a": "/fʊl/", "zh_a": "满的", "phoneme_a": "uh", "word_b": "fool", "ipa_b": "/fuːl/", "zh_b": "傻瓜", "phoneme_b": "uw" },
+      { "word_a": "pull", "ipa_a": "/pʊl/", "zh_a": "拉", "phoneme_a": "uh", "word_b": "pool", "ipa_b": "/puːl/", "zh_b": "泳池", "phoneme_b": "uw" },
+      { "word_a": "look", "ipa_a": "/lʊk/", "zh_a": "看", "phoneme_a": "uh", "word_b": "luke", "ipa_b": "/luːk/", "zh_b": "卢克（名）", "phoneme_b": "uw" },
+      { "word_a": "soot", "ipa_a": "/sʊt/", "zh_a": "煤烟", "phoneme_a": "uh", "word_b": "suit", "ipa_b": "/suːt/", "zh_b": "西装", "phoneme_b": "uw" },
+      { "word_a": "wood", "ipa_a": "/wʊd/", "zh_a": "木头", "phoneme_a": "uh", "word_b": "wooed", "ipa_b": "/wuːd/", "zh_b": "追求（过去式）", "phoneme_b": "uw" },
+      { "word_a": "stood", "ipa_a": "/stʊd/", "zh_a": "站立（过去式）", "phoneme_a": "uh", "word_b": "stewed", "ipa_b": "/stuːd/", "zh_b": "炖煮（过去式）", "phoneme_b": "uw" },
+      { "word_a": "could", "ipa_a": "/kʊd/", "zh_a": "可以", "phoneme_a": "uh", "word_b": "cooed", "ipa_b": "/kuːd/", "zh_b": "咕咕叫（过去式）", "phoneme_b": "uw" },
+      { "word_a": "cookie", "ipa_a": "/ˈkʊki/", "zh_a": "饼干", "phoneme_a": "uh", "word_b": "kooky", "ipa_b": "/ˈkuːki/", "zh_b": "古怪的", "phoneme_b": "uw" },
+      { "word_a": "cooks", "ipa_a": "/kʊks/", "zh_a": "厨师/烹饪", "phoneme_a": "uh", "word_b": "kooks", "ipa_b": "/kuːks/", "zh_b": "怪人们", "phoneme_b": "uw" },
+      { "word_a": "would", "ipa_a": "/wʊd/", "zh_a": "将会/愿意", "phoneme_a": "uh", "word_b": "wooed", "ipa_b": "/wuːd/", "zh_b": "追求（过去式）", "phoneme_b": "uw" }
+    ]
+  },
+  {
+    "id": "cn-sibilant-sh-s-ch",
+    "title": "龈后摩擦 /ʃ/-/s/ 与破擦 /tʃ/-/tr/",
+    "subtitle": "she vs see · chip vs trip",
+    "phoneme_pairs": [["sh", "s"], ["ch", "tr"]],
+    "quick_diagnostic": false,
+    "why_confused_zh": "平翘舌迁移会导致 /ʃ/ 与 /s/ 互换（she/see、ship/sip）；此外 /tʃ/ 与辅音连缀 /tr/ 听感接近，常在 chip/trip 上出错。",
+    "articulation_tip_zh": "/ʃ/ 嘴唇微圆前突、舌面靠后；/s/ 嘴角展开、舌尖靠前；/tʃ/ 不卷舌且气流爆发短促，/tr/ 嘴唇更圆并带明显卷舌过渡 /r/。",
+    "pairs": [
+      { "word_a": "she", "ipa_a": "/ʃiː/", "zh_a": "她", "phoneme_a": "sh", "word_b": "see", "ipa_b": "/siː/", "zh_b": "看见", "phoneme_b": "s" },
+      { "word_a": "ship", "ipa_a": "/ʃɪp/", "zh_a": "船", "phoneme_a": "sh", "word_b": "sip", "ipa_b": "/sɪp/", "zh_b": "小口啜饮", "phoneme_b": "s" },
+      { "word_a": "sheet", "ipa_a": "/ʃiːt/", "zh_a": "床单/纸张", "phoneme_a": "sh", "word_b": "seat", "ipa_b": "/siːt/", "zh_b": "座位", "phoneme_b": "s" },
+      { "word_a": "short", "ipa_a": "/ʃɔːrt/", "zh_a": "短的", "phoneme_a": "sh", "word_b": "sort", "ipa_b": "/sɔːrt/", "zh_b": "分类/种类", "phoneme_b": "s" },
+      { "word_a": "show", "ipa_a": "/ʃoʊ/", "zh_a": "展示", "phoneme_a": "sh", "word_b": "so", "ipa_b": "/soʊ/", "zh_b": "所以", "phoneme_b": "s" },
+      { "word_a": "shy", "ipa_a": "/ʃaɪ/", "zh_a": "害羞的", "phoneme_a": "sh", "word_b": "sigh", "ipa_b": "/saɪ/", "zh_b": "叹气", "phoneme_b": "s" },
+      { "word_a": "clash", "ipa_a": "/klæʃ/", "zh_a": "冲突", "phoneme_a": "sh", "word_b": "class", "ipa_b": "/klæs/", "zh_b": "班级", "phoneme_b": "s" },
+      { "word_a": "mesh", "ipa_a": "/meʃ/", "zh_a": "网眼", "phoneme_a": "sh", "word_b": "mess", "ipa_b": "/mes/", "zh_b": "混乱", "phoneme_b": "s" },
+      { "word_a": "chip", "ipa_a": "/tʃɪp/", "zh_a": "薯片/芯片", "phoneme_a": "ch", "word_b": "trip", "ipa_b": "/trɪp/", "zh_b": "旅行", "phoneme_b": "tr" },
+      { "word_a": "chain", "ipa_a": "/tʃeɪn/", "zh_a": "链条", "phoneme_a": "ch", "word_b": "train", "ipa_b": "/treɪn/", "zh_b": "火车", "phoneme_b": "tr" },
+      { "word_a": "chase", "ipa_a": "/tʃeɪs/", "zh_a": "追逐", "phoneme_a": "ch", "word_b": "trace", "ipa_b": "/treɪs/", "zh_b": "追踪/痕迹", "phoneme_b": "tr" },
+      { "word_a": "chance", "ipa_a": "/tʃæns/", "zh_a": "机会", "phoneme_a": "ch", "word_b": "trance", "ipa_b": "/træns/", "zh_b": "出神状态", "phoneme_b": "tr" },
+      { "word_a": "chew", "ipa_a": "/tʃuː/", "zh_a": "咀嚼", "phoneme_a": "ch", "word_b": "true", "ipa_b": "/truː/", "zh_b": "真实的", "phoneme_b": "tr" }
+    ]
+  },
+  {
+    "id": "cn-final-stops",
+    "title": "词尾清浊爆破音（防加 /ə/）",
+    "subtitle": "bat vs bad · cap vs cab · back vs bag",
+    "phoneme_pairs": [["t", "d"], ["p", "b"], ["k", "g"]],
+    "quick_diagnostic": false,
+    "why_confused_zh": "汉语普通话音节不以爆破辅音收尾，初学者容易在词尾多加一个「特/普/克」（/ə/），或者把词尾浊辅音全部清化。",
+    "articulation_tip_zh": "辨别词尾清浊最有效的线索是前面的元音长度：浊音前元音更长（bad、cab、bag），清音前元音更短促（bat、cap、back）。同时收尾时干脆闭合，切勿拖出 /ə/。",
+    "pairs": [
+      { "word_a": "bat", "ipa_a": "/bæt/", "zh_a": "球拍/蝙蝠", "phoneme_a": "t", "word_b": "bad", "ipa_b": "/bæd/", "zh_b": "坏的", "phoneme_b": "d" },
+      { "word_a": "pat", "ipa_a": "/pæt/", "zh_a": "轻拍", "phoneme_a": "t", "word_b": "pad", "ipa_b": "/pæd/", "zh_b": "便签/垫", "phoneme_b": "d" },
+      { "word_a": "seat", "ipa_a": "/siːt/", "zh_a": "座位", "phoneme_a": "t", "word_b": "seed", "ipa_b": "/siːd/", "zh_b": "种子", "phoneme_b": "d" },
+      { "word_a": "coat", "ipa_a": "/koʊt/", "zh_a": "外套", "phoneme_a": "t", "word_b": "code", "ipa_b": "/koʊd/", "zh_b": "代码", "phoneme_b": "d" },
+      { "word_a": "cap", "ipa_a": "/kæp/", "zh_a": "帽子", "phoneme_a": "p", "word_b": "cab", "ipa_b": "/kæb/", "zh_b": "出租车", "phoneme_b": "b" },
+      { "word_a": "rip", "ipa_a": "/rɪp/", "zh_a": "撕破", "phoneme_a": "p", "word_b": "rib", "ipa_b": "/rɪb/", "zh_b": "肋骨", "phoneme_b": "b" },
+      { "word_a": "rope", "ipa_a": "/roʊp/", "zh_a": "绳子", "phoneme_a": "p", "word_b": "robe", "ipa_b": "/roʊb/", "zh_b": "长袍", "phoneme_b": "b" },
+      { "word_a": "back", "ipa_a": "/bæk/", "zh_a": "后面", "phoneme_a": "k", "word_b": "bag", "ipa_b": "/bæɡ/", "zh_b": "包", "phoneme_b": "g" },
+      { "word_a": "pick", "ipa_a": "/pɪk/", "zh_a": "挑选", "phoneme_a": "k", "word_b": "pig", "ipa_b": "/pɪɡ/", "zh_b": "猪", "phoneme_b": "g" },
+      { "word_a": "rack", "ipa_a": "/ræk/", "zh_a": "架子", "phoneme_a": "k", "word_b": "rag", "ipa_b": "/ræɡ/", "zh_b": "抹布", "phoneme_b": "g" },
+      { "word_a": "leak", "ipa_a": "/liːk/", "zh_a": "泄漏", "phoneme_a": "k", "word_b": "league", "ipa_b": "/liːɡ/", "zh_b": "联盟", "phoneme_b": "g" }
+    ]
+  }
+]

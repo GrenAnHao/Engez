@@ -27,6 +27,9 @@ use uuid::Uuid;
 use crate::events::{AppEvent, AppSnapshot, AsyncStatus, ErrorScope};
 use crate::paths::{AppPaths, wav_duration_ms};
 use crate::review_engine::ActiveRecallState;
+use crate::state_mistakes::MistakesUiState;
+use crate::state_phonetics::PhoneticsState;
+use crate::state_shadowing::ShadowingState;
 use crate::state_v2::{
     GradedListeningState, GuidedSessionState, OnboardingState, RoleplayState, SettingsDraft,
     TtsRuntimeState, WordLookupState,
@@ -35,6 +38,7 @@ use crate::wordbook_study::WordbookStudyState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PracticeTab {
+    Phonetics,
     Wordbook,
     GradedReader,
     Listening,
@@ -45,6 +49,7 @@ pub enum PracticeTab {
 impl PracticeTab {
     pub const fn key(self) -> &'static str {
         match self {
+            Self::Phonetics => "phonetics",
             Self::Wordbook => "wordbook",
             Self::GradedReader => "graded_reader",
             Self::Listening => "listening",
@@ -118,6 +123,7 @@ impl NavRoute {
             Self::Onboarding => "学习画像引导",
             Self::Learn => "学习",
             Self::GuidedSession => "今日引导课",
+            Self::Practice(PracticeTab::Phonetics) => "音标与辨音",
             Self::Practice(PracticeTab::Wordbook) => "背词书",
             Self::Practice(PracticeTab::GradedReader) => "分级精读",
             Self::Practice(PracticeTab::Listening) => "阶梯精听",
@@ -255,6 +261,13 @@ pub struct AppState {
     pub settings_draft: SettingsDraft,
     pub tts_state: TtsRuntimeState,
 
+    // v3 Phonetics & minimal pairs
+    pub phonetics: PhoneticsState,
+
+    // v4 Mistakes UI & shadowing workbench
+    pub mistakes_ui: MistakesUiState,
+    pub shadowing: ShadowingState,
+
     // Cached v1 snapshots (populated asynchronously via spawn_blocking)
     pub materials: Vec<Material>,
     pub items: Vec<Item>,
@@ -293,6 +306,9 @@ pub struct AppState {
     pub review_recall: ActiveRecallState,
     pub wordbook_study: WordbookStudyState,
     pub recording_level: f32,
+    pub recorder_starting: bool,
+    pub audio_input_devices: Vec<english_audio::AudioInputDevice>,
+    pub selected_input_device_id: Option<String>,
 
     // Vocabulary Library state
     pub vocab_kind_filter: Option<ItemKind>,
@@ -398,11 +414,16 @@ impl AppState {
         let builtin_lexicon = seeds::load_builtin_lexicon().unwrap_or_default();
         let roleplay_scenarios = seeds::load_builtin_scenarios().unwrap_or_default();
         let default_profile = LearnerProfile::default();
+        let selected_input_device_id = crate::paths::load_input_device_id(&paths.config_path);
+        let mut hybrid_audio = HybridAudioPlayer::new();
+        hybrid_audio
+            .audio_mut()
+            .set_input_device(selected_input_device_id.clone());
 
         Self {
             storage: Arc::new(Mutex::new(storage)),
             ai: Arc::new(ai),
-            hybrid_audio: Arc::new(Mutex::new(HybridAudioPlayer::new())),
+            hybrid_audio: Arc::new(Mutex::new(hybrid_audio)),
             plan: DailyPlan {
                 due_cards: Vec::new(),
                 new_cards: Vec::new(),
@@ -475,6 +496,9 @@ impl AppState {
             show_resolved_mistakes: false,
             settings_draft,
             tts_state: TtsRuntimeState::default(),
+            phonetics: PhoneticsState::default(),
+            mistakes_ui: MistakesUiState::default(),
+            shadowing: ShadowingState::default(),
             materials: Vec::new(),
             items: Vec::new(),
             cards: Vec::new(),
@@ -541,6 +565,9 @@ impl AppState {
             review_recall: ActiveRecallState::default(),
             wordbook_study: WordbookStudyState::default(),
             recording_level: 0.0,
+            recorder_starting: false,
+            audio_input_devices: Vec::new(),
+            selected_input_device_id,
             export_status: AsyncStatus::Idle,
             import_status: AsyncStatus::Idle,
         }
@@ -568,6 +595,72 @@ impl AppState {
             hybrid.audio_mut().set_waker(waker);
         }
         self.refresh_all();
+        self.refresh_audio_input_devices();
+    }
+
+    pub fn refresh_audio_input_devices(&mut self) {
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            if let Ok(devices) =
+                tokio::task::spawn_blocking(english_audio::list_input_devices).await
+            {
+                let _ = tx.send(AppEvent::AudioInputDevicesLoaded(devices));
+                if let Some(w) = waker {
+                    w();
+                }
+            }
+        });
+    }
+
+    pub fn select_audio_input_device(&mut self, device_id: Option<String>) {
+        let normalized = device_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.selected_input_device_id = normalized.clone();
+        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+            hybrid.audio_mut().set_input_device(normalized.clone());
+        }
+        let label = match normalized.as_deref() {
+            Some(id) => self
+                .audio_input_devices
+                .iter()
+                .find(|d| d.id() == id)
+                .map(|d| format!("已切换麦克风：{}", d.name()))
+                .unwrap_or_else(|| "已切换麦克风设备".to_owned()),
+            None => "已切换为系统默认麦克风".to_owned(),
+        };
+        let cfg_path = self.paths.config_path.clone();
+        let save_val = normalized;
+        self.runtime.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::paths::save_input_device_id(&cfg_path, save_val.as_deref())
+            })
+            .await;
+        });
+        self.toast_keyed("mic-selected", NoticeKind::Success, label);
+    }
+
+    pub fn effective_input_device(&self) -> Option<&english_audio::AudioInputDevice> {
+        if let Some(sel) = self.selected_input_device_id.as_deref()
+            && let Some(found) = self.audio_input_devices.iter().find(|d| d.id() == sel)
+        {
+            return Some(found);
+        }
+        self.audio_input_devices
+            .iter()
+            .find(|d| d.is_default())
+            .or_else(|| self.audio_input_devices.first())
+    }
+
+    pub fn suggested_physical_input_device(&self) -> Option<&english_audio::AudioInputDevice> {
+        let eff = self.effective_input_device()?;
+        if !english_audio::is_likely_virtual_microphone(eff.name()) {
+            return None;
+        }
+        self.audio_input_devices
+            .iter()
+            .find(|d| !english_audio::is_likely_virtual_microphone(d.name()))
     }
 
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
@@ -577,6 +670,9 @@ impl AppState {
             dirty = true;
         }
 
+        let mut media_snapshot: Option<(bool, bool, bool, u64)> = None;
+        let mut recorder_failure: Option<String> = None;
+        let mut recorder_interrupted: Option<(String, english_audio::Result<PathBuf>)> = None;
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             let (audio_changed, tts_update) = hybrid.tick();
             if audio_changed {
@@ -594,14 +690,21 @@ impl AppState {
                 }
                 dirty = true;
             }
+            recorder_failure = hybrid.audio_mut().take_recorder_failure();
+            recorder_interrupted = hybrid.audio_mut().take_recorder_interrupted();
             let tts_active = hybrid.tts().is_active();
             let audio = hybrid.audio();
             let pos = audio.position_ms();
             let dur = audio.duration_ms();
             let playing = audio.is_playing();
             let recording = audio.is_recording();
+            let starting = audio.is_recorder_starting();
             let elapsed = audio.recording_elapsed_ms();
             let level = audio.recording_level();
+            if starting != self.recorder_starting {
+                self.recorder_starting = starting;
+                dirty = true;
+            }
             if recording {
                 if (level - self.recording_level).abs() > 0.015 {
                     self.recording_level = level;
@@ -620,7 +723,13 @@ impl AppState {
                 self.listening_is_playing = playing;
                 dirty = true;
             }
-            if self.route == NavRoute::ReviewQueue {
+            if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
+                if self.speaking_is_recording {
+                    self.speaking_is_recording = false;
+                    self.speaking_recording_elapsed_ms = 0;
+                    dirty = true;
+                }
+            } else if self.route == NavRoute::ReviewQueue {
                 if recording != self.review_is_recording
                     || elapsed != self.review_recording_elapsed_ms
                 {
@@ -636,6 +745,59 @@ impl AppState {
                 dirty = true;
             }
             if playing || recording || tts_active {
+                tx.wake_after(Duration::from_millis(50));
+            }
+            media_snapshot = Some((playing, recording, tts_active, elapsed));
+        }
+        if let Some(err_msg) = recorder_failure {
+            if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
+                self.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
+                self.shadowing.recording_elapsed_ms = 0;
+            }
+            self.speaking_is_recording = false;
+            self.speaking_recording_elapsed_ms = 0;
+            self.review_is_recording = false;
+            self.review_recording_elapsed_ms = 0;
+            self.recording_level = 0.0;
+            self.recorder_starting = false;
+            self.messages.error(format!("无法启动麦克风录音：{err_msg}"));
+            dirty = true;
+        } else if let Some((reason, saved_res)) = recorder_interrupted {
+            self.speaking_is_recording = false;
+            self.speaking_recording_elapsed_ms = 0;
+            self.review_is_recording = false;
+            self.review_recording_elapsed_ms = 0;
+            self.recording_level = 0.0;
+            self.recorder_starting = false;
+            if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
+                self.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
+                self.shadowing.recording_elapsed_ms = 0;
+                match saved_res {
+                    Ok(saved_path) => {
+                        self.finalize_shadowing_recording(saved_path);
+                        self.messages
+                            .warning(format!("麦克风连接中断，已分析已录片段：{reason}"));
+                    }
+                    Err(e) => {
+                        self.messages
+                            .warning(format!("麦克风连接中断：{reason}（{e}）"));
+                    }
+                }
+            } else {
+                self.messages.warning(format!("麦克风连接中断：{reason}"));
+            }
+            dirty = true;
+        } else if let Some((playing, recording, tts_active, elapsed)) = media_snapshot {
+            if self.tick_shadowing_at(now_utc_ms(), playing, recording, tts_active) {
+                dirty = true;
+            }
+            if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording
+                && elapsed != self.shadowing.recording_elapsed_ms
+            {
+                self.shadowing.recording_elapsed_ms = elapsed;
+                dirty = true;
+            }
+            if self.shadowing.phase != crate::state_shadowing::ShadowingPhase::Idle {
                 tx.wake_after(Duration::from_millis(50));
             }
         }
@@ -702,6 +864,10 @@ impl AppState {
                 self.ecdict_attached = snap.ecdict_attached;
                 self.ecdict_entry_count = snap.ecdict_entry_count;
                 self.lexicon_count = snap.lexicon_count;
+                self.phonetics.progress_by_id = snap.phoneme_progress;
+                self.phonetics.confusions = snap.phoneme_confusions;
+                self.phonetics.diagnostics = snap.phonetics_diagnostics;
+                self.shadowing.recent_attempts = snap.shadowing_attempts;
                 if let Some(note) = snap.ecdict_notice {
                     self.settings_draft.ecdict_notice = Some((false, note));
                 }
@@ -1288,12 +1454,96 @@ impl AppState {
             AppEvent::GuidedSpeakingFeedbackReady { unit_id, feedback } => {
                 self.apply_guided_speaking_feedback(unit_id, feedback);
             }
+            AppEvent::PhoneticsAudioReady { ready, notice } => {
+                self.phonetics.audio_ready = ready;
+                self.phonetics.audio_notice = notice;
+            }
+            AppEvent::PhoneticsProgressUpdated {
+                progress,
+                confusion,
+            } => {
+                for p in progress {
+                    self.phonetics
+                        .progress_by_id
+                        .insert(p.phoneme_id.clone(), p);
+                }
+                if let Some(conf) = confusion {
+                    if let Some(existing) = self
+                        .phonetics
+                        .confusions
+                        .iter_mut()
+                        .find(|c| c.pair_key == conf.pair_key)
+                    {
+                        *existing = conf;
+                    } else {
+                        self.phonetics.confusions.push(conf);
+                    }
+                    self.phonetics.confusions.sort_by(|a, b| {
+                        b.wrong
+                            .cmp(&a.wrong)
+                            .then_with(|| b.attempts.cmp(&a.attempts))
+                            .then_with(|| a.pair_key.cmp(&b.pair_key))
+                    });
+                }
+            }
+            AppEvent::PhoneticsDiagnosticSaved { record } => {
+                self.phonetics.diagnostics.insert(0, record);
+            }
+            AppEvent::MistakeCaptured {
+                mistake,
+                listening_line_idx,
+                listening_segment_id,
+            } => {
+                self.apply_mistake_captured(mistake, listening_line_idx, listening_segment_id);
+            }
+            AppEvent::MistakeUpdated { mistake, toast } => {
+                self.apply_mistake_updated(mistake, toast);
+            }
+            AppEvent::ShadowingAnalysisReady {
+                attempt_id,
+                ref_analysis,
+                user_analysis,
+                comparison,
+                ref_notice,
+            } => {
+                if self.shadowing.active_attempt_id == Some(attempt_id) {
+                    self.shadowing.analysis_loading = false;
+                    self.shadowing.ref_analysis = ref_analysis;
+                    self.shadowing.user_analysis = Some(user_analysis);
+                    self.shadowing.comparison = comparison;
+                    self.shadowing.ref_notice = ref_notice;
+                }
+            }
+            AppEvent::ShadowingTranscribed {
+                attempt_id,
+                transcript,
+            } => {
+                self.apply_shadowing_transcript(attempt_id, transcript);
+            }
+            AppEvent::ShadowingAttemptSaved(attempt) => {
+                self.shadowing.recent_attempts.insert(0, attempt);
+                self.shadowing.recent_attempts.truncate(12);
+            }
+            AppEvent::AudioInputDevicesLoaded(devices) => {
+                self.audio_input_devices = devices;
+                if let Some(sel) = self.selected_input_device_id.as_deref()
+                    && !self.audio_input_devices.is_empty()
+                {
+                    let present = self.audio_input_devices.iter().any(|d| d.id() == sel);
+                    if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+                        hybrid
+                            .audio_mut()
+                            .set_input_device(present.then(|| sel.to_owned()));
+                    }
+                }
+            }
             AppEvent::Error {
                 scope,
                 message,
                 retryable,
             } => {
                 self.loading_hint = None;
+                self.shadowing.analysis_loading = false;
                 if scope == ErrorScope::Guided
                     && let Some(gs) = self.guided.as_mut()
                 {
@@ -1470,6 +1720,21 @@ impl AppState {
                 let dialogue_sessions = st
                     .list_dialogue_sessions()
                     .map_err(|e| e.to_string())?;
+                let phoneme_progress = st
+                    .list_phoneme_progress()
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|p| (p.phoneme_id.clone(), p))
+                    .collect();
+                let phoneme_confusions = st
+                    .list_phoneme_confusions()
+                    .map_err(|e| e.to_string())?;
+                let phonetics_diagnostics = st
+                    .list_phonetics_diagnostics(10)
+                    .map_err(|e| e.to_string())?;
+                let shadowing_attempts = st
+                    .list_recent_shadowing_attempts(12)
+                    .map_err(|e| e.to_string())?;
 
                 let mut card_counts_by_item = HashMap::new();
                 for c in &cards {
@@ -1567,6 +1832,10 @@ impl AppState {
                     ecdict_entry_count,
                     ecdict_notice,
                     lexicon_count,
+                    phoneme_progress,
+                    phoneme_confusions,
+                    phonetics_diagnostics,
+                    shadowing_attempts,
                 })
             })
             .await;
@@ -2020,6 +2289,25 @@ impl AppState {
     }
 
     pub fn navigate(&mut self, route: NavRoute) {
+        if self.route != route
+            && (self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording
+                || self.speaking_is_recording
+                || self.review_is_recording)
+        {
+            if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+                hybrid.audio_mut().cancel_recording();
+            }
+            if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
+                self.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
+                self.shadowing.recording_elapsed_ms = 0;
+            }
+            self.speaking_is_recording = false;
+            self.speaking_recording_elapsed_ms = 0;
+            self.review_is_recording = false;
+            self.review_recording_elapsed_ms = 0;
+            self.recording_level = 0.0;
+            self.recorder_starting = false;
+        }
         self.route = route;
     }
 
@@ -2074,6 +2362,77 @@ impl AppState {
             return;
         };
         let now_ms = now_utc_ms();
+        if rating == english_core::Rating::Again {
+            let (source, error_tag, detail_json, orig, corr) = match card.card_type {
+                CardType::Word => {
+                    let target = self
+                        .review_recall
+                        .challenge
+                        .as_ref()
+                        .map(|c| c.meta.english_target.clone())
+                        .unwrap_or_else(|| card.back.clone());
+                    let typed = self.review_recall.input_edit.text.trim().to_owned();
+                    if self.review_dictation_diff.is_some() && !typed.is_empty() {
+                        let pat = english_core::classify_spelling_error(&target, &typed);
+                        (
+                            MistakeSource::Spelling,
+                            pat.tag,
+                            Some(pat.detail_json),
+                            typed,
+                            target,
+                        )
+                    } else {
+                        let meaning = self
+                            .review_recall
+                            .challenge
+                            .as_ref()
+                            .map(|c| c.meta.meaning_zh.clone())
+                            .filter(|m| !m.trim().is_empty())
+                            .unwrap_or_else(|| card.back.clone());
+                        (
+                            MistakeSource::Vocab,
+                            english_core::MistakeErrorTag::VOCAB_MEANING,
+                            None,
+                            meaning,
+                            target,
+                        )
+                    }
+                }
+                CardType::Listening => (
+                    MistakeSource::Listening,
+                    english_core::MistakeErrorTag::LISTENING_UNKNOWN_WORD,
+                    None,
+                    self.review_recall.input_edit.text.trim().to_owned(),
+                    card.back.clone(),
+                ),
+                CardType::Speaking => (
+                    MistakeSource::Speaking,
+                    english_core::MistakeErrorTag::SPEAKING_EXPRESSION,
+                    None,
+                    card.front.clone(),
+                    card.back.clone(),
+                ),
+                CardType::Sentence => (
+                    MistakeSource::Grammar,
+                    english_core::MistakeErrorTag::GRAMMAR_USAGE,
+                    None,
+                    card.front.clone(),
+                    card.back.clone(),
+                ),
+            };
+            let m = crate::state_mistakes::new_mistake(
+                orig,
+                corr,
+                Some("复习忘记".to_owned()),
+                source,
+                None,
+                Some(error_tag.to_owned()),
+                None,
+                detail_json,
+                now_ms,
+            );
+            self.capture_mistake_async(m, None, None);
+        }
         let elapsed_ms = (self.review_recall.card_started_at_ms > 0)
             .then(|| (now_ms - self.review_recall.card_started_at_ms).max(0));
         let outcome = match schedule(&card, rating, now_ms, DEFAULT_DESIRED_RETENTION) {
@@ -2559,6 +2918,19 @@ impl AppState {
         };
 
         let now_ms = now_utc_ms();
+        let listening_mistake = crate::state_mistakes::new_mistake(
+            attempt,
+            seg.text.clone(),
+            Some("听写错误".to_owned()),
+            MistakeSource::Listening,
+            Some(mat.id),
+            None,
+            None,
+            None,
+            now_ms,
+        );
+        self.capture_mistake_async(listening_mistake, None, Some(segment_id));
+
         let item = Item {
             id: Uuid::new_v4(),
             kind: ItemKind::ListeningClip,
@@ -3164,17 +3536,23 @@ impl AppState {
                     let st = storage.lock().map_err(|e| e.to_string())?;
                     let now_ms = now_utc_ms();
                     for issue in &issues {
-                        let mistake = Mistake {
-                            id: Uuid::new_v4(),
-                            original: issue.original.clone(),
-                            corrected: issue.corrected.clone(),
-                            error_type: Some(issue.error_type.clone()),
-                            source: Some(MistakeSource::Speaking),
+                        let (source, error_tag) =
+                            crate::state_mistakes::classify_speaking_issue_source(
+                                &issue.error_type,
+                            );
+                        let mistake = crate::state_mistakes::new_mistake(
+                            issue.original.clone(),
+                            issue.corrected.clone(),
+                            Some(issue.error_type.clone()),
+                            source,
                             material_id,
-                            created_at: now_ms,
-                            resolved: false,
-                        };
-                        st.insert_mistake(&mistake).map_err(|e| e.to_string())?;
+                            Some(error_tag.to_owned()),
+                            None,
+                            None,
+                            now_ms,
+                        );
+                        st.record_or_bump_mistake(&mistake)
+                            .map_err(|e| e.to_string())?;
                     }
                     let mut card_created = false;
                     if create_card {

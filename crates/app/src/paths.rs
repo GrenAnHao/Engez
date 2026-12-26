@@ -46,6 +46,7 @@ pub struct AppPaths {
     pub tts_cache_dir: PathBuf,
     pub assets_dir: PathBuf,
     pub dict_dir: PathBuf,
+    pub phonetics_audio_dir: PathBuf,
     pub config_path: PathBuf,
 }
 
@@ -58,6 +59,7 @@ impl AppPaths {
         let tts_cache_dir = cache_dir.join(TTS_CACHE_DIR_NAME);
         let assets_dir = data_dir.join(ASSETS_DIR_NAME);
         let dict_dir = assets_dir.join(DICT_DIR_NAME);
+        let phonetics_audio_dir = assets_dir.join("phonetics").join("audio");
         let config_path = data_dir.join(CONFIG_FILE_NAME);
         Self {
             data_dir,
@@ -69,6 +71,7 @@ impl AppPaths {
             tts_cache_dir,
             assets_dir,
             dict_dir,
+            phonetics_audio_dir,
             config_path,
         }
     }
@@ -118,6 +121,7 @@ impl AppPaths {
         std::fs::create_dir_all(&self.tts_cache_dir)?;
         std::fs::create_dir_all(&self.assets_dir)?;
         std::fs::create_dir_all(&self.dict_dir)?;
+        std::fs::create_dir_all(&self.phonetics_audio_dir)?;
         Ok(())
     }
 
@@ -279,4 +283,66 @@ pub fn wav_duration_ms(path: &Path) -> Option<i64> {
 
     let (br, ds) = (byte_rate?, data_size?);
     (br > 0).then(|| ((ds.saturating_mul(1000)) / u64::from(br)) as i64)
+}
+
+/// Loads the machine-local preferred microphone device ID from `[audio].input_device_id`
+/// in `config.toml` (never stored in SQLite or backups).
+pub fn load_input_device_id(config_path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(config_path).ok()?;
+    let table: toml::Value = toml::from_str(&raw).ok()?;
+    table
+        .get("audio")
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get("input_device_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Persists (or clears) `[audio].input_device_id` in `config.toml` while preserving `[ai]`
+/// and all unrelated TOML sections.
+pub fn save_input_device_id(config_path: &Path, device_id: Option<&str>) -> io::Result<()> {
+    if let Some(parent) = config_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut root: toml::map::Map<String, toml::Value> = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+        .and_then(|val| match val {
+            toml::Value::Table(tbl) => Some(tbl),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let trimmed = device_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut audio = root
+        .remove("audio")
+        .and_then(|v| match v {
+            toml::Value::Table(tbl) => Some(tbl),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    match trimmed {
+        Some(id) => {
+            audio.insert(
+                "input_device_id".to_owned(),
+                toml::Value::String(id.to_owned()),
+            );
+            root.insert("audio".to_owned(), toml::Value::Table(audio));
+        }
+        None => {
+            audio.remove("input_device_id");
+            if !audio.is_empty() {
+                root.insert("audio".to_owned(), toml::Value::Table(audio));
+            }
+        }
+    }
+
+    let rendered = toml::to_string_pretty(&toml::Value::Table(root))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    std::fs::write(config_path, rendered)
 }

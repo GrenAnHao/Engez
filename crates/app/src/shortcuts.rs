@@ -1,9 +1,9 @@
 use english_core::{
-    GuidedStep, ListeningDrillKind, Rating, WarmupDrillKind, WordFamiliarity,
+    GuidedStep, ListeningDrillKind, Rating, RemediationDrillKind, WarmupDrillKind, WordFamiliarity,
 };
 use rune::{Key, KeyEvent, Tx};
 
-use crate::state::{AppState, NavRoute, PracticeTab, SegmentPracticeStatus};
+use crate::state::{AppState, LibraryTab, NavRoute, PracticeTab, SegmentPracticeStatus};
 use crate::state_v2::graded_listening_choice_options;
 use crate::wordbook_study::WordbookQuizMode;
 
@@ -31,6 +31,13 @@ impl AppState {
             }
             NavRoute::Practice(PracticeTab::Wordbook) => self.handle_wordbook_shortcut(&ev.key),
             NavRoute::Practice(PracticeTab::Listening) => self.handle_listening_shortcut(&ev.key),
+            NavRoute::Practice(PracticeTab::Phonetics) => self.handle_phonetics_shortcut(&ev.key),
+            NavRoute::Library
+                if self.library_tab == LibraryTab::Mistakes
+                    && self.mistakes_ui.remediation.is_some() =>
+            {
+                self.handle_mistake_remediation_shortcut(&ev.key)
+            }
             _ => false,
         }
     }
@@ -281,6 +288,128 @@ impl AppState {
                 } else {
                     self.messages.warning("再听一遍试试");
                 }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_phonetics_shortcut(&mut self, key: &Key) -> bool {
+        use crate::state_phonetics::PhoneticsSubTab;
+        match self.phonetics.sub_tab {
+            PhoneticsSubTab::MinimalPairs => {
+                let Some(sess) = self.phonetics.session.as_ref() else {
+                    return false;
+                };
+                if sess.is_finished() {
+                    return false;
+                }
+                let answered = sess.last_feedback.is_some();
+                match key {
+                    Key::Text(t) if t == " " => {
+                        self.play_current_minimal_pair_prompt();
+                        true
+                    }
+                    Key::Text(t) if !answered && t == "1" => {
+                        self.submit_minimal_pair_choice(0);
+                        true
+                    }
+                    Key::Text(t) if !answered && t == "2" => {
+                        self.submit_minimal_pair_choice(1);
+                        true
+                    }
+                    Key::Text(t) if answered && t.eq_ignore_ascii_case("r") => {
+                        self.replay_minimal_pair_both();
+                        true
+                    }
+                    Key::Enter if answered => {
+                        self.next_minimal_pair_question();
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            PhoneticsSubTab::Diagnostic => {
+                let Some(engine) = self.phonetics.diagnostic_engine.as_ref() else {
+                    return false;
+                };
+                if engine.is_finished() {
+                    return false;
+                }
+                match key {
+                    Key::Text(t) if t == " " => {
+                        self.play_current_diagnostic_prompt();
+                        true
+                    }
+                    Key::Text(t) if t == "1" => {
+                        self.submit_diagnostic_choice(0);
+                        true
+                    }
+                    Key::Text(t) if t == "2" => {
+                        self.submit_diagnostic_choice(1);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            PhoneticsSubTab::Shadowing => match key {
+                Key::Text(t) if t == " " => {
+                    self.shadowing_play_reference();
+                    true
+                }
+                Key::Text(t) if t.eq_ignore_ascii_case("r") => {
+                    if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
+                        if let Err(e) = self.shadowing_stop_recording() {
+                            self.messages.warning(e);
+                        }
+                    } else if let Err(e) = self.shadowing_start_recording() {
+                        self.messages.warning(e);
+                    }
+                    true
+                }
+                Key::Text(t) if t.eq_ignore_ascii_case("b") => {
+                    self.shadowing_start_ab_compare();
+                    true
+                }
+                _ => false,
+            },
+            PhoneticsSubTab::Chart => false,
+        }
+    }
+
+    fn handle_mistake_remediation_shortcut(&mut self, key: &Key) -> bool {
+        let Some(current) = self
+            .mistakes_ui
+            .remediation
+            .as_ref()
+            .and_then(|s| s.current())
+            .cloned()
+        else {
+            return false;
+        };
+        let has_feedback = self.mistakes_ui.remediation_last_feedback.is_some();
+        match key {
+            Key::Text(t)
+                if !has_feedback && current.drill_kind == RemediationDrillKind::Choice =>
+            {
+                let Some(idx) = parse_choice_key(t) else {
+                    return false;
+                };
+                self.submit_remediation_choice(idx);
+                true
+            }
+            Key::Enter if has_feedback => {
+                self.advance_mistake_remediation();
+                true
+            }
+            Key::Enter
+                if !has_feedback
+                    && matches!(
+                        current.drill_kind,
+                        RemediationDrillKind::Spelling | RemediationDrillKind::Dictation
+                    ) =>
+            {
+                self.submit_remediation_typing();
                 true
             }
             _ => false,

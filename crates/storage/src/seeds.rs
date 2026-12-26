@@ -4,8 +4,8 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 
 use english_core::{
-    CefrLevel, CurriculumUnitSeed, LexiconEntry, PlacementQuestion, RoleplayScenario, WordbookSeed,
-    lemmatize_candidates,
+    CefrLevel, CmuEntry, CurriculumUnitSeed, LexiconEntry, MinimalPairPack, PhonemeEntry,
+    PlacementQuestion, RoleplayScenario, WordbookSeed, lemmatize_candidates,
 };
 use flate2::read::GzDecoder;
 
@@ -19,9 +19,72 @@ pub const ROLEPLAY_SCENARIOS_JSON: &str =
     include_str!("../../../assets/curriculum/roleplay_scenarios.json");
 pub const PLACEMENT_BANK_JSON: &str =
     include_str!("../../../assets/curriculum/placement_bank.json");
+pub const PHONEMES_JSON: &str = include_str!("../../../assets/phonetics/phonemes.json");
+pub const MINIMAL_PAIR_PACKS_JSON: &str =
+    include_str!("../../../assets/phonetics/minimal_pair_packs.json");
+pub const CMUDICT_CORE_TSV_GZ: &[u8] =
+    include_bytes!("../../../assets/phonetics/cmudict_core.tsv.gz");
 
 static CORE_LEXICON_LEMMAS: OnceLock<HashSet<String>> = OnceLock::new();
 static EXTENDED_LEXICON: OnceLock<HashMap<String, LexiconEntry>> = OnceLock::new();
+static PHONEME_CATALOG: OnceLock<Vec<PhonemeEntry>> = OnceLock::new();
+static MINIMAL_PAIR_PACKS: OnceLock<Vec<MinimalPairPack>> = OnceLock::new();
+static CMUDICT_ENTRIES: OnceLock<Vec<CmuEntry>> = OnceLock::new();
+static CMUDICT_MAP: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
+
+pub fn load_builtin_phonemes() -> Result<Vec<PhonemeEntry>> {
+    Ok(serde_json::from_str(PHONEMES_JSON)?)
+}
+
+pub fn load_builtin_minimal_pair_packs() -> Result<Vec<MinimalPairPack>> {
+    Ok(serde_json::from_str(MINIMAL_PAIR_PACKS_JSON)?)
+}
+
+pub fn phoneme_catalog() -> &'static [PhonemeEntry] {
+    PHONEME_CATALOG.get_or_init(|| load_builtin_phonemes().unwrap_or_default())
+}
+
+pub fn minimal_pair_packs() -> &'static [MinimalPairPack] {
+    MINIMAL_PAIR_PACKS.get_or_init(|| load_builtin_minimal_pair_packs().unwrap_or_default())
+}
+
+fn parse_cmudict_core() -> Vec<CmuEntry> {
+    let decoder = GzDecoder::new(CMUDICT_CORE_TSV_GZ);
+    let reader = BufReader::new(decoder);
+    let mut entries = Vec::with_capacity(26_000);
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else {
+            continue;
+        };
+        let Some((word_raw, phones_raw)) = line.split_once('\t') else {
+            continue;
+        };
+        let word = word_raw.trim().to_ascii_lowercase();
+        let phones: Vec<String> = phones_raw
+            .split_whitespace()
+            .map(|s| s.to_ascii_uppercase())
+            .collect();
+        if !word.is_empty() && !phones.is_empty() {
+            entries.push(CmuEntry { word, phones });
+        }
+    }
+    entries
+}
+
+pub fn cmudict_entries() -> &'static [CmuEntry] {
+    CMUDICT_ENTRIES.get_or_init(parse_cmudict_core)
+}
+
+pub fn cmudict_map() -> &'static HashMap<String, Vec<String>> {
+    CMUDICT_MAP.get_or_init(|| {
+        let mut map = HashMap::with_capacity(cmudict_entries().len());
+        for entry in cmudict_entries() {
+            map.entry(entry.word.clone())
+                .or_insert_with(|| entry.phones.clone());
+        }
+        map
+    })
+}
 
 fn core_lexicon_lemmas() -> &'static HashSet<String> {
     CORE_LEXICON_LEMMAS.get_or_init(|| {

@@ -1,5 +1,6 @@
-/// SQLite schema version 2: preserves all 7 v1 tables and adds 9 additive v2 tables.
-pub const SCHEMA_VERSION: u32 = 2;
+/// SQLite schema version 4: preserves all v1 (7), v2 (9), and v3 (3) tables, rebuilds
+/// `mistakes` with 7 sources and attribution/remediation columns, and adds `shadowing_attempts`.
+pub const SCHEMA_VERSION: u32 = 4;
 
 pub const MIGRATION_SQL_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS materials (
@@ -187,6 +188,103 @@ CREATE TABLE IF NOT EXISTS dialogue_turns (
   created_at INTEGER NOT NULL,
   UNIQUE(session_id, turn_idx)
 );
+"#;
+
+pub const MIGRATION_SQL_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS phoneme_progress (
+  phoneme_id TEXT PRIMARY KEY,
+  status TEXT NOT NULL DEFAULT 'unseen' CHECK(status IN ('unseen','learning','mastered')),
+  play_count INTEGER NOT NULL DEFAULT 0,
+  correct_count INTEGER NOT NULL DEFAULT 0,
+  wrong_count INTEGER NOT NULL DEFAULT 0,
+  last_practiced_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS phoneme_confusion_stats (
+  pair_key TEXT PRIMARY KEY,
+  phoneme_a TEXT NOT NULL,
+  phoneme_b TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  correct INTEGER NOT NULL DEFAULT 0,
+  wrong INTEGER NOT NULL DEFAULT 0,
+  streak INTEGER NOT NULL DEFAULT 0,
+  last_practiced_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_phoneme_confusion_wrong
+  ON phoneme_confusion_stats(wrong DESC, attempts DESC);
+
+CREATE TABLE IF NOT EXISTS phonetics_diagnostics (
+  id TEXT PRIMARY KEY,
+  total_questions INTEGER NOT NULL,
+  correct_count INTEGER NOT NULL,
+  weak_packs_json TEXT NOT NULL,
+  answers_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_phonetics_diag_created
+  ON phonetics_diagnostics(created_at DESC);
+"#;
+
+pub const MISTAKES_REBUILD_SQL_V4: &str = r#"
+CREATE TABLE mistakes_new (
+  id TEXT PRIMARY KEY,
+  original TEXT NOT NULL,
+  corrected TEXT NOT NULL,
+  error_type TEXT,
+  source TEXT CHECK(source IN ('speaking','writing','listening','vocab','spelling','pronunciation','grammar')),
+  material_id TEXT,
+  created_at INTEGER NOT NULL,
+  resolved INTEGER NOT NULL DEFAULT 0,
+  error_tag TEXT,
+  phoneme_pair_key TEXT,
+  detail_json TEXT,
+  occurrence_count INTEGER NOT NULL DEFAULT 1,
+  correct_streak INTEGER NOT NULL DEFAULT 0,
+  last_practiced_day TEXT,
+  last_drill_kind TEXT,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO mistakes_new (
+  id, original, corrected, error_type, source, material_id, created_at, resolved,
+  error_tag, phoneme_pair_key, detail_json, occurrence_count, correct_streak,
+  last_practiced_day, last_drill_kind, updated_at
+)
+SELECT
+  id, original, corrected, error_type, source, material_id, created_at, resolved,
+  NULL, NULL, NULL, 1,
+  CASE WHEN resolved = 1 THEN 3 ELSE 0 END,
+  NULL, NULL, created_at
+FROM mistakes;
+DROP TABLE mistakes;
+ALTER TABLE mistakes_new RENAME TO mistakes;
+CREATE INDEX IF NOT EXISTS idx_mistakes_resolved_updated ON mistakes(resolved, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mistakes_source ON mistakes(source);
+CREATE INDEX IF NOT EXISTS idx_mistakes_tag ON mistakes(error_tag);
+"#;
+
+pub const MISTAKES_INDEXES_SQL_V4: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_mistakes_resolved_updated ON mistakes(resolved, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mistakes_source ON mistakes(source);
+CREATE INDEX IF NOT EXISTS idx_mistakes_tag ON mistakes(error_tag);
+"#;
+
+pub const MIGRATION_SQL_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS shadowing_attempts (
+  id TEXT PRIMARY KEY,
+  source_kind TEXT NOT NULL CHECK(source_kind IN ('unit','roleplay','listening','mistake','custom')),
+  target_text TEXT NOT NULL,
+  ref_audio_path TEXT,
+  ref_start_ms INTEGER,
+  ref_end_ms INTEGER,
+  user_audio_path TEXT NOT NULL,
+  contour_score INTEGER,
+  duration_ratio REAL,
+  voiced_ratio REAL,
+  transcript TEXT,
+  missed_words_json TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shadowing_created ON shadowing_attempts(created_at DESC);
 "#;
 
 pub const MIGRATION_SQL: &str = MIGRATION_SQL_V1;

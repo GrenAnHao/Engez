@@ -25,6 +25,7 @@ fn builds_shell_for_every_route_and_inline_panel_state() {
         NavRoute::Onboarding,
         NavRoute::Learn,
         NavRoute::GuidedSession,
+        NavRoute::Practice(PracticeTab::Phonetics),
         NavRoute::Practice(PracticeTab::Wordbook),
         NavRoute::Practice(PracticeTab::GradedReader),
         NavRoute::Practice(PracticeTab::Listening),
@@ -144,4 +145,76 @@ fn builds_views_with_long_dynamic_copy_and_popover_phrases() {
         state.growth_tab = growth_tab;
         let _ = build_shell(&state, &ui);
     }
+}
+
+#[test]
+fn root_view_uses_rune_native_titlebar_insets_drag_and_focus() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
+    let state = AppState::new_with_paths(paths, AiConfig::default(), host);
+
+    let mut rt = rune::Runtime::new(
+        state,
+        english_app::views::root_view,
+        (1360.0, 860.0),
+        rune::Env::default(),
+    );
+    let mut insets = rune::ChromeInsets::default();
+    insets.trailing = 138.0;
+    insets.height = english_app::TITLEBAR_H;
+    rt.set_chrome_insets(insets);
+    rt.window_focus(true);
+    rt.frame(0.0);
+
+    let els = rt.elements();
+    let find = |k: &str| {
+        els.iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(k))
+            .unwrap_or_else(|| panic!("expected element `{k}`"))
+    };
+
+    assert!((find("main-titlebar").rect[3] - english_app::TITLEBAR_H).abs() < 0.5);
+    assert!((find("main-titlebar/chrome-trailing-inset").rect[2] - 138.0).abs() < 0.5);
+    assert!(!els.iter().any(|e| !e.exiting && e.key.as_deref() == Some("main-titlebar/minimize")));
+    assert!(!els.iter().any(|e| !e.exiting && e.key.as_deref() == Some("main-titlebar/maximize")));
+    assert!(!els.iter().any(|e| !e.exiting && e.key.as_deref() == Some("main-titlebar/close")));
+    assert_eq!(find("main-window").border_color, None);
+
+    let spacer_r = find("main-titlebar/drag-spacer").rect;
+    let (sx, sy) = (spacer_r[0] + spacer_r[2] * 0.5, spacer_r[1] + spacer_r[3] * 0.5);
+
+    rt.pointer_down(sx, sy);
+    let drag_act = rt.take_titlebar_action().or_else(|| {
+        rt.pointer_move(sx + 12.0, sy);
+        rt.take_titlebar_action()
+    });
+    assert_eq!(drag_act, Some(rune::TitlebarAction::Drag));
+    rt.pointer_up(sx + 12.0, sy);
+
+    rt.frame(0.6);
+    rt.pointer_down(sx, sy);
+    let _ = rt.take_titlebar_action();
+    rt.pointer_up(sx, sy);
+    rt.frame(0.05);
+    rt.pointer_down(sx, sy);
+    assert_eq!(rt.take_titlebar_action(), Some(rune::TitlebarAction::DoubleClick));
+    rt.pointer_up(sx, sy);
+
+    let active_bg = find("main-titlebar").fill;
+    rt.window_focus(false);
+    rt.frame(0.0);
+    let inactive_bg = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("main-titlebar"))
+        .unwrap()
+        .fill;
+    assert_ne!(active_bg, inactive_bg);
+
+    antd_rune::desktop::sync_rune_caption_labels(&AntLocale::zh_cn());
+    assert_eq!(rune::labels::label(rune::Label::Minimize), "最小化");
+    assert_eq!(rune::labels::label(rune::Label::Maximize), "最大化");
+    assert_eq!(rune::labels::label(rune::Label::Restore), "还原");
+    assert_eq!(rune::labels::label(rune::Label::Close), "关闭");
 }

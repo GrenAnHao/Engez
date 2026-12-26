@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use english_audio::{AudioController, AudioError};
-use rune::FakeMicrophone;
+use english_audio::{AudioController, AudioError, RecorderState, is_likely_virtual_microphone};
+use rune::{FakeMicrophone, MicPermission};
 use tempfile::tempdir;
 
 fn write_test_wav(path: &Path, duration_secs: f32, sample_rate: u32) {
@@ -152,4 +152,74 @@ fn records_five_second_wav_with_non_zero_size() {
     assert_eq!(saved, out);
     let meta = std::fs::metadata(&saved).unwrap();
     assert!(meta.len() > 0, "expected non-empty wav file");
+}
+
+#[test]
+fn recorder_reports_state_cancel_denied_and_interrupted() {
+    let dir = tempdir().unwrap();
+    let mut clock = VirtualClock::new();
+    let mut ctrl = AudioController::new();
+
+    assert_eq!(ctrl.recorder_state(), None);
+    assert!(!ctrl.is_recording());
+
+    // Denied microphone permission fails immediately without leaving a dangling recorder.
+    let denied_out = dir.path().join("denied.wav");
+    let err = ctrl
+        .start_recording_with_fake(
+            &denied_out,
+            FakeMicrophone::silence().permission(MicPermission::Denied),
+        )
+        .unwrap_err();
+    assert!(matches!(err, AudioError::RecorderFailed(_)), "got {err:?}");
+    assert_eq!(ctrl.recorder_state(), None);
+    assert!(!ctrl.is_recording());
+
+    // Cancel clears active recorder state cleanly.
+    let cancel_out = dir.path().join("cancel.wav");
+    ctrl.start_recording_with_fake(&cancel_out, FakeMicrophone::sine(440.0, 0.3))
+        .unwrap();
+    clock.step(0.2);
+    assert_eq!(ctrl.recorder_state(), Some(RecorderState::Recording));
+    assert!(ctrl.is_recording());
+    ctrl.cancel_recording();
+    assert_eq!(ctrl.recorder_state(), None);
+    assert!(!ctrl.is_recording());
+
+    // Mid-recording unplug surfaces Interrupted with a finalized partial WAV.
+    let unplug_out = dir.path().join("unplug.wav");
+    ctrl.start_recording_with_fake(
+        &unplug_out,
+        FakeMicrophone::sine(220.0, 0.35).unplug_after(0.4),
+    )
+    .unwrap();
+    for _ in 0..6 {
+        clock.step(0.1);
+    }
+    assert!(
+        matches!(ctrl.recorder_state(), Some(RecorderState::Interrupted(_))),
+        "state={:?}",
+        ctrl.recorder_state()
+    );
+    let (reason, saved_res) = ctrl
+        .take_recorder_interrupted()
+        .expect("expected interrupted outcome");
+    assert!(!reason.is_empty());
+    let saved = saved_res.expect("expected finalized partial wav");
+    assert_eq!(saved, unplug_out);
+    assert!(std::fs::metadata(&saved).unwrap().len() > 44);
+    assert_eq!(ctrl.recorder_state(), None);
+
+    // Input device normalization & virtual microphone heuristic.
+    assert_eq!(ctrl.input_device(), None);
+    ctrl.set_input_device(Some("  mic-123  ".to_owned()));
+    assert_eq!(ctrl.input_device(), Some("mic-123"));
+    ctrl.set_input_device(Some("   ".to_owned()));
+    assert_eq!(ctrl.input_device(), None);
+
+    assert!(is_likely_virtual_microphone("麦克风 (ToDesk Virtual Audio)"));
+    assert!(is_likely_virtual_microphone("麦克风阵列 (网易虚拟音频设备)"));
+    assert!(is_likely_virtual_microphone("VB-Cable Output"));
+    assert!(!is_likely_virtual_microphone("麦克风阵列 (Realtek(R) Audio)"));
+    assert!(!is_likely_virtual_microphone("Blue Yeti USB Microphone"));
 }

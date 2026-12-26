@@ -1,9 +1,13 @@
 use std::collections::HashSet;
 
-use english_core::{DictationDiff, LexiconEntry, compare_dictation};
+use english_core::{
+    DictationDiff, LexiconEntry, MistakeErrorTag, MistakeSource, classify_spelling_error,
+    compare_dictation,
+};
 use rune::TextEdit;
 
-use crate::state::AppState;
+use crate::state::{AppState, now_utc_ms};
+use crate::state_mistakes::new_mistake;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WordbookQuizMode {
@@ -176,9 +180,24 @@ impl AppState {
             return;
         }
         let ok = idx == self.wordbook_study.correct_idx;
+        let chosen = self.wordbook_study.options[idx].clone();
         self.wordbook_study.selected_idx = Some(idx);
         self.wordbook_study.passed = Some(ok);
         self.wordbook_study.revealed = true;
+        if !ok && let Some(lemma) = self.active_wordbook_batch.first().map(|w| w.lemma.clone()) {
+            let m = new_mistake(
+                chosen,
+                lemma,
+                Some("词义混淆".to_owned()),
+                MistakeSource::Vocab,
+                None,
+                Some(MistakeErrorTag::VOCAB_MEANING.to_owned()),
+                None,
+                None,
+                now_utc_ms(),
+            );
+            self.capture_mistake_async(m, None, None);
+        }
     }
 
     pub fn wordbook_submit_spelling(&mut self) {
@@ -192,6 +211,21 @@ impl AppState {
         }
         let diff = compare_dictation(&target, &attempt);
         self.wordbook_study.passed = Some(diff.passed);
+        if !diff.passed {
+            let pat = classify_spelling_error(&target, &attempt);
+            let m = new_mistake(
+                attempt,
+                target,
+                Some("拼写错误".to_owned()),
+                MistakeSource::Spelling,
+                None,
+                Some(pat.tag.to_owned()),
+                None,
+                Some(pat.detail_json),
+                now_utc_ms(),
+            );
+            self.capture_mistake_async(m, None, None);
+        }
         self.wordbook_study.spelling_diff = Some(diff);
         self.wordbook_study.revealed = true;
     }

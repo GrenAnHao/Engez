@@ -8,6 +8,12 @@ pub enum PlaybackBackend {
     LocalTts,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhonemePlaybackOutcome {
+    pub backend: PlaybackBackend,
+    pub fell_back_to_word: bool,
+}
+
 /// Coordinates cached neural audio files (via [`AudioController`]) with offline [`TtsEngine`]
 /// fallback. Never auto-plays on construction or load.
 pub struct HybridAudioPlayer {
@@ -71,6 +77,45 @@ impl HybridAudioPlayer {
         self.tts.speak_with_line(text, line_idx)?;
         self.last_backend = Some(PlaybackBackend::LocalTts);
         Ok(PlaybackBackend::LocalTts)
+    }
+
+    /// Plays an isolated human phoneme audio file when available and readable; otherwise falls
+    /// back gracefully to speaking `fallback_word` via local TTS.
+    pub fn play_phoneme_clip(
+        &mut self,
+        clip_path: &Path,
+        fallback_word: &str,
+    ) -> Result<PhonemePlaybackOutcome> {
+        if clip_path.is_file() {
+            self.tts.stop();
+            self.cached_active_line_idx = None;
+            if self.audio.load_audio(clip_path).is_ok() {
+                self.audio.play();
+                self.last_backend = Some(PlaybackBackend::CachedFile);
+                return Ok(PhonemePlaybackOutcome {
+                    backend: PlaybackBackend::CachedFile,
+                    fell_back_to_word: false,
+                });
+            }
+        }
+        self.audio.pause();
+        self.cached_active_line_idx = None;
+        self.tts.speak(fallback_word)?;
+        self.last_backend = Some(PlaybackBackend::LocalTts);
+        Ok(PhonemePlaybackOutcome {
+            backend: PlaybackBackend::LocalTts,
+            fell_back_to_word: true,
+        })
+    }
+
+    /// Speaks two words back-to-back via the TTS queue for Same/Different minimal-pair drills.
+    pub fn play_word_pair_sequence(&mut self, word_a: &str, word_b: &str) -> Result<()> {
+        self.audio.pause();
+        self.cached_active_line_idx = None;
+        self.tts
+            .enqueue_lines(&[word_a.to_owned(), word_b.to_owned()])?;
+        self.last_backend = Some(PlaybackBackend::LocalTts);
+        Ok(())
     }
 
     pub fn stop_all(&mut self) {

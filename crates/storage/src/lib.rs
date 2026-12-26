@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod mistakes_v4;
+pub mod phonetics;
 pub mod schema;
 pub mod seeds;
 pub mod v2;
@@ -10,7 +12,8 @@ use std::str::FromStr;
 
 use english_core::{
     Card, CardType, CurriculumUnit, DialogueSession, DialogueTurn, Item, ItemKind, LearnerProfile,
-    LexiconEntry, Material, MaterialSourceType, Mistake, MistakeSource, Rating, Review, Segment,
+    LexiconEntry, Material, MaterialSourceType, Mistake, MistakeSource, PhonemeConfusionStat,
+    PhonemeProgress, PhoneticsDiagnosticRecord, Rating, Review, Segment, ShadowingAttempt,
     SpeakingSession, UnitOrigin, UnitProgress, UserWordState, Wordbook,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -60,6 +63,14 @@ pub struct DatabaseExport {
     pub dialogue_sessions: Vec<DialogueSession>,
     #[serde(default)]
     pub dialogue_turns: Vec<DialogueTurn>,
+    #[serde(default)]
+    pub phoneme_progress: Vec<PhonemeProgress>,
+    #[serde(default)]
+    pub phoneme_confusion_stats: Vec<PhonemeConfusionStat>,
+    #[serde(default)]
+    pub phonetics_diagnostics: Vec<PhoneticsDiagnosticRecord>,
+    #[serde(default)]
+    pub shadowing_attempts: Vec<ShadowingAttempt>,
 }
 
 /// Synchronous SQLite repository. Callers on async UI runtimes wrap calls in `spawn_blocking`.
@@ -102,8 +113,18 @@ impl Storage {
             [],
             |row| row.get(0),
         )?;
+        let has_v2_profile: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'learner_profile')",
+            [],
+            |row| row.get(0),
+        )?;
+        let has_v3_phonetics: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'phoneme_progress')",
+            [],
+            |row| row.get(0),
+        )?;
 
-        if current_ver < SCHEMA_VERSION
+        if current_ver < 2
             && has_v1_materials
             && let Some(ref db_path) = self.db_path
             && db_path.is_file()
@@ -115,10 +136,69 @@ impl Storage {
                 std::fs::copy(db_path, &backup_path)?;
             }
         }
+        if current_ver == 2
+            && has_v2_profile
+            && let Some(ref db_path) = self.db_path
+            && db_path.is_file()
+        {
+            let backup_path = backup_v2_path(db_path);
+            if !backup_path.exists() {
+                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                std::fs::copy(db_path, &backup_path)?;
+            }
+        }
+        if current_ver == 3
+            && has_v3_phonetics
+            && let Some(ref db_path) = self.db_path
+            && db_path.is_file()
+        {
+            let backup_path = backup_v3_path(db_path);
+            if !backup_path.exists() {
+                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                std::fs::copy(db_path, &backup_path)?;
+            }
+        }
 
         let tx = self.conn.unchecked_transaction()?;
         tx.execute_batch(schema::MIGRATION_SQL_V1)?;
         tx.execute_batch(schema::MIGRATION_SQL_V2)?;
+        let has_phonetics_col: bool = {
+            let mut stmt = tx.prepare("PRAGMA table_info(learner_profile)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            cols.iter().any(|c| c == "phonetics_onboarding_done")
+        };
+        if !has_phonetics_col {
+            tx.execute_batch(
+                "ALTER TABLE learner_profile ADD COLUMN phonetics_onboarding_done INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        tx.execute_batch(schema::MIGRATION_SQL_V3)?;
+        let needs_mistakes_rebuild: bool = {
+            let create_sql: Option<String> = tx
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'mistakes'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let has_pron_check = create_sql
+                .as_deref()
+                .is_some_and(|sql| sql.contains("'pronunciation'"));
+            let mut stmt = tx.prepare("PRAGMA table_info(mistakes)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let has_occ_col = cols.iter().any(|c| c == "occurrence_count");
+            !(has_pron_check && has_occ_col)
+        };
+        if needs_mistakes_rebuild {
+            tx.execute_batch(schema::MISTAKES_REBUILD_SQL_V4)?;
+        } else {
+            tx.execute_batch(schema::MISTAKES_INDEXES_SQL_V4)?;
+        }
+        tx.execute_batch(schema::MIGRATION_SQL_V4)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
         Ok(())
@@ -480,9 +560,18 @@ impl Storage {
     }
 
     pub fn insert_mistake(&self, m: &Mistake) -> Result<()> {
+        let updated_at = if m.updated_at > 0 {
+            m.updated_at
+        } else {
+            m.created_at
+        };
+        let occurrence_count = m.occurrence_count.max(1);
         self.conn.execute(
-            "INSERT INTO mistakes (id, original, corrected, error_type, source, material_id, created_at, resolved)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO mistakes (
+                id, original, corrected, error_type, source, material_id, created_at, resolved,
+                error_tag, phoneme_pair_key, detail_json, occurrence_count, correct_streak,
+                last_practiced_day, last_drill_kind, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 m.id.to_string(),
                 m.original,
@@ -492,6 +581,14 @@ impl Storage {
                 m.material_id.map(|u| u.to_string()),
                 m.created_at,
                 i32::from(m.resolved),
+                m.error_tag,
+                m.phoneme_pair_key,
+                m.detail_json,
+                occurrence_count as i64,
+                m.correct_streak as i64,
+                m.last_practiced_day,
+                m.last_drill_kind,
+                updated_at,
             ],
         )?;
         Ok(())
@@ -499,8 +596,10 @@ impl Storage {
 
     pub fn unresolved_mistakes(&self) -> Result<Vec<Mistake>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, original, corrected, error_type, source, material_id, created_at, resolved
-             FROM mistakes WHERE resolved = 0 ORDER BY created_at DESC, id ASC",
+            "SELECT id, original, corrected, error_type, source, material_id, created_at, resolved,
+                    error_tag, phoneme_pair_key, detail_json, occurrence_count, correct_streak,
+                    last_practiced_day, last_drill_kind, updated_at
+             FROM mistakes WHERE resolved = 0 ORDER BY updated_at DESC, created_at DESC, id ASC",
         )?;
         let rows = stmt
             .query_map([], |row| Ok(map_mistake_raw(row)))?
@@ -510,8 +609,10 @@ impl Storage {
 
     pub fn list_mistakes(&self) -> Result<Vec<Mistake>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, original, corrected, error_type, source, material_id, created_at, resolved
-             FROM mistakes ORDER BY created_at DESC, id ASC",
+            "SELECT id, original, corrected, error_type, source, material_id, created_at, resolved,
+                    error_tag, phoneme_pair_key, detail_json, occurrence_count, correct_streak,
+                    last_practiced_day, last_drill_kind, updated_at
+             FROM mistakes ORDER BY updated_at DESC, created_at DESC, id ASC",
         )?;
         let rows = stmt
             .query_map([], |row| Ok(map_mistake_raw(row)))?
@@ -589,6 +690,10 @@ impl Storage {
         let unit_progress = v2::query_all_unit_progress(&tx)?;
         let dialogue_sessions = v2::query_all_dialogue_sessions(&tx)?;
         let dialogue_turns = v2::query_all_dialogue_turns(&tx)?;
+        let phoneme_progress = phonetics::query_all_phoneme_progress(&tx)?;
+        let phoneme_confusion_stats = phonetics::query_all_phoneme_confusions(&tx)?;
+        let phonetics_diagnostics = phonetics::query_all_phonetics_diagnostics(&tx)?;
+        let shadowing_attempts = mistakes_v4::query_all_shadowing_attempts(&tx)?;
         tx.commit()?;
 
         Ok(DatabaseExport {
@@ -611,6 +716,10 @@ impl Storage {
             unit_progress,
             dialogue_sessions,
             dialogue_turns,
+            phoneme_progress,
+            phoneme_confusion_stats,
+            phonetics_diagnostics,
+            shadowing_attempts,
         })
     }
 
@@ -642,6 +751,10 @@ impl Storage {
         let unit_progress = v2::query_all_unit_progress(&tx)?;
         let dialogue_sessions = v2::query_all_dialogue_sessions(&tx)?;
         let dialogue_turns = v2::query_all_dialogue_turns(&tx)?;
+        let phoneme_progress = phonetics::query_all_phoneme_progress(&tx)?;
+        let phoneme_confusion_stats = phonetics::query_all_phoneme_confusions(&tx)?;
+        let phonetics_diagnostics = phonetics::query_all_phonetics_diagnostics(&tx)?;
+        let shadowing_attempts = mistakes_v4::query_all_shadowing_attempts(&tx)?;
         tx.commit()?;
 
         Ok(DatabaseExport {
@@ -664,6 +777,10 @@ impl Storage {
             unit_progress,
             dialogue_sessions,
             dialogue_turns,
+            phoneme_progress,
+            phoneme_confusion_stats,
+            phonetics_diagnostics,
+            shadowing_attempts,
         })
     }
 
@@ -880,18 +997,39 @@ impl Storage {
 
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO mistakes
-                 (id, original, corrected, error_type, source, material_id, created_at, resolved)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO mistakes (
+                    id, original, corrected, error_type, source, material_id, created_at, resolved,
+                    error_tag, phoneme_pair_key, detail_json, occurrence_count, correct_streak,
+                    last_practiced_day, last_drill_kind, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT(id) DO UPDATE SET
                     original = excluded.original,
                     corrected = excluded.corrected,
                     error_type = excluded.error_type,
                     source = excluded.source,
                     material_id = excluded.material_id,
-                    resolved = excluded.resolved",
+                    resolved = excluded.resolved,
+                    error_tag = excluded.error_tag,
+                    phoneme_pair_key = excluded.phoneme_pair_key,
+                    detail_json = excluded.detail_json,
+                    occurrence_count = excluded.occurrence_count,
+                    correct_streak = excluded.correct_streak,
+                    last_practiced_day = excluded.last_practiced_day,
+                    last_drill_kind = excluded.last_drill_kind,
+                    updated_at = excluded.updated_at",
             )?;
             for m in &export.mistakes {
+                let occ = m.occurrence_count.max(1);
+                let streak = if m.resolved && m.correct_streak == 0 {
+                    3
+                } else {
+                    m.correct_streak
+                };
+                let updated_at = if m.updated_at > 0 {
+                    m.updated_at
+                } else {
+                    m.created_at
+                };
                 stmt.execute(params![
                     m.id.to_string(),
                     m.original,
@@ -901,6 +1039,14 @@ impl Storage {
                     m.material_id.map(|u| u.to_string()),
                     m.created_at,
                     i32::from(m.resolved),
+                    m.error_tag,
+                    m.phoneme_pair_key,
+                    m.detail_json,
+                    occ as i64,
+                    streak as i64,
+                    m.last_practiced_day,
+                    m.last_drill_kind,
+                    updated_at,
                 ])?;
                 report.mistakes += 1;
             }
@@ -949,6 +1095,18 @@ impl Storage {
             &export.dialogue_turns,
             &mut report,
         )?;
+        phonetics::upsert_phonetics_backup_rows(
+            &tx,
+            &export.phoneme_progress,
+            &export.phoneme_confusion_stats,
+            &export.phonetics_diagnostics,
+            &mut report,
+        )?;
+        mistakes_v4::upsert_shadowing_backup_rows(
+            &tx,
+            &export.shadowing_attempts,
+            &mut report,
+        )?;
 
         tx.commit()?;
         Ok(report)
@@ -961,6 +1119,24 @@ fn backup_v1_path(db_path: &Path) -> PathBuf {
         .map(|n| n.to_os_string())
         .unwrap_or_default();
     name.push(".v1.bak");
+    db_path.with_file_name(name)
+}
+
+fn backup_v2_path(db_path: &Path) -> PathBuf {
+    let mut name = db_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".v2.bak");
+    db_path.with_file_name(name)
+}
+
+fn backup_v3_path(db_path: &Path) -> PathBuf {
+    let mut name = db_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".v3.bak");
     db_path.with_file_name(name)
 }
 
@@ -1022,6 +1198,14 @@ type MistakeRaw = (
     Option<String>,
     i64,
     i32,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+    i64,
 );
 type SpeakingSessionRaw = (String, String, String, Option<String>, Option<String>, i64);
 
@@ -1159,7 +1343,7 @@ fn parse_review(r: ReviewRaw) -> Result<Review> {
     })
 }
 
-fn map_mistake_raw(row: &Row<'_>) -> MistakeRaw {
+pub(crate) fn map_mistake_raw(row: &Row<'_>) -> MistakeRaw {
     (
         row.get(0).unwrap_or_default(),
         row.get(1).unwrap_or_default(),
@@ -1169,10 +1353,19 @@ fn map_mistake_raw(row: &Row<'_>) -> MistakeRaw {
         row.get(5).unwrap_or(None),
         row.get(6).unwrap_or_default(),
         row.get(7).unwrap_or_default(),
+        row.get(8).unwrap_or(None),
+        row.get(9).unwrap_or(None),
+        row.get(10).unwrap_or(None),
+        row.get(11).unwrap_or(1),
+        row.get(12).unwrap_or(0),
+        row.get(13).unwrap_or(None),
+        row.get(14).unwrap_or(None),
+        row.get(15).unwrap_or(0),
     )
 }
 
-fn parse_mistake(r: MistakeRaw) -> Result<Mistake> {
+pub(crate) fn parse_mistake(r: MistakeRaw) -> Result<Mistake> {
+    let created_at = r.6;
     Ok(Mistake {
         id: parse_uuid("mistakes.id", &r.0)?,
         original: r.1,
@@ -1180,8 +1373,16 @@ fn parse_mistake(r: MistakeRaw) -> Result<Mistake> {
         error_type: r.3,
         source: r.4.map(|s| MistakeSource::from_str(&s)).transpose()?,
         material_id: parse_opt_uuid("mistakes.material_id", r.5)?,
-        created_at: r.6,
+        created_at,
         resolved: r.7 != 0,
+        error_tag: r.8,
+        phoneme_pair_key: r.9,
+        detail_json: r.10,
+        occurrence_count: r.11.max(1) as u32,
+        correct_streak: r.12.max(0) as u32,
+        last_practiced_day: r.13,
+        last_drill_kind: r.14,
+        updated_at: if r.15 > 0 { r.15 } else { created_at },
     })
 }
 
@@ -1264,7 +1465,9 @@ fn query_all_reviews(conn: &Connection) -> Result<Vec<Review>> {
 
 fn query_all_mistakes(conn: &Connection) -> Result<Vec<Mistake>> {
     let mut stmt = conn.prepare(
-        "SELECT id, original, corrected, error_type, source, material_id, created_at, resolved
+        "SELECT id, original, corrected, error_type, source, material_id, created_at, resolved,
+                error_tag, phoneme_pair_key, detail_json, occurrence_count, correct_streak,
+                last_practiced_day, last_drill_kind, updated_at
          FROM mistakes ORDER BY created_at ASC, id ASC",
     )?;
     let rows = stmt

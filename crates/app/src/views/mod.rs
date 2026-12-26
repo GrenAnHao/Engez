@@ -8,11 +8,14 @@ pub mod learn;
 pub mod library;
 pub mod listening;
 pub mod onboarding;
+pub mod phonetics;
+pub mod phonetics_diagrams;
 pub mod practice;
 pub mod reader;
 pub mod review;
 pub mod right_panel;
 pub mod roleplay;
+pub mod shadowing_charts;
 pub mod speaking;
 pub mod stats;
 pub mod today;
@@ -22,7 +25,7 @@ pub mod wordbook;
 
 use std::rc::Rc;
 
-use antd_rune::desktop::{CaptionStyle, TitleBar, WindowChromePart, WindowFrame};
+use antd_rune::desktop::{TitleBar, WindowFrame};
 use antd_rune::icons;
 use antd_rune::prelude::*;
 use rune::{Color, Cx, El, TextStyle, col, el, row, text};
@@ -39,16 +42,14 @@ pub fn root_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let win_w = cx.window_size().0;
     let theme = s.theme().with_viewport(win_w);
     configure_cx(cx, &theme);
-    cx.caption_color(theme.color_text);
-    cx.titlebar_height(TITLEBAR_H);
-    let insets = cx.chrome_insets();
 
     let ui_ctx = UiCtx::new(
         theme,
         s.locale.clone(),
         s.store.clone(),
         Rc::clone(&s.host),
-    );
+    )
+    .with_rune_window_titlebar_height(cx, TITLEBAR_H);
     let ui = &ui_ctx;
 
     s.messages
@@ -56,20 +57,18 @@ pub fn root_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     s.notifications
         .render(ui, |st: &mut AppState, id| st.notifications.dismiss(id));
 
-    let shell = build_shell_with_metrics(s, ui, insets.leading, insets.trailing, win_w);
+    let shell = build_shell_with_width(s, ui, win_w);
     AntApp::new(shell).build(ui)
 }
 
 /// Builds the desktop shell with default window metrics (used by headless tests).
 pub fn build_shell(s: &AppState, ui: &UiCtx) -> El {
-    build_shell_with_metrics(s, ui, 0.0, 0.0, 1360.0)
+    build_shell_with_width(s, ui, 1360.0)
 }
 
-pub fn build_shell_with_metrics(
+pub fn build_shell_with_width(
     s: &AppState,
     ui: &UiCtx,
-    chrome_leading: f32,
-    chrome_trailing: f32,
     window_width: f32,
 ) -> El {
     let theme = ui.theme();
@@ -292,10 +291,11 @@ pub fn build_shell_with_metrics(
                 .color(theme.color_text),
         );
 
-    let trailing = row()
-        .gap(10.0)
-        .center_y()
-        .children(s.loading_hint.as_deref().map(|hint| {
+    let mut title_bar = TitleBar::new("main-titlebar")
+        .title(brand)
+        .height(TITLEBAR_H);
+    if let Some(hint) = s.loading_hint.as_deref() {
+        title_bar = title_bar.trailing(
             row()
                 .key("titlebar-loading-indicator")
                 .gap(6.0)
@@ -305,27 +305,11 @@ pub fn build_shell_with_metrics(
                     text(hint)
                         .font(theme.font_sm())
                         .color(theme.color_text_secondary),
-                )
-        }))
-        .children((chrome_trailing > 0.0).then(|| el().w(chrome_trailing)));
-
-    let title_bar = TitleBar::new("main-titlebar")
-        .title(brand)
-        .height(TITLEBAR_H)
-        .caption_style(CaptionStyle::None)
-        .trailing(trailing)
-        .on_action::<AppState>(|_, action, tx| match action {
-            WindowAction::StartDrag => tx.drag_window(),
-            WindowAction::Minimize => tx.minimize(),
-            WindowAction::ToggleMaximize => tx.toggle_maximized(),
-            WindowAction::Close => tx.close_window(),
-        })
-        .map_part(WindowChromePart::TitleBar, move |bar, _| {
-            bar.window_drag().pl(chrome_leading + 4.0)
-        });
+                ),
+        );
+    }
 
     WindowFrame::new("main-window")
-        .radius(0.0)
         .title_bar(title_bar)
         .body(body)
         .build(ui)

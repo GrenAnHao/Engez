@@ -1,0 +1,375 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use english_core::{
+    DictationDiff, Mistake, MistakeErrorTag, MistakeRemediationSession, MistakeSource,
+    RemediationDrillKind, compare_dictation, parse_canonical_pair_key,
+};
+use rune::TextEdit;
+use uuid::Uuid;
+
+use crate::events::AppEvent;
+use crate::state::{AppState, NavRoute, PracticeTab, now_utc_ms};
+
+#[derive(Debug, Clone)]
+pub struct RemediationFeedback {
+    pub passed: bool,
+    pub expected: String,
+    pub user_answer: String,
+    pub diff: Option<DictationDiff>,
+    pub streak_after: Option<u32>,
+    pub auto_resolved: bool,
+    pub same_day_repeat: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MistakesUiState {
+    pub source_filter: Option<MistakeSource>,
+    pub error_tag_filter: Option<String>,
+    pub search_edit: TextEdit,
+    pub last_graded_listening_mistake_id: HashMap<usize, Uuid>,
+    pub last_imported_listening_mistake_id: HashMap<Uuid, Uuid>,
+    pub tagged_listening_causes: HashMap<Uuid, String>,
+    pub remediation: Option<MistakeRemediationSession>,
+    pub remediation_input_edit: TextEdit,
+    pub remediation_selected_choice: Option<usize>,
+    pub remediation_last_feedback: Option<RemediationFeedback>,
+}
+
+/// Builds a fresh unresolved `Mistake` initialized with v4 defaults.
+#[allow(clippy::too_many_arguments)]
+pub fn new_mistake(
+    original: String,
+    corrected: String,
+    error_type: Option<String>,
+    source: MistakeSource,
+    material_id: Option<Uuid>,
+    error_tag: Option<String>,
+    phoneme_pair_key: Option<String>,
+    detail_json: Option<String>,
+    now_ms: i64,
+) -> Mistake {
+    Mistake {
+        id: Uuid::new_v4(),
+        original,
+        corrected,
+        error_type,
+        source: Some(source),
+        material_id,
+        created_at: now_ms,
+        resolved: false,
+        error_tag,
+        phoneme_pair_key,
+        detail_json,
+        occurrence_count: 1,
+        correct_streak: 0,
+        last_practiced_day: None,
+        last_drill_kind: None,
+        updated_at: now_ms,
+    }
+}
+
+/// Maps free-form AI speaking issue `error_type` to `Grammar` vs `Speaking`.
+pub fn classify_speaking_issue_source(error_type: &str) -> (MistakeSource, &'static str) {
+    let lower = error_type.to_ascii_lowercase();
+    if lower.contains("grammar")
+        || lower.contains("tense")
+        || lower.contains("article")
+        || lower.contains("syntax")
+        || error_type.contains("语法")
+        || error_type.contains("时态")
+    {
+        (MistakeSource::Grammar, MistakeErrorTag::GRAMMAR_USAGE)
+    } else {
+        (MistakeSource::Speaking, MistakeErrorTag::SPEAKING_EXPRESSION)
+    }
+}
+
+impl AppState {
+    pub fn capture_mistake_async(
+        &self,
+        mistake: Mistake,
+        listening_line_idx: Option<usize>,
+        listening_segment_id: Option<Uuid>,
+    ) {
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                st.record_or_bump_mistake(&mistake)
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+            if let Ok(Ok(saved)) = res {
+                let _ = tx.send(AppEvent::MistakeCaptured {
+                    mistake: saved,
+                    listening_line_idx,
+                    listening_segment_id,
+                });
+                if let Some(w) = waker {
+                    w();
+                }
+            }
+        });
+    }
+
+    pub fn tag_listening_mistake(&mut self, mistake_id: Uuid, error_tag: &'static str) {
+        self.mistakes_ui
+            .tagged_listening_causes
+            .insert(mistake_id, error_tag.to_owned());
+        if let Some(m) = self.mistakes.iter_mut().find(|m| m.id == mistake_id) {
+            m.error_tag = Some(error_tag.to_owned());
+        }
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+        let tag_owned = error_tag.to_owned();
+        let now_ms = now_utc_ms();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                st.update_mistake_error_tag(mistake_id, &tag_owned, None, now_ms)
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+            if let Ok(Ok(updated)) = res {
+                let _ = tx.send(AppEvent::MistakeUpdated {
+                    mistake: updated,
+                    toast: Some("已标记听力错因并同步到错题本".to_owned()),
+                });
+                if let Some(w) = waker {
+                    w();
+                }
+            }
+        });
+    }
+
+    pub fn start_offline_mistake_remediation(
+        &mut self,
+        filter_source: Option<MistakeSource>,
+        filter_tag: Option<String>,
+    ) {
+        let filtered: Vec<Mistake> = self
+            .mistakes
+            .iter()
+            .filter(|m| !m.resolved)
+            .filter(|m| filter_source.is_none_or(|s| m.source == Some(s)))
+            .filter(|m| {
+                filter_tag
+                    .as_deref()
+                    .is_none_or(|t| m.error_tag.as_deref() == Some(t) || m.error_type.as_deref() == Some(t))
+            })
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            self.messages.info("当前筛选下没有待回炉的未解决错题");
+            return;
+        }
+        let session = MistakeRemediationSession::build(&filtered, &self.builtin_lexicon);
+        if session.items.is_empty() {
+            self.messages.info("暂无可生成的离线回炉题");
+            return;
+        }
+        self.mistakes_ui.remediation = Some(session);
+        self.mistakes_ui.remediation_input_edit = TextEdit::default();
+        self.mistakes_ui.remediation_selected_choice = None;
+        self.mistakes_ui.remediation_last_feedback = None;
+    }
+
+    pub fn close_mistake_remediation(&mut self) {
+        self.mistakes_ui.remediation = None;
+        self.mistakes_ui.remediation_input_edit = TextEdit::default();
+        self.mistakes_ui.remediation_selected_choice = None;
+        self.mistakes_ui.remediation_last_feedback = None;
+    }
+
+    pub fn submit_remediation_choice(&mut self, option_idx: usize) {
+        if self.mistakes_ui.remediation_last_feedback.is_some() {
+            return;
+        }
+        let Some((mistake_id, drill_kind, target, correct_idx, user_answer)) = self
+            .mistakes_ui
+            .remediation
+            .as_ref()
+            .and_then(|s| s.current())
+            .and_then(|item| {
+                let ans = item.options.get(option_idx)?.clone();
+                Some((
+                    item.mistake_id,
+                    item.drill_kind,
+                    item.target_text.clone(),
+                    item.correct_idx,
+                    ans,
+                ))
+            })
+        else {
+            return;
+        };
+        let passed = option_idx == correct_idx;
+        self.mistakes_ui.remediation_selected_choice = Some(option_idx);
+        self.finish_remediation_attempt(mistake_id, drill_kind, passed, target, user_answer, None);
+    }
+
+    pub fn submit_remediation_typing(&mut self) {
+        if self.mistakes_ui.remediation_last_feedback.is_some() {
+            return;
+        }
+        let attempt = self.mistakes_ui.remediation_input_edit.text.clone();
+        if attempt.trim().is_empty() {
+            self.messages.warning("请先输入答案后再提交");
+            return;
+        }
+        let Some((mistake_id, drill_kind, target)) = self
+            .mistakes_ui
+            .remediation
+            .as_ref()
+            .and_then(|s| s.current())
+            .map(|item| (item.mistake_id, item.drill_kind, item.target_text.clone()))
+        else {
+            return;
+        };
+        let diff = compare_dictation(&target, &attempt);
+        let passed = diff.passed;
+        self.finish_remediation_attempt(
+            mistake_id,
+            drill_kind,
+            passed,
+            target,
+            attempt,
+            Some(diff),
+        );
+    }
+
+    fn finish_remediation_attempt(
+        &mut self,
+        mistake_id: Uuid,
+        drill_kind: RemediationDrillKind,
+        passed: bool,
+        expected: String,
+        user_answer: String,
+        diff: Option<DictationDiff>,
+    ) {
+        if let Some(sess) = self.mistakes_ui.remediation.as_mut() {
+            sess.record_result(passed);
+        }
+        let now_ms = now_utc_ms();
+        let (preview_streak, preview_auto_resolved, preview_same_day) =
+            if let Some(m) = self.mistakes.iter().find(|x| x.id == mistake_id) {
+                let (updated, inc) =
+                    english_core::apply_remediation_transition(m, passed, drill_kind, now_ms);
+                (Some(updated.correct_streak), updated.resolved, passed && !inc)
+            } else {
+                (None, false, false)
+            };
+
+        self.mistakes_ui.remediation_last_feedback = Some(RemediationFeedback {
+            passed,
+            expected,
+            user_answer,
+            diff,
+            streak_after: preview_streak,
+            auto_resolved: preview_auto_resolved,
+            same_day_repeat: preview_same_day,
+        });
+
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                st.record_mistake_remediation(mistake_id, passed, drill_kind, now_ms)
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+            if let Ok(Ok((updated, incremented))) = res {
+                let toast = if passed && updated.resolved {
+                    Some("已跨天连续答对 3 次，自动标为已解决！".to_owned())
+                } else if passed && incremented {
+                    Some(format!("巩固 +1（{}/3 天）", updated.correct_streak))
+                } else if passed {
+                    Some("今日已巩固过，明天再答对即可继续推进".to_owned())
+                } else {
+                    Some("本题未通过，连对天数已归零，稍后再巩固一次".to_owned())
+                };
+                let _ = tx.send(AppEvent::MistakeUpdated {
+                    mistake: updated,
+                    toast,
+                });
+                if let Some(w) = waker {
+                    w();
+                }
+            }
+        });
+    }
+
+    pub fn advance_mistake_remediation(&mut self) {
+        if let Some(sess) = self.mistakes_ui.remediation.as_mut() {
+            sess.advance();
+        }
+        self.mistakes_ui.remediation_input_edit = TextEdit::default();
+        self.mistakes_ui.remediation_selected_choice = None;
+        self.mistakes_ui.remediation_last_feedback = None;
+    }
+
+    pub fn open_phonetics_from_mistake(&mut self, pair_key: &str) {
+        let Some((pa, pb)) = parse_canonical_pair_key(pair_key) else {
+            self.navigate(NavRoute::Practice(PracticeTab::Phonetics));
+            return;
+        };
+        if let Some(pack) = self.minimal_pair_packs().iter().find(|pk| {
+            pk.phoneme_pairs.iter().any(|pair| {
+                (pair[0] == pa && pair[1] == pb) || (pair[0] == pb && pair[1] == pa)
+            })
+        }) {
+            let pid = pack.id.clone();
+            self.start_minimal_pair_pack(&pid);
+        } else {
+            self.start_custom_minimal_pairs(pa, pb);
+            self.navigate(NavRoute::Practice(PracticeTab::Phonetics));
+        }
+    }
+
+    pub fn apply_mistake_captured(
+        &mut self,
+        mistake: Mistake,
+        listening_line_idx: Option<usize>,
+        listening_segment_id: Option<Uuid>,
+    ) {
+        if let Some(idx) = listening_line_idx {
+            self.mistakes_ui
+                .last_graded_listening_mistake_id
+                .insert(idx, mistake.id);
+        }
+        if let Some(seg_id) = listening_segment_id {
+            self.mistakes_ui
+                .last_imported_listening_mistake_id
+                .insert(seg_id, mistake.id);
+        }
+        self.upsert_cached_mistake(mistake);
+        self.refresh_mistakes_and_cards();
+    }
+
+    pub fn apply_mistake_updated(&mut self, mistake: Mistake, toast: Option<String>) {
+        self.upsert_cached_mistake(mistake);
+        if let Some(msg) = toast {
+            self.toast_keyed("mistake-updated", antd_rune::prelude::NoticeKind::Success, msg);
+        }
+        self.refresh_mistakes_and_cards();
+    }
+
+    fn upsert_cached_mistake(&mut self, mistake: Mistake) {
+        if let Some(existing) = self.mistakes.iter_mut().find(|m| m.id == mistake.id) {
+            *existing = mistake;
+        } else {
+            self.mistakes.insert(0, mistake);
+        }
+        self.mistakes
+            .sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.created_at.cmp(&a.created_at)));
+    }
+}

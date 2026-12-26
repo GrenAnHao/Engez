@@ -5,6 +5,7 @@ use rune::{El, TextStyle, col, el, row, text};
 
 use crate::events::AsyncStatus;
 use crate::state::{AppState, GrowthTab};
+use crate::state_phonetics::PhoneticsSubTab;
 use crate::views::common::{KpiItem, elevated_card, elevated_card_pad, kpi_row, page, soft_shadow};
 use crate::views::word_lookup::cefr_tag_color;
 
@@ -14,6 +15,83 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let vocab_est = s.estimated_vocab();
     let due_count = s.plan.due_cards.len();
     let completed_count = s.completed_units_count();
+
+    let show_phonetics_kickstart = !s.profile.phonetics_onboarding_done
+        && (s.profile.cefr_level == CefrLevel::A1 || s.phonetics.kickstart_opted_in);
+    let phonetics_kickstart = show_phonetics_kickstart.then(|| {
+        let mastered = s.phonetics.mastered_count();
+        let pct = (mastered as f32 / 48.0 * 100.0).clamp(0.0, 100.0);
+        elevated_card_pad(
+            Card::new().key("learn-phonetics-kickstart").child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .gap(16.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .child(
+                                row()
+                                    .gap(8.0)
+                                    .center_y()
+                                    .child(Tag::new("零基础发音入门").color(TagColor::Processing).build(ui))
+                                    .child(
+                                        text(format!("已掌握 {mastered} / 48 音标"))
+                                            .font(theme.font_sm())
+                                            .color(theme.color_text_secondary),
+                                    ),
+                            )
+                            .child(
+                                text("推荐起步路线：音标与辨音 → 单词 → 句子 → 引导课")
+                                    .font(theme.font_lg_strong())
+                                    .color(theme.color_text),
+                            )
+                            .child(
+                                Progress::new(pct)
+                                    .line_size(240.0, 6.0)
+                                    .show_info(false)
+                                    .build(ui),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .shrink_by(0.0)
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                Button::new("进入音标与辨音")
+                                    .key("learn-kickstart-open-phonetics")
+                                    .primary()
+                                    .on_press(|st: &mut AppState| {
+                                        st.open_phonetics_sub_tab(PhoneticsSubTab::Chart);
+                                    })
+                                    .build(ui),
+                            )
+                            .child(
+                                Button::new("5 题难点快测")
+                                    .key("learn-kickstart-open-diag")
+                                    .on_press(|st: &mut AppState| {
+                                        st.start_phonetics_diagnostic(false);
+                                    })
+                                    .build(ui),
+                            )
+                            .child(
+                                Button::new("已完成 / 跳过")
+                                    .key("learn-kickstart-dismiss")
+                                    .on_press(|st: &mut AppState| {
+                                        st.mark_phonetics_onboarding_done(true);
+                                    })
+                                    .build(ui),
+                            ),
+                    ),
+            ),
+            18.0,
+            ui,
+        )
+    });
 
     let hero = elevated_card_pad(
         Card::new().key("learn-hero-card").child(
@@ -374,7 +452,14 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         ui,
     );
 
-    let body = col().w_full().gap(22.0).child(hero).child(kpis).child(roadmap).child(ai_card);
+    let body = col()
+        .w_full()
+        .gap(22.0)
+        .children(phonetics_kickstart)
+        .child(hero)
+        .child(kpis)
+        .child(roadmap)
+        .child(ai_card);
     page(
         ui,
         Some("每天 15 分钟 · 零配置即学".to_owned()),

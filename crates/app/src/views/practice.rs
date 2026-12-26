@@ -2,12 +2,15 @@ use antd_rune::prelude::*;
 use rune::{El, col};
 
 use crate::state::{AppState, MyMaterialsTab, PracticeTab};
-use crate::views::{graded_listening, graded_reader, listening, reader, roleplay, wordbook};
+use crate::views::{
+    graded_listening, graded_reader, listening, phonetics, reader, roleplay, wordbook,
+};
 
 pub fn view(s: &AppState, ui: &UiCtx, active: PracticeTab) -> El {
     let switcher = Segmented::new(
         "practice-tab-switcher",
         vec![
+            SegmentedOption::new(PracticeTab::Phonetics.key(), "音标与辨音"),
             SegmentedOption::new(PracticeTab::Wordbook.key(), "背词书"),
             SegmentedOption::new(PracticeTab::GradedReader.key(), "分级精读"),
             SegmentedOption::new(PracticeTab::Listening.key(), "阶梯精听"),
@@ -18,6 +21,7 @@ pub fn view(s: &AppState, ui: &UiCtx, active: PracticeTab) -> El {
     )
     .on_change::<AppState>(|st, val, _| {
         let tab = match val {
+            "phonetics" => PracticeTab::Phonetics,
             "graded_reader" => PracticeTab::GradedReader,
             "listening" => PracticeTab::Listening,
             "speaking" => PracticeTab::Speaking,
@@ -29,6 +33,7 @@ pub fn view(s: &AppState, ui: &UiCtx, active: PracticeTab) -> El {
     .build(ui);
 
     let inner = match active {
+        PracticeTab::Phonetics => phonetics::view(s, ui),
         PracticeTab::Wordbook => wordbook::view(s, ui),
         PracticeTab::GradedReader => graded_reader::view(s, ui),
         PracticeTab::Listening => graded_listening::view(s, ui),

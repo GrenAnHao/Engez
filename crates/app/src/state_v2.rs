@@ -50,6 +50,7 @@ pub struct OnboardingState {
     pub placement_engine: Option<PlacementEngine>,
     pub placement_result: Option<PlacementResult>,
     pub retest_only: bool,
+    pub start_with_phonetics: bool,
 }
 
 impl Default for OnboardingState {
@@ -64,6 +65,7 @@ impl Default for OnboardingState {
             placement_engine: None,
             placement_result: None,
             retest_only: false,
+            start_with_phonetics: false,
         }
     }
 }
@@ -563,6 +565,9 @@ impl AppState {
     pub fn open_practice(&mut self, tab: PracticeTab) {
         self.navigate(NavRoute::Practice(tab));
         match tab {
+            PracticeTab::Phonetics => {
+                self.ensure_phonetics_audio_extracted();
+            }
             PracticeTab::GradedReader => {
                 if self.graded_reader_unit_id.is_none() {
                     self.graded_reader_unit_id = self.recommended_unit().map(|u| u.id.clone());
@@ -682,8 +687,13 @@ impl AppState {
             tts_voice: self.profile.tts_voice.clone(),
             tts_rate: stage.default_rate,
             external_ecdict_path: self.profile.external_ecdict_path.clone(),
+            phonetics_onboarding_done: !self.onboarding.start_with_phonetics
+                && cefr != CefrLevel::A1,
             updated_at: now_ms,
         };
+        if self.onboarding.start_with_phonetics {
+            self.phonetics.kickstart_opted_in = true;
+        }
         self.onboarding.retest_only = false;
         self.roadmap_cefr_filter = Some(cefr);
         self.graded_reader_show_translation = stage.show_translation_default;
@@ -2669,6 +2679,19 @@ impl AppState {
             .insert(line_idx, SegmentPracticeStatus::Failed(diff.clone()));
 
         let now_ms = now_utc_ms();
+        let listening_mistake = crate::state_mistakes::new_mistake(
+            attempt,
+            target,
+            Some("听写错误".to_owned()),
+            MistakeSource::Listening,
+            None,
+            None,
+            None,
+            None,
+            now_ms,
+        );
+        self.capture_mistake_async(listening_mistake, Some(line_idx), None);
+
         let front = ListeningCardFront {
             material_id: Uuid::nil(),
             segment_id: None,
@@ -2976,17 +2999,21 @@ impl AppState {
             let res = tokio::task::spawn_blocking(move || -> Result<(usize, bool), String> {
                 let st = storage.lock().map_err(|e| e.to_string())?;
                 let now_ms = now_utc_ms();
-                let mistake = Mistake {
-                    id: Uuid::new_v4(),
-                    original: issue.original.clone(),
-                    corrected: issue.corrected.clone(),
-                    error_type: Some(issue.error_type.clone()),
-                    source: Some(MistakeSource::Speaking),
-                    material_id: None,
-                    created_at: now_ms,
-                    resolved: false,
-                };
-                st.insert_mistake(&mistake).map_err(|e| e.to_string())?;
+                let (source, error_tag) =
+                    crate::state_mistakes::classify_speaking_issue_source(&issue.error_type);
+                let mistake = crate::state_mistakes::new_mistake(
+                    issue.original.clone(),
+                    issue.corrected.clone(),
+                    Some(issue.error_type.clone()),
+                    source,
+                    None,
+                    Some(error_tag.to_owned()),
+                    None,
+                    None,
+                    now_ms,
+                );
+                st.record_or_bump_mistake(&mistake)
+                    .map_err(|e| e.to_string())?;
                 let mut card_created = false;
                 if create_speaking_card {
                     let item = Item {

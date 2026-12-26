@@ -18,7 +18,7 @@ english-core = { path = "crates/core" }
 english-storage = { path = "crates/storage" }
 english-ai = { path = "crates/ai" }
 english-audio = { path = "crates/audio" }
-antd-rune = { git = "https://github.com/GrenAnHao/rune-antd-kit", rev = "8bc5e5e78115cf06103353bf5d3f7c91fdbc7f95", package = "antd-rune", features = ["native-host"] }
+antd-rune = { git = "https://github.com/GrenAnHao/rune-antd-kit", rev = "1d5f039fc0e7c524c6f6943d4f62ec92c0e78a41", package = "antd-rune", features = ["native-host"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "2f12e32251a2828fcb62d2ac955e03d8eb1ee891", features = ["speech"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 fsrs = "6"
@@ -35,6 +35,7 @@ rand = "0.8"
 sha2 = "0.10"
 flate2 = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "pcm", "wav"] }
 tempfile = "3"
 
 # Prevent multi-GB debug info link spikes on Windows debug/test builds.

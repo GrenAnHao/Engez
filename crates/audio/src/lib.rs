@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
+pub mod analysis;
 pub mod hybrid;
+pub mod phoneme_audio;
 pub mod tts;
 
 use std::path::{Path, PathBuf};
@@ -8,9 +10,15 @@ use std::path::{Path, PathBuf};
 use rune::{
     FakeMicrophone, Player, PlayerState, RecordFormat, Recorder, Speech, SpeechOptions, Waker,
 };
+pub use rune::{AudioInputDevice, RecorderState};
 use thiserror::Error;
 
-pub use hybrid::{HybridAudioPlayer, PlaybackBackend};
+pub use analysis::{
+    AudioAnalysis, ContourComparison, DecodedAudio, PitchPoint, WAVEFORM_BIN_COUNT,
+    analyze_audio_file, analyze_samples, compare_contours, decode_audio_mono,
+};
+pub use hybrid::{HybridAudioPlayer, PhonemePlaybackOutcome, PlaybackBackend};
+pub use phoneme_audio::{ExtractionReport, PHONEME_AUDIO_ZIP, PhonemeAudioStore};
 pub use tts::{TtsBoundaryUpdate, TtsEngine};
 
 pub const MIN_PLAYBACK_RATE: f64 = 0.5;
@@ -41,8 +49,40 @@ pub enum AudioError {
     #[error("speech synthesis failed: {0}")]
     SpeechFailed(String),
 
+    #[error("unsupported audio analysis format: {0}")]
+    AnalysisUnsupported(String),
+
+    #[error("audio analysis failed: {0}")]
+    AnalysisFailed(String),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Lists active OS audio input (microphone) devices, sorted with the system default first.
+pub fn list_input_devices() -> Vec<AudioInputDevice> {
+    rune::list_audio_input_devices()
+}
+
+/// Heuristic detector for virtual / loopback / remote-desktop microphones that often feed
+/// silence or synthetic test loops when accidentally left as the Windows default capture device.
+pub fn is_likely_virtual_microphone(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "virtual",
+        "虚拟",
+        "todesk",
+        "sunlogin",
+        "向日葵",
+        "vb-cable",
+        "voicemeeter",
+        "cable output",
+        "stereo mix",
+        "立体声混音",
+        "blackhole",
+        "soundflower",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p) || name.contains(p))
 }
 
 /// Lightweight playback and recording controller wrapping Rune's `Player` and `Recorder`.
@@ -51,6 +91,7 @@ pub struct AudioController {
     recorder: Option<Recorder>,
     waker: Option<Waker>,
     current_path: Option<PathBuf>,
+    input_device_id: Option<String>,
     rate: f64,
     segment_bounds: Option<(u64, u64)>,
     loop_segment: bool,
@@ -71,12 +112,23 @@ impl AudioController {
             recorder: None,
             waker: None,
             current_path: None,
+            input_device_id: None,
             rate: 1.0,
             segment_bounds: None,
             loop_segment: false,
             finished_fired: false,
             on_finished: None,
         }
+    }
+
+    pub fn set_input_device(&mut self, device_id: Option<String>) {
+        self.input_device_id = device_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+
+    pub fn input_device(&self) -> Option<&str> {
+        self.input_device_id.as_deref()
     }
 
     pub fn set_waker(&mut self, waker: Waker) {
@@ -274,11 +326,16 @@ impl AudioController {
         let mut recorder = Recorder::to_file(out_path).format(RecordFormat::Wav);
         if let Some(mic) = fake {
             recorder = recorder.fake(mic);
+        } else if let Some(dev_id) = self.input_device_id.as_deref() {
+            recorder = recorder.device_id(dev_id);
         }
         if let Some(w) = &self.waker {
             recorder.set_waker(w.clone());
         }
         recorder.start();
+        if let RecorderState::Failed(msg) = recorder.state() {
+            return Err(AudioError::RecorderFailed(msg));
+        }
         self.recorder = Some(recorder);
         Ok(())
     }
@@ -287,12 +344,64 @@ impl AudioController {
         let Some(rec) = self.recorder.take() else {
             return Err(AudioError::NotRecording);
         };
-        let recording = rec.stop().map_err(AudioError::RecorderFailed)?;
+        let recording = rec.stop().map_err(|msg| {
+            if msg.contains("stopped before recording started") {
+                AudioError::RecorderFailed("麦克风刚启动即停止，未录到音频，请重试".to_owned())
+            } else {
+                AudioError::RecorderFailed(msg)
+            }
+        })?;
         Ok(recording.path)
     }
 
+    pub fn cancel_recording(&mut self) {
+        if let Some(rec) = self.recorder.take() {
+            rec.cancel();
+        }
+    }
+
+    pub fn recorder_state(&self) -> Option<RecorderState> {
+        self.recorder.as_ref().map(Recorder::state)
+    }
+
+    pub fn is_recorder_starting(&self) -> bool {
+        self.recorder
+            .as_ref()
+            .is_some_and(|r| r.state() == RecorderState::Starting)
+    }
+
+    /// Consumes a failed recorder handle and returns its error message, if any.
+    pub fn take_recorder_failure(&mut self) -> Option<String> {
+        let failed_msg = match self.recorder.as_ref().map(Recorder::state) {
+            Some(RecorderState::Failed(msg)) => msg,
+            _ => return None,
+        };
+        self.recorder = None;
+        Some(failed_msg)
+    }
+
+    /// Consumes an interrupted recorder handle, finalizes what was captured, and returns the
+    /// interruption reason alongside the saved file result.
+    pub fn take_recorder_interrupted(&mut self) -> Option<(String, Result<PathBuf>)> {
+        let reason = match self.recorder.as_ref().map(Recorder::state) {
+            Some(RecorderState::Interrupted(msg)) => msg,
+            _ => return None,
+        };
+        let rec = self.recorder.take()?;
+        let saved = rec
+            .stop()
+            .map(|r| r.path)
+            .map_err(AudioError::RecorderFailed);
+        Some((reason, saved))
+    }
+
+    /// Returns `true` while opening the microphone (`Starting`) or actively capturing (`Recording`).
+    /// Rune's desktop WASAPI/AVAudioRecorder/Linux backends enter `Starting` asynchronously before
+    /// `Recording`; treating `Starting` as inactive would abort the UI state prematurely.
     pub fn is_recording(&self) -> bool {
-        self.recorder.as_ref().is_some_and(Recorder::is_recording)
+        self.recorder.as_ref().is_some_and(|r| {
+            matches!(r.state(), RecorderState::Starting | RecorderState::Recording)
+        })
     }
 
     pub fn recording_elapsed_ms(&self) -> u64 {
@@ -306,7 +415,7 @@ impl AudioController {
     pub fn recording_level(&self) -> f32 {
         self.recorder
             .as_ref()
-            .filter(|r| r.is_recording())
+            .filter(|r| r.state() == RecorderState::Recording)
             .map(|r| r.level().meter().clamp(0.0, 1.0))
             .unwrap_or(0.0)
     }

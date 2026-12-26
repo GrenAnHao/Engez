@@ -3,6 +3,7 @@ use antd_rune::desktop::{
 };
 use antd_rune::icons;
 use antd_rune::prelude::*;
+use english_core::{LISTENING_CAUSE_TAGS, ShadowingSourceKind};
 use rune::{El, col, el, row, text};
 use uuid::Uuid;
 
@@ -370,14 +371,53 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                             st.override_listening_dictation_passed(seg_id);
                         })
                         .build(ui);
-                    Some(render_wavy_diff_panel(
-                        ui,
-                        attempt_text,
-                        &seg.text,
-                        diff,
-                        Some("已自动生成听力复习卡片"),
-                        Some(override_btn),
-                    ))
+                    let cause_bar = s
+                        .mistakes_ui
+                        .last_imported_listening_mistake_id
+                        .get(&seg_id)
+                        .copied()
+                        .map(|mid| {
+                            let selected = s
+                                .mistakes_ui
+                                .tagged_listening_causes
+                                .get(&mid)
+                                .map(String::as_str);
+                            let mut chips = row().gap(6.0).center_y();
+                            for (tag_key, label) in LISTENING_CAUSE_TAGS {
+                                chips = chips.child(
+                                    CheckableTag::new(
+                                        format!("li-cause-{tag_key}"),
+                                        label,
+                                        selected == Some(tag_key),
+                                    )
+                                    .on_change(move |st: &mut AppState| {
+                                        st.tag_listening_mistake(mid, tag_key);
+                                    })
+                                    .build(ui),
+                                );
+                            }
+                            Flex::new()
+                                .wrap(true)
+                                .align(FlexAlign::Center)
+                                .gap(FlexGap::Px(8.0))
+                                .child(Text::new("标记听错原因：").secondary().build(ui))
+                                .child(chips)
+                                .build(ui)
+                        });
+                    Some(
+                        col()
+                            .w_full()
+                            .gap(8.0)
+                            .child(render_wavy_diff_panel(
+                                ui,
+                                attempt_text,
+                                &seg.text,
+                                diff,
+                                Some("已自动生成听力复习卡片"),
+                                Some(override_btn),
+                            ))
+                            .children(cause_bar),
+                    )
                 }
                 _ => None,
             };
@@ -425,6 +465,36 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                             .key("listening-dictation-replay")
                                             .on_press(move |st: &mut AppState| {
                                                 st.play_listening_segment(seg_id);
+                                            })
+                                            .build(ui),
+                                    )
+                                    .child(
+                                        Button::new("送去跟读对比")
+                                            .key("listening-send-shadowing")
+                                            .icon(&icons::AUDIO)
+                                            .on_press({
+                                                let txt = seg.text.clone();
+                                                let tr = seg.translation.clone();
+                                                let audio_path = s
+                                                    .listening_material_id
+                                                    .and_then(|mid| {
+                                                        s.materials.iter().find(|m| m.id == mid)
+                                                    })
+                                                    .and_then(|m| m.audio_path.clone())
+                                                    .map(std::path::PathBuf::from);
+                                                let bounds = Some((
+                                                    seg.start_ms.max(0) as u64,
+                                                    seg.end_ms.max(0) as u64,
+                                                ));
+                                                move |st: &mut AppState| {
+                                                    st.open_shadowing_with_target(
+                                                        ShadowingSourceKind::Listening,
+                                                        txt.clone(),
+                                                        tr.clone(),
+                                                        audio_path.clone(),
+                                                        bounds,
+                                                    );
+                                                }
                                             })
                                             .build(ui),
                                     )

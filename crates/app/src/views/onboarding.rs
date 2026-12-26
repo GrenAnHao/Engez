@@ -216,7 +216,10 @@ fn render_level_step(s: &AppState, ui: &UiCtx) -> El {
                     )
                     .padding(14.0)
                     .cursor(Cursor::Pointer)
-                    .on_press(move |st: &mut AppState| st.onboarding.selected_cefr = lvl)
+                    .on_press(move |st: &mut AppState| {
+                        st.onboarding.selected_cefr = lvl;
+                        st.onboarding.start_with_phonetics = lvl == CefrLevel::A1;
+                    })
                     .child(
                         row()
                             .w_full()
@@ -264,7 +267,66 @@ fn render_level_step(s: &AppState, ui: &UiCtx) -> El {
             );
             card
         });
-        col().w_full().gap(10.0).children(level_cards)
+        col().w_full().gap(10.0).children(level_cards).child(
+            el().key("ob-phonetics-opt-in")
+                .w_full()
+                .radius(10.0)
+                .fill(if s.onboarding.start_with_phonetics {
+                    theme.info.bg
+                } else {
+                    theme.color_bg_layout
+                })
+                .border(
+                    1.0,
+                    if s.onboarding.start_with_phonetics {
+                        theme.info.base
+                    } else {
+                        theme.color_border_secondary
+                    },
+                )
+                .padding(14.0)
+                .cursor(Cursor::Pointer)
+                .on_press(|st: &mut AppState| {
+                    st.onboarding.start_with_phonetics = !st.onboarding.start_with_phonetics;
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(12.0)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text("从零基础音标与辨音起步（推荐零基础/发音薄弱用户）")
+                                        .font(theme.font_strong())
+                                        .color(theme.color_text),
+                                )
+                                .child(
+                                    text("在学习首页前置「音标 → 单词 → 引导课」入门卡，内置 48 真人音素与 8 组易混音训练。")
+                                        .font(theme.font_sm())
+                                        .color(theme.color_text_secondary)
+                                        .wrap(),
+                                ),
+                        )
+                        .child(
+                            Tag::new(if s.onboarding.start_with_phonetics {
+                                "已开启"
+                            } else {
+                                "点击开启"
+                            })
+                            .color(if s.onboarding.start_with_phonetics {
+                                TagColor::Processing
+                            } else {
+                                TagColor::Default
+                            })
+                            .build(ui),
+                        ),
+                ),
+        )
     } else if let Some(ref res) = s.onboarding.placement_result {
         let accuracy = if res.total_questions == 0 {
             0
@@ -288,6 +350,16 @@ fn render_level_step(s: &AppState, ui: &UiCtx) -> El {
                             .key("ob-retest-btn")
                             .on_press(|st: &mut AppState| {
                                 st.start_placement_test(st.onboarding.retest_only);
+                            })
+                            .build(ui),
+                    )
+                    .child(
+                        Button::new("顺手做 5 题发音难点快测（30 秒）")
+                            .key("ob-placement-phonetics-diag")
+                            .on_press(|st: &mut AppState| {
+                                st.onboarding.start_with_phonetics = true;
+                                st.complete_onboarding();
+                                st.start_phonetics_diagnostic(false);
                             })
                             .build(ui),
                     )

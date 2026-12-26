@@ -238,6 +238,8 @@ pub struct LearnerProfile {
     pub tts_voice: Option<String>,
     pub tts_rate: f64,
     pub external_ecdict_path: Option<String>,
+    #[serde(default)]
+    pub phonetics_onboarding_done: bool,
     pub updated_at: i64,
 }
 
@@ -255,6 +257,7 @@ impl Default for LearnerProfile {
             tts_voice: None,
             tts_rate: 0.85,
             external_ecdict_path: None,
+            phonetics_onboarding_done: false,
             updated_at: 0,
         }
     }
@@ -596,5 +599,26 @@ mod tests {
             assert_eq!(TtsMode::from_str(mode.as_str()).unwrap(), mode);
         }
         assert!(CefrLevel::from_str("Z9").is_err());
+    }
+
+    #[test]
+    fn learner_profile_deserializes_legacy_v2_json_without_phonetics_flag() {
+        let raw = r#"{
+            "goals": ["daily"],
+            "cefr_level": "A2",
+            "daily_minutes": 20,
+            "active_wordbook_id": "a2-daily",
+            "daily_new_words": 15,
+            "placement_vocab_est": 1500,
+            "onboarding_completed": true,
+            "tts_mode": "local",
+            "tts_voice": null,
+            "tts_rate": 0.85,
+            "external_ecdict_path": null,
+            "updated_at": 100
+        }"#;
+        let prof: LearnerProfile = serde_json::from_str(raw).unwrap();
+        assert!(!prof.phonetics_onboarding_done);
+        assert_eq!(prof.cefr_level, CefrLevel::A2);
     }
 }

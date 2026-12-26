@@ -182,7 +182,7 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
     let raw = std::fs::read_to_string(&export_path).unwrap();
     assert!(!raw.contains(secret), "secret key must never appear in export");
     let decoded: DatabaseExport = serde_json::from_str(&raw).unwrap();
-    assert_eq!(decoded.schema_version, 2);
+    assert_eq!(decoded.schema_version, english_storage::SCHEMA_VERSION);
     assert!(decoded.lexicon_entries.len() >= 350);
 
     // 5. Render Growth & Settings tabs cleanly.
@@ -521,7 +521,11 @@ fn backup_import_restores_exported_json_into_fresh_app_state() {
 
     let backup_path = src_dir.path().join("backup-v2.json");
     src.export_all_data_to_path(backup_path.clone());
-    wait_for_events(&mut src, 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !backup_path.is_file() && std::time::Instant::now() < deadline {
+        src.drain_events();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
     assert!(backup_path.is_file());
 
     let dst_dir = tempdir().unwrap();

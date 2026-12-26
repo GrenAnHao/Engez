@@ -37,3 +37,7 @@ desktop.ini
 *-backup.json
 *-user-data.json
 *.backup.json
+
+# Generated Agent Notes boards
+board.html
+demo.html

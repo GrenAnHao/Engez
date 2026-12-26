@@ -196,3 +196,38 @@ fn speak_with_line_tracks_exact_index_and_plain_speak_leaves_none() {
     hybrid.stop_all();
     assert_eq!(hybrid.tick().1.active_line_idx, None);
 }
+
+#[test]
+fn phoneme_clip_playback_fallback_and_word_pair_sequence() {
+    let dir = tempdir().unwrap();
+    let clip_wav = dir.path().join("th.wav");
+    write_test_wav(&clip_wav, 0.5, 16_000);
+    let missing_clip = dir.path().join("missing.mp3");
+
+    let fake = FakeSpeech::new();
+    fake.set_voices(vec![SpeechVoice::new("en-1", "Zira", "en-US")]);
+    let tts = TtsEngine::with_speech(Speech::fake(&fake));
+    let mut hybrid = HybridAudioPlayer::with_components(AudioController::new(), tts);
+
+    // Existing clip plays via AudioController without TTS fallback.
+    let ok = hybrid.play_phoneme_clip(&clip_wav, "think").unwrap();
+    assert_eq!(ok.backend, PlaybackBackend::CachedFile);
+    assert!(!ok.fell_back_to_word);
+    assert!(fake.spoken().is_empty());
+
+    // Missing clip falls back gracefully to speaking the example word.
+    let fb = hybrid.play_phoneme_clip(&missing_clip, "think").unwrap();
+    assert_eq!(fb.backend, PlaybackBackend::LocalTts);
+    assert!(fb.fell_back_to_word);
+    assert_eq!(fake.spoken().len(), 1);
+    assert_eq!(fake.spoken()[0].text, "think");
+
+    // Same/Different sequence enqueues two utterances back-to-back.
+    hybrid.play_word_pair_sequence("ship", "sheep").unwrap();
+    assert_eq!(hybrid.tts().queued_count(), 1);
+    assert!(fake.finish_active());
+    let spoken = fake.spoken();
+    assert_eq!(spoken.len(), 3);
+    assert_eq!(spoken[1].text, "ship");
+    assert_eq!(spoken[2].text, "sheep");
+}

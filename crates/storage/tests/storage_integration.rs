@@ -116,6 +116,12 @@ fn schema_has_v2_tables_index_and_idempotent_migrate() {
         "unit_progress",
         "dialogue_sessions",
         "dialogue_turns",
+        // 3 additive v3 phonetics tables
+        "phoneme_progress",
+        "phoneme_confusion_stats",
+        "phonetics_diagnostics",
+        // 1 additive v4 shadowing table
+        "shadowing_attempts",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -370,6 +376,14 @@ fn mistakes_speaking_sessions_and_cascade_deletes() {
         material_id: Some(mat.id),
         created_at: 2_600,
         resolved: false,
+        error_tag: None,
+        phoneme_pair_key: None,
+        detail_json: None,
+        occurrence_count: 1,
+        correct_streak: 0,
+        last_practiced_day: None,
+        last_drill_kind: None,
+        updated_at: 2_600,
     };
     storage.insert_mistake(&mistake).unwrap();
     assert_eq!(storage.unresolved_mistakes().unwrap(), vec![mistake.clone()]);

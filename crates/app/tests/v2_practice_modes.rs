@@ -251,6 +251,20 @@ fn wordbook_graded_reader_listening_and_library_flows() {
         .count();
     assert_eq!(after_listen, before_listen + 1);
 
+    // Confirm graded listening dictation failure auto-captured a listening mistake,
+    // then resolve it so the library resolution test below isolates m1 and m2.
+    wait_until(&mut state, "auto-captured listening mistake", |st| {
+        st.mistakes
+            .iter()
+            .any(|m| !m.resolved && m.source == Some(MistakeSource::Listening))
+    });
+    {
+        let st = state.storage.lock().unwrap();
+        for existing in st.unresolved_mistakes().unwrap() {
+            st.resolve_mistake(existing.id).unwrap();
+        }
+    }
+
     // 4. Unified Library: resolve mistake and launch targeted mistake drill queue.
     let m1 = Mistake {
         id: Uuid::new_v4(),
@@ -261,6 +275,14 @@ fn wordbook_graded_reader_listening_and_library_flows() {
         material_id: None,
         created_at: 100,
         resolved: false,
+        error_tag: None,
+        phoneme_pair_key: None,
+        detail_json: None,
+        occurrence_count: 1,
+        correct_streak: 0,
+        last_practiced_day: None,
+        last_drill_kind: None,
+        updated_at: 100,
     };
     let m2 = Mistake {
         id: Uuid::new_v4(),
@@ -271,6 +293,14 @@ fn wordbook_graded_reader_listening_and_library_flows() {
         material_id: None,
         created_at: 101,
         resolved: false,
+        error_tag: None,
+        phoneme_pair_key: None,
+        detail_json: None,
+        occurrence_count: 1,
+        correct_streak: 0,
+        last_practiced_day: None,
+        last_drill_kind: None,
+        updated_at: 101,
     };
     {
         let st = state.storage.lock().unwrap();
@@ -278,12 +308,18 @@ fn wordbook_graded_reader_listening_and_library_flows() {
         st.insert_mistake(&m2).unwrap();
     }
     state.refresh_all();
-    wait_for_events(&mut state, 1);
+    wait_until(&mut state, "m1 and m2 loaded into state", |st| {
+        st.mistakes.iter().any(|m| m.id == m1.id && !m.resolved)
+            && st.mistakes.iter().any(|m| m.id == m2.id && !m.resolved)
+            && st.mistakes.iter().filter(|m| !m.resolved).count() == 2
+    });
 
     state.open_library(LibraryTab::Mistakes);
     state.resolve_mistake(m1.id);
     wait_until(&mut state, "mistake m1 resolved", |st| {
-        st.mistakes.iter().filter(|m| !m.resolved).count() == 1
+        st.mistakes.iter().any(|m| m.id == m1.id && m.resolved)
+            && st.mistakes.iter().any(|m| m.id == m2.id && !m.resolved)
+            && st.mistakes.iter().filter(|m| !m.resolved).count() == 1
     });
     assert_eq!(state.mistakes.iter().filter(|m| !m.resolved).count(), 1);
 

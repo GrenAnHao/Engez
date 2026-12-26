@@ -6,7 +6,9 @@ license.workspace = true
 
 [dependencies]
 rune.workspace = true
+symphonia.workspace = true
 thiserror.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

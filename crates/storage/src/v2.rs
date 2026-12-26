@@ -57,6 +57,10 @@ pub struct ImportBackupReport {
     pub dialogue_turns: usize,
     pub ai_units: usize,
     pub profile_restored: bool,
+    pub phoneme_progress: usize,
+    pub phoneme_confusions: usize,
+    pub phonetics_diagnostics: usize,
+    pub shadowing_attempts: usize,
 }
 
 impl ImportBackupReport {
@@ -73,6 +77,10 @@ impl ImportBackupReport {
             + self.dialogue_sessions
             + self.dialogue_turns
             + self.ai_units
+            + self.phoneme_progress
+            + self.phoneme_confusions
+            + self.phonetics_diagnostics
+            + self.shadowing_attempts
             + usize::from(self.profile_restored)
     }
 
@@ -101,6 +109,9 @@ impl ImportBackupReport {
         }
         if self.dialogue_sessions > 0 {
             parts.push(format!("{} 段情景对话", self.dialogue_sessions));
+        }
+        if self.shadowing_attempts > 0 {
+            parts.push(format!("{} 条跟读记录", self.shadowing_attempts));
         }
         if self.profile_restored {
             parts.push("学习画像已恢复".to_owned());
@@ -262,7 +273,7 @@ impl Storage {
         let mut stmt = self.conn.prepare(
             "SELECT goals_json, cefr_level, daily_minutes, active_wordbook_id, daily_new_words,
                     placement_vocab_est, onboarding_completed, tts_mode, tts_voice, tts_rate,
-                    external_ecdict_path, updated_at
+                    external_ecdict_path, phonetics_onboarding_done, updated_at
              FROM learner_profile WHERE id = 1",
         )?;
         stmt.query_row([], |row| Ok(map_learner_profile_raw(row)))
@@ -277,8 +288,8 @@ impl Storage {
             "INSERT INTO learner_profile (
                 id, goals_json, cefr_level, daily_minutes, active_wordbook_id, daily_new_words,
                 placement_vocab_est, onboarding_completed, tts_mode, tts_voice, tts_rate,
-                external_ecdict_path, updated_at
-             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                external_ecdict_path, phonetics_onboarding_done, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                 goals_json = excluded.goals_json,
                 cefr_level = excluded.cefr_level,
@@ -291,6 +302,7 @@ impl Storage {
                 tts_voice = excluded.tts_voice,
                 tts_rate = excluded.tts_rate,
                 external_ecdict_path = excluded.external_ecdict_path,
+                phonetics_onboarding_done = excluded.phonetics_onboarding_done,
                 updated_at = excluded.updated_at",
             params![
                 goals_json,
@@ -304,6 +316,7 @@ impl Storage {
                 profile.tts_voice,
                 profile.tts_rate,
                 profile.external_ecdict_path,
+                i32::from(profile.phonetics_onboarding_done),
                 profile.updated_at,
             ],
         )?;
@@ -938,7 +951,7 @@ pub(crate) fn query_learner_profile(conn: &Connection) -> Result<Option<LearnerP
     let mut stmt = conn.prepare(
         "SELECT goals_json, cefr_level, daily_minutes, active_wordbook_id, daily_new_words,
                 placement_vocab_est, onboarding_completed, tts_mode, tts_voice, tts_rate,
-                external_ecdict_path, updated_at
+                external_ecdict_path, phonetics_onboarding_done, updated_at
          FROM learner_profile WHERE id = 1",
     )?;
     stmt.query_row([], |row| Ok(map_learner_profile_raw(row)))
@@ -1053,6 +1066,7 @@ type LearnerProfileRaw = (
     Option<String>,
     f64,
     Option<String>,
+    i32,
     i64,
 );
 type LexiconEntryRaw = (
@@ -1110,7 +1124,8 @@ fn map_learner_profile_raw(row: &Row<'_>) -> LearnerProfileRaw {
         row.get(8).unwrap_or(None),
         row.get(9).unwrap_or(1.0),
         row.get(10).unwrap_or(None),
-        row.get(11).unwrap_or_default(),
+        row.get(11).unwrap_or(0),
+        row.get(12).unwrap_or_default(),
     )
 }
 
@@ -1128,7 +1143,8 @@ fn parse_learner_profile(r: LearnerProfileRaw) -> Result<LearnerProfile> {
         tts_voice: r.8,
         tts_rate: r.9,
         external_ecdict_path: r.10,
-        updated_at: r.11,
+        phonetics_onboarding_done: r.11 != 0,
+        updated_at: r.12,
     })
 }
 
@@ -1336,8 +1352,8 @@ pub(crate) fn upsert_v2_backup_rows(
             "INSERT INTO learner_profile (
                 id, goals_json, cefr_level, daily_minutes, active_wordbook_id, daily_new_words,
                 placement_vocab_est, onboarding_completed, tts_mode, tts_voice, tts_rate,
-                external_ecdict_path, updated_at
-             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                external_ecdict_path, phonetics_onboarding_done, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                 goals_json = excluded.goals_json,
                 cefr_level = excluded.cefr_level,
@@ -1350,6 +1366,7 @@ pub(crate) fn upsert_v2_backup_rows(
                 tts_voice = excluded.tts_voice,
                 tts_rate = excluded.tts_rate,
                 external_ecdict_path = COALESCE(excluded.external_ecdict_path, learner_profile.external_ecdict_path),
+                phonetics_onboarding_done = excluded.phonetics_onboarding_done,
                 updated_at = excluded.updated_at",
             params![
                 goals_json,
@@ -1363,6 +1380,7 @@ pub(crate) fn upsert_v2_backup_rows(
                 p.tts_voice,
                 p.tts_rate,
                 p.external_ecdict_path,
+                i32::from(p.phonetics_onboarding_done),
                 p.updated_at,
             ],
         )?;

@@ -6,6 +6,7 @@ pub mod dictation;
 pub mod error;
 pub mod lexicon;
 pub mod model;
+pub mod phonetics;
 pub mod phrases;
 pub mod profile;
 pub mod scheduler;
@@ -31,8 +32,27 @@ pub use lexicon::{
 };
 pub use model::{
     Card, CardType, DailyPlan, Item, ItemKind, ListeningCardFront, Material, MaterialSourceType,
-    Mistake, MistakeSource, Rating, Review, ReviewOutcome, Segment, Skill, SpeakingSession,
-    infer_card_type,
+    Mistake, MistakeSource, Rating, Review, ReviewOutcome, Segment, ShadowingAttempt,
+    ShadowingSourceKind, Skill, SpeakingSession, infer_card_type,
+};
+pub mod mistakes;
+pub use mistakes::{
+    ALL_ERROR_TAGS, LISTENING_CAUSE_TAGS, MistakeErrorTag, MistakeInsights,
+    MistakeRemediationSession, MistakeTagInsight, RemediationDrillKind, RemediationItem,
+    SpellingErrorPattern, apply_remediation_transition, classify_spelling_error,
+    compute_mistake_insights, error_tag_label_zh, mistake_dedup_key, next_remediation_drill_kind,
+    normalize_mistake_key,
+};
+pub use phonetics::{
+    ArticulationProfile, CmuEntry, CuratedMinimalPair, DiagnosticQuestion, DiagnosticSummary,
+    IntonationDirection, IntonationGuide, LipShape, MannerOfArticulation, MinimalPairDrillKind,
+    MinimalPairFeedback, MinimalPairItem, MinimalPairPack, MinimalPairQuestion,
+    MinimalPairQueueMode, MinimalPairSession, PhonemeCategory, PhonemeConfusionStat, PhonemeEntry,
+    PhonemeExample, PhonemeMasteryStatus, PhonemeProgress, PhoneticsDiagnosticAnswer,
+    PhoneticsDiagnosticEngine, PhoneticsDiagnosticRecord, PlaceOfArticulation, TongueTipTarget,
+    WeakPhonemeHint, WordStressGuide, build_intonation_guide, canonical_pair_key, curated_to_item,
+    extract_weak_phonemes_for_words, generate_minimal_pairs, parse_canonical_pair_key,
+    phoneme_id_to_arpabet, promote_phoneme_mastery, strip_stress,
 };
 pub use phrases::{DetectedPhrase, detect_phrases_at_token};
 pub use profile::{

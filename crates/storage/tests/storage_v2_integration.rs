@@ -122,6 +122,7 @@ fn seeding_is_idempotent_preserves_progress_and_exports_v2_json() {
         tts_voice: Some("Microsoft David".to_owned()),
         tts_rate: 1.0,
         external_ecdict_path: None,
+        phonetics_onboarding_done: false,
         updated_at: 4_000,
     };
     storage.upsert_learner_profile(&profile).unwrap();
@@ -688,6 +689,14 @@ fn backup_json_round_trip_restores_all_user_tables_into_fresh_db() {
         material_id: Some(mat_id),
         created_at: 1_300,
         resolved: false,
+        error_tag: None,
+        phoneme_pair_key: None,
+        detail_json: None,
+        occurrence_count: 1,
+        correct_streak: 0,
+        last_practiced_day: None,
+        last_drill_kind: None,
+        updated_at: 1_300,
     })
     .unwrap();
     src.insert_speaking_session(&SpeakingSession {

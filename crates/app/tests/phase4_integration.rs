@@ -205,6 +205,14 @@ fn phase4_today_plan_streak_export_and_error_states() {
             material_id: None,
             created_at: now_ms,
             resolved: false,
+            error_tag: None,
+            phoneme_pair_key: None,
+            detail_json: None,
+            occurrence_count: 1,
+            correct_streak: 0,
+            last_practiced_day: None,
+            last_drill_kind: None,
+            updated_at: now_ms,
         })
         .unwrap();
         st.insert_speaking_session(&SpeakingSession {

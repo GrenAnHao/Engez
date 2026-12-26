@@ -92,6 +92,7 @@ fn phase2_listening_import_dictation_and_review_card_playback() {
 
     // 2. Dictate 10 sentences (8 exact, 2 intentionally wrong).
     let segs = state.listening_segments.clone();
+    let mut expected_failed = 0usize;
     for (idx, seg) in segs.iter().take(10).enumerate() {
         let attempt = if idx == 2 || idx == 7 {
             "completely wrong dictation".to_owned()
@@ -100,7 +101,20 @@ fn phase2_listening_import_dictation_and_review_card_playback() {
         };
         state.submit_listening_dictation(seg.id, attempt);
         if idx == 2 || idx == 7 {
-            wait_for_events(&mut state, 2); // DictationCardCreated + SnapshotLoaded
+            expected_failed += 1;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                state.drain_events();
+                let count = state
+                    .cards
+                    .iter()
+                    .filter(|c| c.card_type == CardType::Listening)
+                    .count();
+                if count >= expected_failed {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
         }
     }
 

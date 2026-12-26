@@ -5,9 +5,11 @@ use english_ai::{
     AiConfig, AiConfigSources, ConnectionTestResult, RoleplayReply, SentenceAnalysis,
     SpeakingFeedback, WordExplanation,
 };
+use english_audio::{AudioAnalysis, ContourComparison};
 use english_core::{
     Card, CurriculumUnit, DailyPlan, DialogueSession, DialogueTurn, DictationDiff, Item,
-    LearnerProfile, LexiconEntry, Material, Mistake, Review, Segment, SpeakingSession, StudyStats,
+    LearnerProfile, LexiconEntry, Material, Mistake, PhonemeConfusionStat, PhonemeProgress,
+    PhoneticsDiagnosticRecord, Review, Segment, ShadowingAttempt, SpeakingSession, StudyStats,
     UnitProgress, UserWordState, Wordbook,
 };
 use english_storage::{ImportBackupReport, WordbookProgress};
@@ -54,6 +56,12 @@ pub struct AppSnapshot {
     pub ecdict_entry_count: Option<usize>,
     pub ecdict_notice: Option<String>,
     pub lexicon_count: usize,
+    // v3 phonetics tables
+    pub phoneme_progress: HashMap<String, PhonemeProgress>,
+    pub phoneme_confusions: Vec<PhonemeConfusionStat>,
+    pub phonetics_diagnostics: Vec<PhoneticsDiagnosticRecord>,
+    // v4 shadowing table
+    pub shadowing_attempts: Vec<ShadowingAttempt>,
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +244,41 @@ pub enum AppEvent {
         unit_id: String,
         feedback: SpeakingFeedback,
     },
+    // v3 phonetics events
+    PhoneticsAudioReady {
+        ready: bool,
+        notice: Option<String>,
+    },
+    PhoneticsProgressUpdated {
+        progress: Vec<PhonemeProgress>,
+        confusion: Option<PhonemeConfusionStat>,
+    },
+    PhoneticsDiagnosticSaved {
+        record: PhoneticsDiagnosticRecord,
+    },
+    // v4 mistakes & shadowing events
+    MistakeCaptured {
+        mistake: Mistake,
+        listening_line_idx: Option<usize>,
+        listening_segment_id: Option<Uuid>,
+    },
+    MistakeUpdated {
+        mistake: Mistake,
+        toast: Option<String>,
+    },
+    ShadowingAnalysisReady {
+        attempt_id: Uuid,
+        ref_analysis: Option<AudioAnalysis>,
+        user_analysis: AudioAnalysis,
+        comparison: Option<ContourComparison>,
+        ref_notice: Option<String>,
+    },
+    ShadowingTranscribed {
+        attempt_id: Uuid,
+        transcript: String,
+    },
+    ShadowingAttemptSaved(ShadowingAttempt),
+    AudioInputDevicesLoaded(Vec<english_audio::AudioInputDevice>),
     Error {
         scope: ErrorScope,
         message: String,

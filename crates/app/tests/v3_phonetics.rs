@@ -1,0 +1,213 @@
+use std::rc::Rc;
+use std::time::Duration;
+
+use antd_rune::prelude::*;
+use english_ai::AiConfig;
+use english_app::paths::AppPaths;
+use english_app::state_phonetics::{
+    MinimalPairSourceTab, PhonemeChartTab, PhoneticsSubTab, VowelChartMode,
+};
+use english_app::views::build_shell;
+use english_app::views::phonetics_diagrams::{vocal_tract_diagram, vowel_trapezoid_backdrop};
+use english_app::{AppState, NavRoute, PracticeTab};
+use english_core::{CefrLevel, MinimalPairDrillKind, PhonemeCategory, PhonemeMasteryStatus};
+use rune::{Key, KeyEvent, Mods, Tx};
+use tempfile::tempdir;
+
+fn wait_for_events(state: &mut AppState, expected_min: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut seen = 0;
+    while seen < expected_min && std::time::Instant::now() < deadline {
+        seen += state.drain_events();
+        if seen < expected_min {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    assert!(
+        seen >= expected_min,
+        "expected >= {expected_min} events, got {seen}"
+    );
+}
+
+#[test]
+fn renders_all_48_vocal_tract_diagrams_and_all_phonetics_sub_views() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
+    let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
+    state.speaking_seed_attempted = true;
+    state.refresh_all();
+    wait_for_events(&mut state, 1);
+
+    let theme = state.theme();
+    let ui = UiCtx::new(
+        theme,
+        state.locale.clone(),
+        state.store.clone(),
+        Rc::clone(&state.host),
+    );
+
+    let catalog = state.phoneme_catalog();
+    assert_eq!(catalog.len(), 48);
+    let diphthongs: Vec<_> = catalog
+        .iter()
+        .filter(|p| p.category == PhonemeCategory::Diphthong)
+        .cloned()
+        .collect();
+    for ph in catalog {
+        let _ = vocal_tract_diagram(ph, false, &ui);
+        let _ = vocal_tract_diagram(ph, true, &ui);
+    }
+    let _ = vowel_trapezoid_backdrop(false, &diphthongs, "ih", &ui);
+    let _ = vowel_trapezoid_backdrop(true, &diphthongs, "ey", &ui);
+
+    // Chart view (monophthongs, diphthongs, consonants, CN priority highlight).
+    state.route = NavRoute::Practice(PracticeTab::Phonetics);
+    state.phonetics.sub_tab = PhoneticsSubTab::Chart;
+    state.phonetics.chart_tab = PhonemeChartTab::Vowels;
+    state.phonetics.vowel_mode = VowelChartMode::Monophthongs;
+    let _ = build_shell(&state, &ui);
+    state.phonetics.vowel_mode = VowelChartMode::Diphthongs;
+    state.phonetics.selected_phoneme_id = "ey".to_owned();
+    let _ = build_shell(&state, &ui);
+    state.phonetics.chart_tab = PhonemeChartTab::Consonants;
+    state.phonetics.cn_priority_only = true;
+    state.phonetics.selected_phoneme_id = "th".to_owned();
+    let _ = build_shell(&state, &ui);
+
+    // Minimal pairs: curated packs, wrong-answer side-by-side contrast, custom pair, weak review.
+    state.start_minimal_pair_pack("cn-dental-fricative");
+    let _ = build_shell(&state, &ui);
+    let expected = state
+        .phonetics
+        .session
+        .as_ref()
+        .unwrap()
+        .current_question()
+        .unwrap()
+        .correct_choice;
+    state.submit_minimal_pair_choice(1 - expected); // intentional wrong answer
+    wait_for_events(&mut state, 1);
+    let _ = build_shell(&state, &ui);
+    assert!(!state.phonetics.confusions.is_empty());
+
+    // Custom pair mode (real CMUdict pairs + empty notice fallback).
+    state.start_custom_minimal_pairs("ih", "iy");
+    assert!(state.phonetics.session.is_some());
+    assert!(state.phonetics.custom_empty_notice.is_none());
+    let _ = build_shell(&state, &ui);
+    state.start_custom_minimal_pairs("ih", "ih");
+    assert!(state.phonetics.custom_empty_notice.is_some());
+    let _ = build_shell(&state, &ui);
+
+    // Weak review mode picks up the wrong answer recorded above.
+    state.phonetics.pair_source_tab = MinimalPairSourceTab::WeakReview;
+    state.start_weak_confusion_review();
+    assert!(state.phonetics.session.is_some());
+    let _ = build_shell(&state, &ui);
+
+    // Diagnostic start, in-progress question, and finished result report.
+    state.phonetics.sub_tab = PhoneticsSubTab::Diagnostic;
+    state.phonetics.diagnostic_engine = None;
+    state.phonetics.diagnostic_summary = None;
+    let _ = build_shell(&state, &ui);
+
+    state.start_phonetics_diagnostic(false);
+    let _ = build_shell(&state, &ui);
+    while state
+        .phonetics
+        .diagnostic_engine
+        .as_ref()
+        .is_some_and(|e| !e.is_finished())
+    {
+        let target = state
+            .phonetics
+            .diagnostic_engine
+            .as_ref()
+            .unwrap()
+            .current_question()
+            .unwrap()
+            .target_index;
+        state.submit_diagnostic_choice(target);
+    }
+    wait_for_events(&mut state, 2);
+    assert!(state.phonetics.diagnostic_summary.is_some());
+    assert_eq!(state.phonetics.diagnostics.len(), 1);
+    let _ = build_shell(&state, &ui);
+}
+
+#[test]
+fn phonetics_shortcuts_and_beginner_onboarding_behave_cleanly() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
+    let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
+    state.speaking_seed_attempted = true;
+    state.refresh_all();
+    wait_for_events(&mut state, 1);
+
+    // A1 onboarding enables kickstart card and persists dismissal.
+    state.onboarding.selected_cefr = CefrLevel::A1;
+    state.onboarding.start_with_phonetics = true;
+    state.complete_onboarding();
+    wait_for_events(&mut state, 2);
+    assert!(!state.profile.phonetics_onboarding_done);
+    assert!(state.phonetics.kickstart_opted_in);
+
+    let theme = state.theme();
+    let ui = UiCtx::new(
+        theme,
+        state.locale.clone(),
+        state.store.clone(),
+        Rc::clone(&state.host),
+    );
+    state.route = NavRoute::Learn;
+    let _ = build_shell(&state, &ui);
+
+    state.mark_phonetics_onboarding_done(true);
+    wait_for_events(&mut state, 1);
+    assert!(state.profile.phonetics_onboarding_done);
+    assert!(!state.phonetics.kickstart_opted_in);
+
+    // Upgraded A2-C1 user without opt-in gets phonetics_onboarding_done = true.
+    state.onboarding.selected_cefr = CefrLevel::B1;
+    state.onboarding.start_with_phonetics = false;
+    state.complete_onboarding();
+    wait_for_events(&mut state, 2);
+    assert!(state.profile.phonetics_onboarding_done);
+
+    // Manual phoneme mastery status update persists.
+    state.set_phoneme_mastery_status("v", PhonemeMasteryStatus::Mastered);
+    wait_for_events(&mut state, 1);
+    assert_eq!(state.phonetics.status_of("v"), PhonemeMasteryStatus::Mastered);
+
+    // Keyboard shortcuts on Minimal Pairs: Space, 1/2, R, Enter.
+    state.set_minimal_pair_drill_kind(MinimalPairDrillKind::AbChoice);
+    state.start_minimal_pair_pack("cn-vowel-ih-iy");
+    let mut tx = Tx::default();
+    let ev = |key: Key| KeyEvent {
+        key,
+        mods: Mods::default(),
+    };
+    assert!(state.handle_global_key(&ev(Key::Text(" ".to_owned())), &mut tx));
+    assert!(state.handle_global_key(&ev(Key::Text("1".to_owned())), &mut tx));
+    assert!(state.phonetics.session.as_ref().unwrap().last_feedback.is_some());
+    assert!(!state.handle_global_key(&ev(Key::Text("2".to_owned())), &mut tx));
+    assert!(state.handle_global_key(&ev(Key::Text("r".to_owned())), &mut tx));
+    assert!(state.handle_global_key(&ev(Key::Enter), &mut tx));
+    assert_eq!(state.phonetics.session.as_ref().unwrap().current_index(), 1);
+
+    // Shortcuts on Diagnostic: Space and 1/2.
+    state.start_phonetics_diagnostic(false);
+    assert!(state.handle_global_key(&ev(Key::Text(" ".to_owned())), &mut tx));
+    assert!(state.handle_global_key(&ev(Key::Text("2".to_owned())), &mut tx));
+    assert_eq!(
+        state
+            .phonetics
+            .diagnostic_engine
+            .as_ref()
+            .unwrap()
+            .current_index(),
+        1
+    );
+}

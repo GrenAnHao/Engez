@@ -1,6 +1,8 @@
 use antd_rune::icons;
 use antd_rune::prelude::*;
-use english_core::{ListeningDrillKind, compare_dictation};
+use english_core::{
+    LISTENING_CAUSE_TAGS, ListeningDrillKind, ShadowingSourceKind, compare_dictation,
+};
 use rune::{El, TextStyle, col, el, row, text};
 
 use crate::state::{AppState, SegmentPracticeStatus};
@@ -303,14 +305,53 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                             st.accept_graded_listening_override(active_idx);
                         })
                         .build(ui);
-                    Some(render_wavy_diff_panel(
-                        ui,
-                        user_attempt,
-                        target_used,
-                        diff,
-                        Some(&explanation),
-                        Some(override_btn),
-                    ))
+                    let cause_bar = s
+                        .mistakes_ui
+                        .last_graded_listening_mistake_id
+                        .get(&active_idx)
+                        .copied()
+                        .map(|mid| {
+                            let selected = s
+                                .mistakes_ui
+                                .tagged_listening_causes
+                                .get(&mid)
+                                .map(String::as_str);
+                            let mut chips = row().gap(6.0).center_y();
+                            for (tag_key, label) in LISTENING_CAUSE_TAGS {
+                                chips = chips.child(
+                                    CheckableTag::new(
+                                        format!("gl-cause-{active_idx}-{tag_key}"),
+                                        label,
+                                        selected == Some(tag_key),
+                                    )
+                                    .on_change(move |st: &mut AppState| {
+                                        st.tag_listening_mistake(mid, tag_key);
+                                    })
+                                    .build(ui),
+                                );
+                            }
+                            Flex::new()
+                                .wrap(true)
+                                .align(FlexAlign::Center)
+                                .gap(FlexGap::Px(8.0))
+                                .child(Text::new("标记听错原因：").secondary().build(ui))
+                                .child(chips)
+                                .build(ui)
+                        });
+                    Some(
+                        col()
+                            .w_full()
+                            .gap(8.0)
+                            .child(render_wavy_diff_panel(
+                                ui,
+                                user_attempt,
+                                target_used,
+                                diff,
+                                Some(&explanation),
+                                Some(override_btn),
+                            ))
+                            .children(cause_bar),
+                    )
                 }
                 SegmentPracticeStatus::Unpracticed => None,
             });
@@ -460,18 +501,40 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 }
             };
 
+            let shadow_text = target_line.text.clone();
+            let shadow_zh = target_line.translation.clone();
             elevated_card(
                 Card::new()
                     .key("gl-active-drill-card")
                     .title(format!("当前练习句 #{}", active_idx + 1))
                     .extra(
-                        Button::new("重播本句")
-                            .key("gl-replay-active")
-                            .icon(&icons::PLAY_CIRCLE)
-                            .on_press(move |st: &mut AppState| {
-                                st.speak_english_line(&play_target, active_idx)
-                            })
-                            .build(ui),
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                Button::new("送去跟读对比")
+                                    .key("gl-send-shadowing")
+                                    .icon(&icons::AUDIO)
+                                    .on_press(move |st: &mut AppState| {
+                                        st.open_shadowing_with_target(
+                                            ShadowingSourceKind::Unit,
+                                            shadow_text.clone(),
+                                            Some(shadow_zh.clone()),
+                                            None,
+                                            None,
+                                        );
+                                    })
+                                    .build(ui),
+                            )
+                            .child(
+                                Button::new("重播本句")
+                                    .key("gl-replay-active")
+                                    .icon(&icons::PLAY_CIRCLE)
+                                    .on_press(move |st: &mut AppState| {
+                                        st.speak_english_line(&play_target, active_idx)
+                                    })
+                                    .build(ui),
+                            ),
                     )
                     .child(col().gap(12.0).child(interactive).children(status_alert)),
                 ui,
