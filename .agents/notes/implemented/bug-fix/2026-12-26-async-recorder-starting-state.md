@@ -12,7 +12,7 @@ Status: implemented
 2. **统一 `AppState::poll` 生命周期、防串扰与路由切换取消**：`crates/app/src/state.rs` 新增 `recorder_starting` 状态字段，并在 `poll()` 释放 `hybrid_audio` 锁后统一处理 `take_recorder_failure()` 与 `take_recorder_interrupted()`（跟读中断时自动对已收尾片段调用 `finalize_shadowing_recording`）。当 `shadowing.phase == ShadowingPhase::Recording` 时，不再向 `speaking_is_recording` 写入脏状态；`AppState::navigate()` 与 `set_shadowing_target()` 在切换页面或目标句时取消进行中的录音，防止遗留后台采集线程。
 3. **延迟发布 `last_user_audio_path` 与保留 `Overlap` 示范播放**：`crates/app/src/state_shadowing.rs` 仅在录音收尾（`finalize_shadowing_recording`）后写入 `last_user_audio_path`，避免录音中提前启用回放/A-B 按钮读取未完成文件；`ShadowingTriggerMode::Overlap` 触发自动录音时保留参考音频播放；`views/phonetics.rs` 在 `Starting` 阶段展示 `"启动麦克风中..."`；`views/roleplay.rs` 与 `shortcuts.rs`（`R` 键）改为通过 `messages.warning(...)` 显式暴露启停错误。
 4. **44.1 / 48 kHz 盒式降采样 YIN 与 p95 能量门控**：`crates/audio/src/analysis.rs` 保留原始采样率下的 96 桶波形包络与 `sample_rate` 元数据；当 `sample_rate > 20_000` 时，先对送入 YIN 的信号执行整数倍盒式降采样（44.1 kHz → 14.7 kHz，48 kHz → 16 kHz），将基频计算耗时降至约 `1/9`。能量门控由单帧峰值 RMS 改为帧 RMS 的 95 分位（`(p95_rms * 0.10).max(0.005)`），防止停录时的单次鼠标点击瞬态噪声淹没正常人声帧。
-5. **非阻塞麦克风选择与虚拟设备一键切换（仅落本机 `config.toml`）**：`crates/audio/src/lib.rs` 提供 `list_input_devices()` 与 `is_likely_virtual_microphone()` 启发式检测（覆盖 `virtual`、`虚拟`、`todesk`、`sunlogin`、`向日葵`、`vb-cable`、`voicemeeter`、`stereo mix`、`立体声混音` 等关键字），`AudioController` 支持 `set_input_device()` 并透传给 `Recorder::device_id()`。`crates/app/src/paths.rs` 将机器本地设备 ID 读写于 `config.toml` 的 `[audio].input_device_id`（保留 `[ai]` 等其他节），绝不写入 `user-data.db` 或导出备份。启动与点击「刷新麦克风」时通过 `spawn_blocking` 异步枚举设备并经 `AppEvent::AudioInputDevicesLoaded` 回传；检测到有效设备为虚拟/远程麦克风且存在物理设备时，跟读台展示黄色提示及「一键切换到 <物理麦克风>」按钮。
+5. **非阻塞麦克风选择与虚拟设备一键切换（仅落本机 `config.toml`）**：`crates/audio/src/lib.rs` 提供 `list_input_devices()` 与 `is_likely_virtual_microphone()` 启发式检测（覆盖 `virtual`、`虚拟`、`todesk`、`sunlogin`、`向日葵`、`vb-cable`、`voicemeeter`、`stereo mix`、`立体声混音` 等关键字），`AudioController` 支持 `set_input_device()` 并透传给 `Recorder::device_id()`。`crates/app/src/paths.rs` 将机器本地设备 ID 读写于 `config.toml` 的 `[audio].input_device_id`（保留 `[ai]` 等其他节），绝不写入 `user-data.db` 或导出备份。启动与点击「刷新麦克风」时通过 `spawn_blocking` 异步枚举设备并经 `AppEvent::AudioInputDevicesLoaded` 回传；检测到有效设备为虚拟/远程麦克风且存在物理设备时，跟读台与「成长与设置 → 学习与系统设置」（「有声与 TTS 语音引擎」卡片）共用 `views/common.rs::render_microphone_selector` 展示黄色提示及「一键切换到 <物理麦克风>」按钮。
 
 ## 关键不变量与边界
 
@@ -29,7 +29,7 @@ Status: implemented
 ## Consequences
 
 - **收益**：彻底消除真实 Windows 桌面录音点击即弹回、后台死录膨胀 WAV 与未完成文件被提前回放的问题；支持 `Starting` / `Failed` / `Interrupted` 全生命周期提示、跨页自动取消录音与 `Overlap` 同步跟读；44.1 / 48 kHz YIN 分析更快且抗停录点击脉冲；在默认麦克风被虚拟驱动劫持时可一键切换并持久化物理麦克风。
-- **代价与已知上限**：`is_likely_virtual_microphone` 基于名称关键字启发式匹配，极少数自定义名称的虚拟驱动可能漏检，仍需用户从下拉框手动选择；目前仅在跟读台提供麦克风选择入口（全局共用同一个 `AudioController::input_device_id`，因此切换后对其他录音页同时生效）；Windows 后台若已存在旧版本遗留的未收尾 `.wav` 文件需用户手动清理。**重访信号**：当用户需要按页面区分采集设备、在「成长与设置」集中管理音视频设备或新增非英文/小众虚拟声卡误报/漏报反馈时重访。
+- **代价与已知上限**：`is_likely_virtual_microphone` 基于名称关键字启发式匹配，极少数自定义名称的虚拟驱动可能漏检，仍需用户从下拉框手动选择；目前跟读台与「成长与设置 → 学习与系统设置」均提供共享麦克风选择入口（详见 [全局快速查词抽屉、12 周热力图与桌面体验精修](../../implemented/feature/2026-12-26-quick-dictionary-heatmap-and-polish.md)），全局仍共用同一个 `AudioController::input_device_id`，因此切换后对所有录音页同时生效；Windows 后台若已存在旧版本遗留的未收尾 `.wav` 文件需用户手动清理。**重访信号**：当用户需要按页面区分采集设备、支持更多音频输出设备切换或新增非英文/小众虚拟声卡误报/漏报反馈时重访。
 
 ## Verification
 

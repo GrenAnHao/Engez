@@ -152,6 +152,14 @@ impl LearnerGoal {
     }
 }
 
+/// Maps a goal tag slug (`daily`, `travel`, `career`, `exam`, `immersion`) to its Chinese label.
+pub fn goal_tag_label_zh(tag: &str) -> &str {
+    match LearnerGoal::from_str(tag) {
+        Ok(goal) => goal.label_zh(),
+        Err(_) => tag,
+    }
+}
+
 impl fmt::Display for LearnerGoal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -298,6 +306,7 @@ pub struct StageProfile {
     pub show_translation_default: bool,
     pub speaking_hint: SpeakingHintLevel,
     pub default_wordbook_slug: &'static str,
+    pub default_wordbook_title_zh: &'static str,
 }
 
 impl StageProfile {
@@ -311,6 +320,7 @@ impl StageProfile {
                 show_translation_default: true,
                 speaking_hint: SpeakingHintLevel::FullTemplate,
                 default_wordbook_slug: "a1-survival",
+                default_wordbook_title_zh: "生存核心词书（A1）",
             },
             CefrLevel::A2 => Self {
                 cefr,
@@ -320,6 +330,7 @@ impl StageProfile {
                 show_translation_default: true,
                 speaking_hint: SpeakingHintLevel::KeyPhrases,
                 default_wordbook_slug: "a2-daily",
+                default_wordbook_title_zh: "日常基础词书（A2）",
             },
             CefrLevel::B1 => Self {
                 cefr,
@@ -329,6 +340,7 @@ impl StageProfile {
                 show_translation_default: false,
                 speaking_hint: SpeakingHintLevel::OnDemandHint,
                 default_wordbook_slug: "b1-oxford",
+                default_wordbook_title_zh: "牛津进阶词书（B1）",
             },
             CefrLevel::B2 => Self {
                 cefr,
@@ -338,6 +350,7 @@ impl StageProfile {
                 show_translation_default: false,
                 speaking_hint: SpeakingHintLevel::FreeExpression,
                 default_wordbook_slug: "b2-exam",
+                default_wordbook_title_zh: "四六级与考研高频（B2）",
             },
             CefrLevel::C1 => Self {
                 cefr,
@@ -347,6 +360,7 @@ impl StageProfile {
                 show_translation_default: false,
                 speaking_hint: SpeakingHintLevel::FreeExpression,
                 default_wordbook_slug: "b2-c1-ielts",
+                default_wordbook_title_zh: "雅思核心进阶（B2–C1）",
             },
         }
     }
@@ -620,5 +634,36 @@ mod tests {
         let prof: LearnerProfile = serde_json::from_str(raw).unwrap();
         assert!(!prof.phonetics_onboarding_done);
         assert_eq!(prof.cefr_level, CefrLevel::A2);
+    }
+
+    #[test]
+    fn goal_tag_label_and_stage_wordbook_titles_are_chinese() {
+        assert_eq!(goal_tag_label_zh("daily"), "日常交流");
+        assert_eq!(goal_tag_label_zh("travel"), "旅游生存");
+        assert_eq!(goal_tag_label_zh("career"), "职场与技术");
+        assert_eq!(goal_tag_label_zh("exam"), "考试提分");
+        assert_eq!(goal_tag_label_zh("immersion"), "原版阅读听力");
+        assert_eq!(goal_tag_label_zh("custom_tag"), "custom_tag");
+
+        assert_eq!(
+            StageProfile::for_level(CefrLevel::A1).default_wordbook_title_zh,
+            "生存核心词书（A1）"
+        );
+        assert_eq!(
+            StageProfile::for_level(CefrLevel::A2).default_wordbook_title_zh,
+            "日常基础词书（A2）"
+        );
+        assert_eq!(
+            StageProfile::for_level(CefrLevel::B1).default_wordbook_title_zh,
+            "牛津进阶词书（B1）"
+        );
+        assert_eq!(
+            StageProfile::for_level(CefrLevel::B2).default_wordbook_title_zh,
+            "四六级与考研高频（B2）"
+        );
+        assert_eq!(
+            StageProfile::for_level(CefrLevel::C1).default_wordbook_title_zh,
+            "雅思核心进阶（B2–C1）"
+        );
     }
 }

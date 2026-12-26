@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square&logo=rust" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/SRS-FSRS_v6-3B5BDB?style=flat-square" alt="FSRS v6" />
   <img src="https://img.shields.io/badge/CEFR-A1%E2%80%93C1-08979C?style=flat-square" alt="CEFR A1-C1" />
-  <img src="https://img.shields.io/badge/Storage-SQLite_v2-003B57?style=flat-square&logo=sqlite" alt="SQLite v2" />
+  <img src="https://img.shields.io/badge/Storage-SQLite_v4-003B57?style=flat-square&logo=sqlite" alt="SQLite v4" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License" />
 </p>
 
@@ -46,7 +46,12 @@
 - **先测后学分级背词书与阶梯精听**：
   - 背词书默认采用「先测选义 / 拼写自测 / 速览模式」交互，测对推荐标记「认识」，测错推荐一键加入 FSRS 复习队列；词态追踪支持分页加载并内联显示词典释义，加入复习自动回填真实释义。
   - 阶梯精听选择题 4 项随机洗牌、盲听模式严防当前句泄露、挖空题同时兼容只填缺失词或写整句，并接入红色波浪线纠错面板。
-- **全局学习快捷键**：复习队列、引导课热身、背词书与阶梯精听支持 `Space` 播音、`1-4` 选择/评分、`Enter` 确认或采纳推荐、`H` 拼写提示、`R` 错题重练（自动避让输入框与组合键）。
+- **全局离线快速查词（`Ctrl+K` / 侧边栏入口）**：随时呼出右侧查词抽屉（`Ctrl+K` 打开、`Esc` 关闭，自动避让输入框冲突），防抖或回车非阻塞检索本地 `29k` 词典、已挂载 ECDICT、CMUdict 音标/重音、词形还原与固定搭配；支持朗读发音、LingQ 四态切换、一键加入 FSRS 复习队列与一键「送去跟读对比」。
+- **离线 48 音标工作台与最小对立对辨音**：采用美式 GA 主标并附英式 RP 对照，内置 `48` 个 CC/Public Domain 真人孤立音素录音（`phoneme_audio.zip`，惰性幂等解压）、GPU 原生矢量口腔舌位/唇形/声带图与元音舌位图、**`8` 组中国学习者高频难点对比包** + 基于精简 **CMUdict（`25,244` 词条）** 的任意双音素最小对立对生成与 `5/8` 题发音难点快速诊断；支持高亮中国学习者高频难点开关与一键例词发声。
+- **多源错题自动归因与跨 3 天换题型回炉**：覆盖 `7` 类错题来源（口语、写作、听力、词汇、拼写、发音、语法）、`13` 个结构化错因标签与近 7 天 Top 5 洞察；自动捕获 FSRS `Again`、背词书选错/拼错、最小对立对答错（关联音素对键）、精听错因标签与跟读漏读词；离线回炉引擎主动轮换题型，按不同 UTC 日期累计答对 `3` 次自动结案。
+- **离线双轨波形、YIN 音高跟读对比与集中麦克风设置**：`english-audio` 保持 `#![forbid(unsafe_code)]` 与零 C 依赖，内置纯 Rust WAV + 最小 `symphonia` 解码、96 桶双轨波形包络、降采样半音归一化 YIN 音高曲线（消除男女声音域差异）与定时影子跟读（`播完 0.5s` / `起播 0.5s`）；纯本地 TTS 模式复用 CMUdict 重音标记与标点规则生成语调引导带，配置 Whisper / `whisper.cpp` 后可进一步标出漏读词与关联难点音素。跟读台与「成长与设置 → 有声与 TTS 语音引擎」共用非阻塞麦克风设备选择、刷新及虚拟麦克风一键切换（仅落本机 `config.toml`，严禁入库或入备份）。
+- **学习成长近 12 周活跃热力图与首页每日目标闭环**：不新增数据库表、不升 schema，原生矢量绘制（`rune::canvas_with`）近 12 周活跃热力图（自适应深浅色主题，聚合复习、口语、跟读与单元进度），精简整合单一成长总览 KPI、48 音标掌握度与跟读统计；「学习」首页提供今日时长/词态目标完成进度条、未解决错题快捷回炉直达与轻量的音标/跟读进度入口。
+- **全局学习快捷键**：复习队列、引导课热身、背词书、阶梯精听、音标辨音/跟读与错题回炉支持 `Space` 播音、`1-4` 选择/评分、`Enter` 确认或采纳推荐、`H` 拼写提示、`R` 错题重练/跟读录音、`B` A/B 对比播放，以及全局 `Ctrl+K` 快速查词（自动避让输入框与组合键）。
 - **红色波浪线实时纠错与词块组句**：
   - 阶梯练习与热身拼写均支持**输入框内 + 对照面板原生红色波浪线**精准标注错误/多余单词，改对后波浪线即时消失，同时以绿色加粗下划线标出缺失参考词。
   - 支持常见英文缩写对称等价（如 `I'd` ↔ `I would`、`don't` ↔ `do not`、`she's` ↔ `she is / has`）。
@@ -63,11 +68,12 @@ Engez/
 │   ├── branding/          # 应用图标 (icon.png / icon.ico) 与宣传海报 (poster.png)
 │   ├── curriculum/        # 分级词书、主题微课、情景剧本、定级测验题库种子
 │   ├── lexicon/           # 课程精选核心词典（510 词）+ ECDICT 精简扩展词库（29,106 词）及 NOTICE.md
+│   ├── phonetics/         # 48 音标定义、8 组难点包、精简 CMUdict（25,244 词）与真人音素包 phoneme_audio.zip
 │   └── seed/              # 示例阅读、字幕与口语话题素材
 ├── crates/
-│   ├── core/              # english-core：FSRS v6 调度、CEFR 画像、分词还原、热身题型、字节级听写差异
-│   ├── storage/           # english-storage：SQLite v2 16 表持久化、v1 增量迁移、种子幂等导入、ECDICT 挂载
-│   ├── audio/             # english-audio：rune::Speech 离线 TTS、HybridAudioPlayer、录音与片段播放
+│   ├── core/              # english-core：FSRS v6 调度、CEFR 画像、分词还原、热身题型、音标/错因/热力图纯逻辑
+│   ├── storage/           # english-storage：SQLite v4 20 表持久化、v1–v3 无损迁移、种子幂等导入、ECDICT 挂载
+│   ├── audio/             # english-audio：rune::Speech 离线 TTS、真人音素解压、纯 Rust 波形/YIN 分析、录音与麦克风管理
 │   ├── ai/                # english-ai：OpenAI 兼容 API、定制微课、角色扮演、TTS 与 Whisper 转写
 │   └── app/               # english-app：Rune + antd-rune 桌面壳与全页面交互（二进制：english-studio）
 └── openspec/              # 产品规格与架构设计文档
@@ -108,9 +114,11 @@ cargo run -p english-app -- --data-dir ./my-engez-app --user-dir ./my-engez-user
 ├── cache/
 │   └── tts/                      # 在线神经语音缓存（设置页一键清理，不影响个人数据）
 ├── assets/
-│   └── dict/
-│       └── ecdict.sqlite         # 可选下载的完整 ECDICT 静态词典（~340 万词）
-└── config.toml                   # 本地 AI API Key 配置（与个人数据与备份隔离）
+│   ├── dict/
+│   │   └── ecdict.sqlite         # 可选下载的完整 ECDICT 静态词典（~340 万词）
+│   └── phonetics/
+│       └── audio/                # 首次进入音标页惰性解压的 48 真人音素 MP3（可重建）
+└── config.toml                   # 本地 AI API Key（[ai]）与麦克风设备绑定（[audio].input_device_id），与个人数据与备份隔离
 ```
 
 > 老版本若在根目录存在 `english-studio.db`、`audio/tts_cache/` 或 `dict/ecdict.sqlite`，首次启动会自动无损迁移至上述分层目录（保留原 `audio/` 录音文件不动以确保历史绝对路径可播放）。
@@ -147,7 +155,7 @@ timeout_secs = 30
 
 ## 数据安全、备份恢复与自动发布
 
-- 全部学习记录、词态、课程进度、错题本与对话历史保存在独立的 `user/user-data.db`（SQLite v2，16 张表），并兼容 v1 数据库与旧版目录的增量无损迁移。
+- 全部学习记录、词态、课程进度、错题本、音标/辨音记录、跟读对比记录与对话历史保存在独立的 `user/user-data.db`（SQLite v4，20 张表），并兼容 v1/v2/v3 数据库与旧版目录的增量无损迁移（升级前自动生成 `.v1.bak` / `.v2.bak` / `.v3.bak`）。
 - 可在「成长与设置」中一键导出**个人数据备份 JSON**（`BackupScope::UserData`：**自动剥离内置静态词典、内置词书、内置课程、本机外部词典路径及所有 AI API Key**），并支持**从 JSON 备份无损合并恢复**（兼容旧版全表备份，单事务原子写入、保护内置课程与外键子表不被级联清空，且保留目标设备已挂载的本地词典路径）。
 - 推送 `v*` 标签或手动触发 [`.github/workflows/release.yml`](.github/workflows/release.yml) 会自动完成测试、Windows Release 构建、ZIP 打包与 `SHA-256` 校验文件发布。
 - 所有本地数据库、缓存、`user/`、`dist/`、导出备份文件与 `config.toml` 均已在 `.gitignore` 中排除。

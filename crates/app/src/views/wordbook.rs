@@ -1,6 +1,6 @@
 use antd_rune::icons;
 use antd_rune::prelude::*;
-use english_core::{WordFamiliarity, compare_dictation};
+use english_core::{WordFamiliarity, compare_dictation, goal_tag_label_zh};
 use rune::{Cursor, El, TextStyle, col, el, row, text};
 
 use crate::state::AppState;
@@ -80,9 +80,13 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                 .wrap(),
                         )
                         .child(
-                            text(format!("{} 词 · 目标 {}", wb.word_count, wb.goal_tag))
-                                .font(theme.font_sm())
-                                .color(theme.color_text_tertiary),
+                            text(format!(
+                                "{} 词 · 目标：{}",
+                                wb.word_count,
+                                goal_tag_label_zh(&wb.goal_tag)
+                            ))
+                            .font(theme.font_sm())
+                            .color(theme.color_text_tertiary),
                         ),
                 ),
             theme,

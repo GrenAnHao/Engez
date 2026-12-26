@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::model::{Card, CardType, Mistake, Review, SpeakingSession};
+use crate::curriculum::{UnitProgress, UnitStage};
+use crate::lexicon::{UserWordState, WordFamiliarity};
+use crate::model::{Card, CardType, Mistake, Review, ShadowingAttempt, SpeakingSession};
+use crate::profile::LearnerProfile;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudyStats {
@@ -120,6 +123,300 @@ fn compute_streak(today: NaiveDate, active_days: &HashSet<NaiveDate>) -> u32 {
         cursor = prev;
     }
     streak
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityHeatmapDay {
+    pub date: NaiveDate,
+    pub review_count: usize,
+    pub speaking_count: usize,
+    pub shadowing_count: usize,
+    pub unit_events: usize,
+    pub total_events: usize,
+    /// Relative intensity bucket `0..=4`.
+    pub level: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityHeatmap {
+    pub weeks: usize,
+    pub start_date: NaiveDate,
+    pub end_date: NaiveDate,
+    /// Column-major grid (`col * 7 + row`, Monday = row 0, Sunday = row 6).
+    /// Future days past `end_date` are `None`.
+    pub cells: Vec<Option<ActivityHeatmapDay>>,
+    pub active_days_count: usize,
+    pub total_events: usize,
+    pub max_day_events: usize,
+}
+
+/// Aggregates the last `weeks` calendar weeks (Monday-aligned) purely from existing tables:
+/// `reviews`, `speaking_sessions`, `shadowing_attempts`, and `unit_progress`.
+pub fn compute_activity_heatmap(
+    now_ms: i64,
+    weeks: usize,
+    reviews: &[Review],
+    speaking_sessions: &[SpeakingSession],
+    shadowing_attempts: &[ShadowingAttempt],
+    unit_progress: &[UnitProgress],
+) -> ActivityHeatmap {
+    let weeks = weeks.max(1);
+    let today =
+        utc_date_from_ms(now_ms).unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
+    let current_week_monday =
+        today - chrono::Duration::days(i64::from(today.weekday().num_days_from_monday()));
+    let start_date =
+        current_week_monday - chrono::Duration::days((weeks.saturating_sub(1) as i64) * 7);
+
+    let mut buckets: HashMap<NaiveDate, (usize, usize, usize, usize)> = HashMap::new();
+    let in_window = |d: NaiveDate| d >= start_date && d <= today;
+
+    for r in reviews {
+        if let Some(d) = utc_date_from_ms(r.reviewed_at)
+            && in_window(d)
+        {
+            buckets.entry(d).or_default().0 += 1;
+        }
+    }
+    for s in speaking_sessions {
+        if let Some(d) = utc_date_from_ms(s.created_at)
+            && in_window(d)
+        {
+            buckets.entry(d).or_default().1 += 1;
+        }
+    }
+    for a in shadowing_attempts {
+        if let Some(d) = utc_date_from_ms(a.created_at)
+            && in_window(d)
+        {
+            buckets.entry(d).or_default().2 += 1;
+        }
+    }
+    for up in unit_progress {
+        if up.stage == UnitStage::NotStarted {
+            continue;
+        }
+        let ts = up.completed_at.unwrap_or(up.updated_at);
+        if ts > 0
+            && let Some(d) = utc_date_from_ms(ts)
+            && in_window(d)
+        {
+            buckets.entry(d).or_default().3 += 1;
+        }
+    }
+
+    let mut max_day_events = 0usize;
+    let mut active_days_count = 0usize;
+    let mut total_events = 0usize;
+    for &(rv, sp, sh, un) in buckets.values() {
+        let sum = rv + sp + sh + un;
+        if sum > 0 {
+            active_days_count += 1;
+            total_events += sum;
+            max_day_events = max_day_events.max(sum);
+        }
+    }
+
+    let level_for = |count: usize| -> u8 {
+        if count == 0 {
+            0
+        } else if max_day_events <= 4 {
+            count.min(4) as u8
+        } else {
+            let scaled = (count as f64 / max_day_events as f64) * 4.0;
+            scaled.ceil().clamp(1.0, 4.0) as u8
+        }
+    };
+
+    let total_slots = weeks * 7;
+    let mut cells = Vec::with_capacity(total_slots);
+    for idx in 0..total_slots {
+        let date = start_date + chrono::Duration::days(idx as i64);
+        if date > today {
+            cells.push(None);
+        } else {
+            let (review_count, speaking_count, shadowing_count, unit_events) =
+                buckets.get(&date).copied().unwrap_or((0, 0, 0, 0));
+            let day_total = review_count + speaking_count + shadowing_count + unit_events;
+            cells.push(Some(ActivityHeatmapDay {
+                date,
+                review_count,
+                speaking_count,
+                shadowing_count,
+                unit_events,
+                total_events: day_total,
+                level: level_for(day_total),
+            }));
+        }
+    }
+
+    ActivityHeatmap {
+        weeks,
+        start_date,
+        end_date: today,
+        cells,
+        active_days_count,
+        total_events,
+        max_day_events,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowingGrowthSummary {
+    pub total_attempts: usize,
+    pub attempts_last_7_days: usize,
+    pub scored_attempts: usize,
+    pub avg_contour_score: Option<u32>,
+    pub best_contour_score: Option<u32>,
+    pub avg_voiced_ratio_pct: Option<u32>,
+}
+
+/// Summarizes shadowing attempt count, contour score averages, and voiced ratio.
+pub fn compute_shadowing_summary(
+    now_ms: i64,
+    attempts: &[ShadowingAttempt],
+) -> ShadowingGrowthSummary {
+    let today =
+        utc_date_from_ms(now_ms).unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
+    let week_start = today - chrono::Duration::days(6);
+
+    let mut attempts_last_7_days = 0usize;
+    let mut score_sum = 0u64;
+    let mut scored_attempts = 0usize;
+    let mut best_contour_score: Option<u32> = None;
+    let mut voiced_sum = 0f64;
+    let mut voiced_count = 0usize;
+
+    for a in attempts {
+        if let Some(d) = utc_date_from_ms(a.created_at)
+            && d >= week_start
+            && d <= today
+        {
+            attempts_last_7_days += 1;
+        }
+        if let Some(score) = a.contour_score {
+            let s = score.clamp(0, 100) as u32;
+            score_sum += u64::from(s);
+            scored_attempts += 1;
+            best_contour_score = Some(best_contour_score.map_or(s, |prev| prev.max(s)));
+        }
+        if let Some(vr) = a.voiced_ratio
+            && vr.is_finite()
+        {
+            voiced_sum += f64::from(vr.clamp(0.0, 1.0));
+            voiced_count += 1;
+        }
+    }
+
+    let avg_contour_score = (scored_attempts > 0)
+        .then(|| ((score_sum as f64) / (scored_attempts as f64)).round() as u32);
+    let avg_voiced_ratio_pct = (voiced_count > 0)
+        .then(|| ((voiced_sum / voiced_count as f64) * 100.0).round() as u32);
+
+    ShadowingGrowthSummary {
+        total_attempts: attempts.len(),
+        attempts_last_7_days,
+        scored_attempts,
+        avg_contour_score,
+        best_contour_score,
+        avg_voiced_ratio_pct,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DailyGoalProgress {
+    pub reviews_today: usize,
+    pub speaking_today: usize,
+    pub units_touched_today: usize,
+    pub estimated_minutes_today: f32,
+    pub target_minutes: u32,
+    pub minutes_pct: f32,
+    pub words_practiced_today: usize,
+    pub target_new_words: u32,
+    pub words_pct: f32,
+    pub overall_pct: f32,
+    pub goal_reached: bool,
+}
+
+/// Computes today's UTC goal progress comparing user targets against reviews, speaking/shadowing,
+/// curriculum unit progress, and updated word states.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_daily_goal_progress(
+    now_ms: i64,
+    profile: &LearnerProfile,
+    reviews: &[Review],
+    speaking_sessions: &[SpeakingSession],
+    shadowing_attempts: &[ShadowingAttempt],
+    unit_progress: &[UnitProgress],
+    word_states: &[UserWordState],
+) -> DailyGoalProgress {
+    let today =
+        utc_date_from_ms(now_ms).unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
+    let is_today = |ts_ms: i64| ts_ms > 0 && utc_date_from_ms(ts_ms) == Some(today);
+
+    let mut reviews_today = 0usize;
+    let mut review_ms_sum = 0i64;
+    for r in reviews {
+        if is_today(r.reviewed_at) {
+            reviews_today += 1;
+            review_ms_sum += r.elapsed_ms.unwrap_or(15_000).clamp(3_000, 120_000);
+        }
+    }
+
+    let speaking_sessions_today = speaking_sessions
+        .iter()
+        .filter(|s| is_today(s.created_at))
+        .count();
+    let shadowing_attempts_today = shadowing_attempts
+        .iter()
+        .filter(|a| is_today(a.created_at))
+        .count();
+    let speaking_today = speaking_sessions_today + shadowing_attempts_today;
+
+    let mut completed_units_today = 0usize;
+    let mut in_progress_units_today = 0usize;
+    for up in unit_progress {
+        if up.stage == UnitStage::Completed && up.completed_at.is_some_and(is_today) {
+            completed_units_today += 1;
+        } else if up.stage != UnitStage::NotStarted && is_today(up.updated_at) {
+            in_progress_units_today += 1;
+        }
+    }
+    let units_touched_today = completed_units_today + in_progress_units_today;
+
+    let total_est_ms = review_ms_sum
+        + (speaking_sessions_today as i64) * 45_000
+        + (shadowing_attempts_today as i64) * 30_000
+        + (completed_units_today as i64) * 300_000
+        + (in_progress_units_today as i64) * 120_000;
+    let estimated_minutes_today = (total_est_ms as f32) / 60_000.0;
+
+    let target_minutes = profile.daily_minutes.max(1) as u32;
+    let minutes_pct = (estimated_minutes_today / target_minutes as f32 * 100.0).clamp(0.0, 100.0);
+
+    let words_practiced_today = word_states
+        .iter()
+        .filter(|ws| ws.state != WordFamiliarity::New && is_today(ws.updated_at))
+        .count();
+    let target_new_words = profile.daily_new_words.max(1) as u32;
+    let words_pct = (words_practiced_today as f32 / target_new_words as f32 * 100.0).clamp(0.0, 100.0);
+
+    let overall_pct = ((minutes_pct + words_pct) * 0.5).clamp(0.0, 100.0);
+    let goal_reached = minutes_pct >= 100.0 && words_pct >= 100.0;
+
+    DailyGoalProgress {
+        reviews_today,
+        speaking_today,
+        units_touched_today,
+        estimated_minutes_today,
+        target_minutes,
+        minutes_pct,
+        words_practiced_today,
+        target_new_words,
+        words_pct,
+        overall_pct,
+        goal_reached,
+    }
 }
 
 #[cfg(test)]
@@ -301,5 +598,227 @@ mod tests {
         };
         let s2 = compute_study_stats(now_ms, &[], &[old_review], &[], &[], &HashMap::new());
         assert_eq!(s2.streak_days, 0);
+    }
+
+    #[test]
+    fn activity_heatmap_aggregates_all_four_sources_and_masks_future_days() {
+        // 2026-12-26 is Saturday (weekday index 5 -> Sunday is future None cell).
+        let now_ms = ts_utc(2026, 12, 26, 10);
+        let reviews = vec![
+            Review {
+                id: Uuid::new_v4(),
+                card_id: Uuid::new_v4(),
+                rating: Rating::Good,
+                reviewed_at: ts_utc(2026, 12, 26, 9),
+                elapsed_ms: Some(10_000),
+            },
+            Review {
+                id: Uuid::new_v4(),
+                card_id: Uuid::new_v4(),
+                rating: Rating::Hard,
+                reviewed_at: ts_utc(2026, 12, 20, 9),
+                elapsed_ms: Some(8_000),
+            },
+            // Outside 12-week window (should be ignored)
+            Review {
+                id: Uuid::new_v4(),
+                card_id: Uuid::new_v4(),
+                rating: Rating::Easy,
+                reviewed_at: ts_utc(2026, 8, 1, 9),
+                elapsed_ms: Some(5_000),
+            },
+        ];
+        let speaking = vec![SpeakingSession {
+            id: Uuid::new_v4(),
+            item_id: Uuid::new_v4(),
+            audio_path: "a.wav".to_owned(),
+            transcript: None,
+            feedback_json: None,
+            created_at: ts_utc(2026, 12, 26, 9),
+        }];
+        let shadowing = vec![ShadowingAttempt {
+            id: Uuid::new_v4(),
+            source_kind: crate::model::ShadowingSourceKind::Unit,
+            target_text: "Hello world.".to_owned(),
+            ref_audio_path: None,
+            ref_start_ms: None,
+            ref_end_ms: None,
+            user_audio_path: "u.wav".to_owned(),
+            contour_score: Some(82),
+            duration_ratio: Some(1.0),
+            voiced_ratio: Some(0.68),
+            transcript: None,
+            missed_words: Vec::new(),
+            created_at: ts_utc(2026, 12, 26, 9),
+        }];
+        let units = vec![
+            UnitProgress {
+                unit_id: "u1".to_owned(),
+                stage: UnitStage::Completed,
+                best_score: Some(90),
+                last_step_idx: 5,
+                completed_at: Some(ts_utc(2026, 12, 25, 14)),
+                updated_at: ts_utc(2026, 12, 25, 14),
+            },
+            UnitProgress {
+                unit_id: "u2".to_owned(),
+                stage: UnitStage::NotStarted,
+                best_score: None,
+                last_step_idx: 0,
+                completed_at: None,
+                updated_at: ts_utc(2026, 12, 25, 14),
+            },
+        ];
+
+        let hm = compute_activity_heatmap(now_ms, 12, &reviews, &speaking, &shadowing, &units);
+        assert_eq!(hm.weeks, 12);
+        assert_eq!(hm.cells.len(), 84);
+        assert_eq!(hm.start_date, NaiveDate::from_ymd_opt(2026, 10, 5).unwrap());
+        assert_eq!(hm.end_date, NaiveDate::from_ymd_opt(2026, 12, 26).unwrap());
+        assert!(hm.cells[83].is_none(), "Sunday 2026-12-27 must be None");
+        let sat = hm.cells[82].as_ref().expect("Saturday 2026-12-26 present");
+        assert_eq!(sat.review_count, 1);
+        assert_eq!(sat.speaking_count, 1);
+        assert_eq!(sat.shadowing_count, 1);
+        assert_eq!(sat.total_events, 3);
+        assert_eq!(sat.level, 3);
+        assert_eq!(hm.active_days_count, 3);
+        assert_eq!(hm.total_events, 5);
+        assert_eq!(hm.max_day_events, 3);
+    }
+
+    #[test]
+    fn activity_heatmap_uses_quartile_levels_above_four_events() {
+        let now_ms = ts_utc(2026, 12, 26, 12);
+        let mut reviews = Vec::new();
+        for _ in 0..8 {
+            reviews.push(Review {
+                id: Uuid::new_v4(),
+                card_id: Uuid::new_v4(),
+                rating: Rating::Good,
+                reviewed_at: ts_utc(2026, 12, 26, 8),
+                elapsed_ms: None,
+            });
+        }
+        reviews.push(Review {
+            id: Uuid::new_v4(),
+            card_id: Uuid::new_v4(),
+            rating: Rating::Good,
+            reviewed_at: ts_utc(2026, 12, 25, 8),
+            elapsed_ms: None,
+        });
+        let hm = compute_activity_heatmap(now_ms, 12, &reviews, &[], &[], &[]);
+        assert_eq!(hm.max_day_events, 8);
+        assert_eq!(hm.cells[82].as_ref().unwrap().level, 4);
+        assert_eq!(hm.cells[81].as_ref().unwrap().level, 1);
+    }
+
+    #[test]
+    fn shadowing_summary_and_daily_goal_progress_compute_accurately() {
+        let now_ms = ts_utc(2026, 12, 26, 12);
+        let attempts = vec![
+            ShadowingAttempt {
+                id: Uuid::new_v4(),
+                source_kind: crate::model::ShadowingSourceKind::Unit,
+                target_text: "One".to_owned(),
+                ref_audio_path: None,
+                ref_start_ms: None,
+                ref_end_ms: None,
+                user_audio_path: "1.wav".to_owned(),
+                contour_score: Some(80),
+                duration_ratio: Some(1.0),
+                voiced_ratio: Some(0.60),
+                transcript: None,
+                missed_words: Vec::new(),
+                created_at: ts_utc(2026, 12, 26, 9),
+            },
+            ShadowingAttempt {
+                id: Uuid::new_v4(),
+                source_kind: crate::model::ShadowingSourceKind::Custom,
+                target_text: "Two".to_owned(),
+                ref_audio_path: None,
+                ref_start_ms: None,
+                ref_end_ms: None,
+                user_audio_path: "2.wav".to_owned(),
+                contour_score: Some(90),
+                duration_ratio: Some(0.95),
+                voiced_ratio: Some(0.80),
+                transcript: None,
+                missed_words: Vec::new(),
+                created_at: ts_utc(2026, 12, 10, 9),
+            },
+        ];
+        let summary = compute_shadowing_summary(now_ms, &attempts);
+        assert_eq!(summary.total_attempts, 2);
+        assert_eq!(summary.attempts_last_7_days, 1);
+        assert_eq!(summary.scored_attempts, 2);
+        assert_eq!(summary.avg_contour_score, Some(85));
+        assert_eq!(summary.best_contour_score, Some(90));
+        assert_eq!(summary.avg_voiced_ratio_pct, Some(70));
+
+        let profile = LearnerProfile {
+            daily_minutes: 5,
+            daily_new_words: 2,
+            ..LearnerProfile::default()
+        };
+        let reviews = vec![Review {
+            id: Uuid::new_v4(),
+            card_id: Uuid::new_v4(),
+            rating: Rating::Good,
+            reviewed_at: ts_utc(2026, 12, 26, 10),
+            elapsed_ms: Some(30_000),
+        }];
+        let units = vec![UnitProgress {
+            unit_id: "u1".to_owned(),
+            stage: UnitStage::Completed,
+            best_score: Some(95),
+            last_step_idx: 5,
+            completed_at: Some(ts_utc(2026, 12, 26, 10)),
+            updated_at: ts_utc(2026, 12, 26, 10),
+        }];
+        let word_states = vec![
+            UserWordState {
+                lemma: "habit".to_owned(),
+                surface_sample: None,
+                state: WordFamiliarity::Known,
+                seen_count: 1,
+                lookup_count: 0,
+                updated_at: ts_utc(2026, 12, 26, 10),
+            },
+            UserWordState {
+                lemma: "routine".to_owned(),
+                surface_sample: None,
+                state: WordFamiliarity::Learning,
+                seen_count: 1,
+                lookup_count: 1,
+                updated_at: ts_utc(2026, 12, 26, 10),
+            },
+            UserWordState {
+                lemma: "old".to_owned(),
+                surface_sample: None,
+                state: WordFamiliarity::New,
+                seen_count: 1,
+                lookup_count: 0,
+                updated_at: ts_utc(2026, 12, 26, 10),
+            },
+        ];
+
+        let goal = compute_daily_goal_progress(
+            now_ms,
+            &profile,
+            &reviews,
+            &[],
+            &attempts,
+            &units,
+            &word_states,
+        );
+        assert_eq!(goal.reviews_today, 1);
+        assert_eq!(goal.speaking_today, 1);
+        assert_eq!(goal.units_touched_today, 1);
+        assert_eq!(goal.words_practiced_today, 2);
+        assert_eq!(goal.minutes_pct, 100.0);
+        assert_eq!(goal.words_pct, 100.0);
+        assert_eq!(goal.overall_pct, 100.0);
+        assert!(goal.goal_reached);
     }
 }

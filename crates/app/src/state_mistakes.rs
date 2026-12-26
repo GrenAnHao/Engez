@@ -180,6 +180,12 @@ impl AppState {
         self.mistakes_ui.remediation_last_feedback = None;
     }
 
+    pub fn open_mistake_remediation(&mut self) {
+        self.library_tab = crate::state::LibraryTab::Mistakes;
+        self.navigate(NavRoute::Library);
+        self.start_offline_mistake_remediation(None, None);
+    }
+
     pub fn close_mistake_remediation(&mut self) {
         self.mistakes_ui.remediation = None;
         self.mistakes_ui.remediation_input_edit = TextEdit::default();

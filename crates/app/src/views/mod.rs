@@ -2,6 +2,7 @@ pub mod active_recall;
 pub mod common;
 pub mod graded_listening;
 pub mod graded_reader;
+pub mod growth_charts;
 pub mod growth_settings;
 pub mod guided_session;
 pub mod learn;
@@ -11,6 +12,7 @@ pub mod onboarding;
 pub mod phonetics;
 pub mod phonetics_diagrams;
 pub mod practice;
+pub mod quick_dict;
 pub mod reader;
 pub mod review;
 pub mod right_panel;
@@ -221,6 +223,55 @@ pub fn build_shell_with_width(
                     ),
             );
 
+        let quick_dict_trigger = el()
+            .key("sidebar-quick-dict-btn")
+            .w_full()
+            .radius(8.0)
+            .fill(theme.color_bg_layout)
+            .border(1.0, theme.color_border_secondary)
+            .px(12.0)
+            .py(8.0)
+            .cursor(rune::Cursor::Pointer)
+            .hover_fill(theme.primary.bg)
+            .on_press(rune::TxHandler::new(|st: &mut AppState, tx| {
+                st.open_quick_dict(Some(tx));
+            }))
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                AntIcon::new(&icons::SEARCH)
+                                    .size(14.0)
+                                    .color(theme.color_text_secondary)
+                                    .build(ui),
+                            )
+                            .child(
+                                text("快速查词")
+                                    .font(theme.font_sm())
+                                    .color(theme.color_text_secondary),
+                            ),
+                    )
+                    .child(
+                        el().px(6.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(theme.color_bg_container)
+                            .border(1.0, theme.color_border_secondary)
+                            .child(
+                                text("Ctrl+K")
+                                    .font(TextStyle::new(11.0, 500.0).lh(14.0))
+                                    .color(theme.color_text_tertiary),
+                            ),
+                    ),
+            );
+
         let sider = Sider::new("app-sider")
             .width(SIDER_W)
             .sider_theme(SiderTheme::Light)
@@ -233,6 +284,7 @@ pub fn build_shell_with_width(
                     .padding(14.0)
                     .gap(16.0)
                     .fill(theme.color_bg_container)
+                    .child(quick_dict_trigger)
                     .child(
                         Menu::new("app-nav-menu", nav_items)
                             .bordered(false)
@@ -308,6 +360,8 @@ pub fn build_shell_with_width(
                 ),
         );
     }
+
+    let _ = quick_dict::render_drawer(s, ui);
 
     WindowFrame::new("main-window")
         .title_bar(title_bar)

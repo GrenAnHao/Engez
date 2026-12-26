@@ -9,6 +9,7 @@ pub mod shortcuts;
 pub mod state;
 pub mod state_mistakes;
 pub mod state_phonetics;
+pub mod state_quick_dict;
 pub mod state_shadowing;
 pub mod state_v2;
 pub mod views;

@@ -225,6 +225,35 @@ fn dedup_tagging_remediation_shadowing_and_legacy_backup_import() {
     st.delete_shadowing_attempt(att.id).unwrap();
     assert!(st.list_recent_shadowing_attempts(5).unwrap().is_empty());
 
+    // 3b. list_all_shadowing_attempts returns > 12 rows in DESC order.
+    let mut inserted_ids = Vec::new();
+    for i in 0..15 {
+        let row = ShadowingAttempt {
+            id: Uuid::new_v4(),
+            source_kind: ShadowingSourceKind::Unit,
+            target_text: format!("Sentence {i}"),
+            ref_audio_path: None,
+            ref_start_ms: None,
+            ref_end_ms: None,
+            user_audio_path: format!("audio/s{i}.wav"),
+            contour_score: Some(60 + i),
+            duration_ratio: Some(1.0),
+            voiced_ratio: Some(0.5),
+            transcript: None,
+            missed_words: Vec::new(),
+            created_at: ts(2026, 12, 1 + i as u32, 9),
+        };
+        inserted_ids.push(row.id);
+        st.insert_shadowing_attempt(&row).unwrap();
+    }
+    let all_rows = st.list_all_shadowing_attempts().unwrap();
+    assert_eq!(all_rows.len(), 15);
+    assert_eq!(all_rows[0].id, inserted_ids[14]);
+    assert_eq!(all_rows[14].id, inserted_ids[0]);
+    for win in all_rows.windows(2) {
+        assert!(win[0].created_at >= win[1].created_at);
+    }
+
     // 5. Importing a legacy v3 backup omitting v4 fields and shadowing_attempts succeeds.
     let legacy_v3 = format!(
         r#"{{

@@ -7,6 +7,14 @@ use crate::state::{AppState, NavRoute};
 use crate::views::common::{elevated_card_pad, soft_shadow};
 use crate::views::word_lookup::cefr_tag_color;
 
+fn wordbook_title_for_stage<'a>(s: &'a AppState, stage: &StageProfile) -> &'a str {
+    s.wordbooks
+        .iter()
+        .find(|w| w.slug == stage.default_wordbook_slug || w.id == stage.default_wordbook_slug)
+        .map(|w| w.title.as_str())
+        .unwrap_or(stage.default_wordbook_title_zh)
+}
+
 pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let _theme = ui.theme();
 
@@ -249,7 +257,8 @@ fn render_level_step(s: &AppState, ui: &UiCtx) -> El {
                                     .child(
                                         text(format!(
                                             "默认语速 {:.2}× · 推荐词书 {}",
-                                            stage.default_rate, stage.default_wordbook_slug
+                                            stage.default_rate,
+                                            wordbook_title_for_stage(s, &stage)
                                         ))
                                         .font(theme.font_sm())
                                         .color(theme.color_text_secondary)
@@ -562,7 +571,7 @@ fn render_rhythm_step(s: &AppState, ui: &UiCtx) -> El {
                 "已为你匹配：{} · 默认语速 {:.2}× · 推荐词书 {} · 全部课程支持离线学习",
                 s.onboarding.selected_cefr.label_zh(),
                 stage.default_rate,
-                stage.default_wordbook_slug
+                wordbook_title_for_stage(s, &stage)
             ))
             .alert_type(AlertType::Success)
             .show_icon(true)

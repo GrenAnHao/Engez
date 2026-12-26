@@ -267,6 +267,8 @@ pub struct AppState {
     // v4 Mistakes UI & shadowing workbench
     pub mistakes_ui: MistakesUiState,
     pub shadowing: ShadowingState,
+    pub shadowing_attempts: Vec<english_core::ShadowingAttempt>,
+    pub quick_dict: crate::state_quick_dict::QuickDictState,
 
     // Cached v1 snapshots (populated asynchronously via spawn_blocking)
     pub materials: Vec<Material>,
@@ -499,6 +501,8 @@ impl AppState {
             phonetics: PhoneticsState::default(),
             mistakes_ui: MistakesUiState::default(),
             shadowing: ShadowingState::default(),
+            shadowing_attempts: Vec::new(),
+            quick_dict: crate::state_quick_dict::QuickDictState::default(),
             materials: Vec::new(),
             items: Vec::new(),
             cards: Vec::new(),
@@ -802,6 +806,9 @@ impl AppState {
             }
         }
 
+        if self.tick_quick_dict_debounce(now_utc_ms(), tx) {
+            dirty = true;
+        }
         dirty |= self.messages.tick(now, tx);
         dirty |= self.notifications.tick(now, tx);
         dirty
@@ -867,7 +874,9 @@ impl AppState {
                 self.phonetics.progress_by_id = snap.phoneme_progress;
                 self.phonetics.confusions = snap.phoneme_confusions;
                 self.phonetics.diagnostics = snap.phonetics_diagnostics;
-                self.shadowing.recent_attempts = snap.shadowing_attempts;
+                self.shadowing_attempts = snap.shadowing_attempts.clone();
+                self.shadowing.recent_attempts =
+                    snap.shadowing_attempts.into_iter().take(12).collect();
                 if let Some(note) = snap.ecdict_notice {
                     self.settings_draft.ecdict_notice = Some((false, note));
                 }
@@ -1521,8 +1530,15 @@ impl AppState {
                 self.apply_shadowing_transcript(attempt_id, transcript);
             }
             AppEvent::ShadowingAttemptSaved(attempt) => {
+                self.shadowing_attempts.insert(0, attempt.clone());
                 self.shadowing.recent_attempts.insert(0, attempt);
                 self.shadowing.recent_attempts.truncate(12);
+            }
+            AppEvent::QuickDictReady {
+                request_seq,
+                result,
+            } => {
+                self.apply_quick_dict_ready(request_seq, result);
             }
             AppEvent::AudioInputDevicesLoaded(devices) => {
                 self.audio_input_devices = devices;
@@ -1733,7 +1749,7 @@ impl AppState {
                     .list_phonetics_diagnostics(10)
                     .map_err(|e| e.to_string())?;
                 let shadowing_attempts = st
-                    .list_recent_shadowing_attempts(12)
+                    .list_all_shadowing_attempts()
                     .map_err(|e| e.to_string())?;
 
                 let mut card_counts_by_item = HashMap::new();

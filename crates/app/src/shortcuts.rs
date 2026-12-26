@@ -9,9 +9,25 @@ use crate::wordbook_study::WordbookQuizMode;
 
 impl AppState {
     /// Global keyboard shortcut handler wired to `AppSpec::on_key`.
-    /// Only receives unhandled keys (never intercepts focused text inputs) and
-    /// ignores chords holding modifier keys.
-    pub fn handle_global_key(&mut self, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    /// Handles `Ctrl+K` / `Cmd+K` to toggle the quick dictionary drawer, `Esc` to close it,
+    /// and otherwise ignores chords holding modifier keys or focused text inputs.
+    pub fn handle_global_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if is_quick_dict_shortcut(ev) {
+            self.toggle_quick_dict(tx);
+            return true;
+        }
+        if self.quick_dict.open {
+            if ev.key == Key::Escape
+                && !ev.mods.ctrl
+                && !ev.mods.cmd
+                && !ev.mods.alt
+                && !ev.mods.logo
+            {
+                self.close_quick_dict(Some(tx));
+                return true;
+            }
+            return false;
+        }
         if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
             return false;
         }
@@ -415,6 +431,15 @@ impl AppState {
             _ => false,
         }
     }
+}
+
+fn is_quick_dict_shortcut(ev: &KeyEvent) -> bool {
+    if ev.mods.alt || ev.mods.shift {
+        return false;
+    }
+    ev.is_command('k')
+        || ((ev.mods.ctrl || ev.mods.cmd)
+            && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("k")))
 }
 
 fn parse_choice_key(t: &str) -> Option<usize> {

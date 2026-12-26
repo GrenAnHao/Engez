@@ -11,7 +11,7 @@ const VT_H: f32 = 190.0;
 /// airflow cues, diphthong glide, and vocal-cord vibration indicator).
 pub fn vocal_tract_diagram(phoneme: &PhonemeEntry, compact: bool, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let (w, h) = if compact { (180.0, 132.0) } else { (VT_W, VT_H) };
+    let (w, h) = if compact { (180.0, 132.0) } else { (216.0, 158.0) };
     let art = phoneme.articulation.clone();
     let voiced = phoneme.voiced;
     let is_diphthong = phoneme.category == english_core::PhonemeCategory::Diphthong;

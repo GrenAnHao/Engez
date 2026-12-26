@@ -7,22 +7,10 @@ use rune::{El, col, el, row, text};
 
 use crate::events::{AsyncStatus, ErrorScope};
 use crate::state::AppState;
-use crate::views::common::{KpiItem, card_type_label, elevated_card, empty_block, kpi_row, page};
+use crate::views::common::{card_type_label, elevated_card, empty_block};
 
-pub fn view(s: &AppState, ui: &UiCtx) -> El {
-    let theme = ui.theme();
-    let unresolved: Vec<_> = s.mistakes.iter().filter(|m| !m.resolved).collect();
-    let total_unresolved = unresolved.len();
-
-    let export_btn = Button::new("导出数据")
-        .key("stats-export-btn")
-        .primary()
-        .icon(&icons::DOWNLOAD)
-        .disabled(s.export_status.is_loading())
-        .on_press_tx(|st: &mut AppState, tx| prompt_export(st, tx))
-        .build(ui);
-
-    let export_feedback = match &s.export_status {
+pub fn render_export_feedback(s: &AppState, ui: &UiCtx) -> Option<El> {
+    match &s.export_status {
         AsyncStatus::Idle => None,
         AsyncStatus::Loading(tip) => Some(Spin::new().spinning(true).tip(tip).build(ui)),
         AsyncStatus::Ready(path) => Some(
@@ -52,10 +40,11 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             }
             Some(alert.build(ui))
         }
-    };
+    }
+}
 
-    let error_banner = s
-        .last_error
+pub fn render_error_banner(s: &AppState, ui: &UiCtx) -> Option<El> {
+    s.last_error
         .as_ref()
         .filter(|(sc, _, _)| {
             *sc == ErrorScope::Stats && !matches!(s.export_status, AsyncStatus::Error { .. })
@@ -73,46 +62,11 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         .build(ui),
                 )
                 .build(ui)
-        });
+        })
+}
 
-    let kpis = kpi_row(
-        ui,
-        vec![
-            KpiItem {
-                label: "今日复习量",
-                value: s.stats.reviews_today.to_string(),
-                hint: Some("今日完成评分"),
-                icon: &icons::CHECK_CIRCLE,
-                accent_bg: theme.primary.bg,
-                accent_fg: theme.primary.base,
-            },
-            KpiItem {
-                label: "本周复习量",
-                value: s.stats.reviews_this_week.to_string(),
-                hint: Some("最近 7 天"),
-                icon: &icons::BAR_CHART,
-                accent_bg: theme.info.bg,
-                accent_fg: theme.info.base,
-            },
-            KpiItem {
-                label: "连续学习天数",
-                value: format!("{} 天", s.stats.streak_days),
-                hint: Some("保持每天练习"),
-                icon: &icons::FIRE,
-                accent_bg: theme.success.bg,
-                accent_fg: theme.success.base,
-            },
-            KpiItem {
-                label: "未解决错误数",
-                value: total_unresolved.to_string(),
-                hint: Some("待巩固表达"),
-                icon: &icons::BOOK,
-                accent_bg: theme.warning.bg,
-                accent_fg: theme.warning.base,
-            },
-        ],
-    );
-
+pub fn render_distributions_row(s: &AppState, ui: &UiCtx) -> El {
+    let total_unresolved = s.mistakes.iter().filter(|m| !m.resolved).count();
     let total_typed_reviews: usize = s.stats.reviews_by_card_type.values().sum();
     let card_types = [
         CardType::Word,
@@ -120,7 +74,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         CardType::Listening,
         CardType::Speaking,
     ];
-    let card_type_dist = col().gap(16.0).children(card_types.into_iter().map(|ct| {
+    let card_type_dist = col().gap(14.0).children(card_types.into_iter().map(|ct| {
         let count = s.stats.reviews_by_card_type.get(&ct).copied().unwrap_or(0);
         let pct = if total_typed_reviews == 0 {
             0.0
@@ -149,7 +103,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let mistake_dist_body = if s.stats.unresolved_mistakes_by_error_type.is_empty() {
         empty_block(ui, "暂无未解决错误", None)
     } else {
-        col().gap(16.0).children(
+        col().gap(14.0).children(
             s.stats
                 .unresolved_mistakes_by_error_type
                 .iter()
@@ -174,7 +128,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         )
     };
 
-    let dist_row = Row::new()
+    Row::new()
         .gutter(20.0, 20.0)
         .cols([
             Col::new(
@@ -200,82 +154,86 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 ),
             ),
         ])
-        .build(ui);
-
-    let mistake_detail_card = (!unresolved.is_empty()).then(|| {
-        let list = col().gap(12.0).children(unresolved.into_iter().map(|m| {
-            let mid = m.id;
-            el().w_full()
-                .radius(8.0)
-                .fill(theme.color_fill_quaternary)
-                .border_sides([0.0, 0.0, 0.0, 3.0], theme.warning.base)
-                .px(16.0)
-                .py(14.0)
-                .child(
-                    col()
-                        .w_full()
-                        .gap(8.0)
-                        .child(
-                            row()
-                                .w_full()
-                                .justify_between()
-                                .center_y()
-                                .child(
-                                    m.error_type
-                                        .as_deref()
-                                        .map(|et| Tag::new(et).color(TagColor::Warning).build(ui))
-                                        .unwrap_or_else(|| {
-                                            Tag::new("未分类")
-                                                .color(TagColor::Default)
-                                                .build(ui)
-                                        }),
-                                )
-                                .child(
-                                    Button::new("标记已解决")
-                                        .key(format!("stats-resolve-{mid}"))
-                                        .icon(&icons::CHECK_CIRCLE)
-                                        .size(ComponentSize::Small)
-                                        .on_press(move |st: &mut AppState| {
-                                            st.resolve_mistake(mid);
-                                        })
-                                        .build(ui),
-                                ),
-                        )
-                        .child(
-                            Paragraph::new(format!("原句：{}", m.original))
-                                .secondary()
-                                .build(ui),
-                        )
-                        .child(
-                            text(format!("建议：{}", m.corrected))
-                                .font(theme.font_base())
-                                .color(theme.color_text)
-                                .wrap(),
-                        ),
-                )
-        }));
-        elevated_card(
-            Card::new()
-                .key("stats-mistakes-list-card")
-                .title("未解决错误明细")
-                .child(list),
-            ui,
-        )
-    });
-
-    let body = col()
-        .w_full()
-        .gap(24.0)
-        .children(export_feedback)
-        .children(error_banner)
-        .child(kpis)
-        .child(dist_row)
-        .children(mistake_detail_card);
-
-    page(ui, None, "统计", None, Some(export_btn), body)
+        .build(ui)
 }
 
-fn prompt_export(st: &mut AppState, tx: &mut rune::Tx) {
+pub fn render_unresolved_mistakes_card(s: &AppState, ui: &UiCtx) -> Option<El> {
+    let theme = ui.theme();
+    let unresolved: Vec<_> = s.mistakes.iter().filter(|m| !m.resolved).collect();
+    if unresolved.is_empty() {
+        return None;
+    }
+
+    let list = col().gap(12.0).children(unresolved.into_iter().map(|m| {
+        let mid = m.id;
+        el().w_full()
+            .radius(8.0)
+            .fill(theme.color_fill_quaternary)
+            .border_sides([0.0, 0.0, 0.0, 3.0], theme.warning.base)
+            .px(16.0)
+            .py(14.0)
+            .child(
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .center_y()
+                            .child(
+                                m.error_type
+                                    .as_deref()
+                                    .map(|et| Tag::new(et).color(TagColor::Warning).build(ui))
+                                    .unwrap_or_else(|| {
+                                        Tag::new("未分类")
+                                            .color(TagColor::Default)
+                                            .build(ui)
+                                    }),
+                            )
+                            .child(
+                                Button::new("标记已解决")
+                                    .key(format!("stats-resolve-{mid}"))
+                                    .icon(&icons::CHECK_CIRCLE)
+                                    .size(ComponentSize::Small)
+                                    .on_press(move |st: &mut AppState| {
+                                        st.resolve_mistake(mid);
+                                    })
+                                    .build(ui),
+                            ),
+                    )
+                    .child(
+                        Paragraph::new(format!("原句：{}", m.original))
+                            .secondary()
+                            .build(ui),
+                    )
+                    .child(
+                        text(format!("建议：{}", m.corrected))
+                            .font(theme.font_base())
+                            .color(theme.color_text)
+                            .wrap(),
+                    ),
+            )
+    }));
+
+    Some(elevated_card(
+        Card::new()
+            .key("stats-mistakes-list-card")
+            .title("未解决错误明细")
+            .extra(
+                Button::new("开始离线回炉")
+                    .key("stats-start-remediation-btn")
+                    .primary()
+                    .size(ComponentSize::Small)
+                    .on_press(|st: &mut AppState| st.open_mistake_remediation())
+                    .build(ui),
+            )
+            .child(list),
+        ui,
+    ))
+}
+
+pub(crate) fn prompt_export(st: &mut AppState, tx: &mut rune::Tx) {
     let host = Rc::clone(&st.host);
     let opts = FileDialogOptions::new()
         .title("导出个人学习数据 (JSON)")

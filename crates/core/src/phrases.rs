@@ -237,6 +237,103 @@ pub fn detect_phrases_at_token(
     matches.into_iter().take(3).map(|(_, _, p)| p).collect()
 }
 
+/// Searches unit key expressions and built-in collocations for an arbitrary English word or phrase.
+/// Ranks exact matches first, then sub-phrases contained in the query, then phrases containing the query.
+pub fn search_phrases(
+    query: &str,
+    unit_expressions: &[UnitKeyExpression],
+    limit: usize,
+) -> Vec<DetectedPhrase> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let q_tokens = normalize_tokens(query);
+    if q_tokens.is_empty() {
+        return Vec::new();
+    }
+    let q_stems: Vec<Vec<String>> = q_tokens.iter().map(|t| token_stems(t)).collect();
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut ranked: Vec<(u8, bool, usize, String, DetectedPhrase)> = Vec::new();
+
+    let mut consider =
+        |display_phrase: String, meaning_zh: String, note: Option<String>, from_unit: bool| {
+            let p_tokens = normalize_tokens(&display_phrase);
+            if p_tokens.is_empty() {
+                return;
+            }
+            let dedup_key = p_tokens.join(" ");
+            if seen.contains(&dedup_key) {
+                return;
+            }
+            let p_stems: Vec<Vec<String>> = p_tokens.iter().map(|t| token_stems(t)).collect();
+            let token_match = |pi: usize, qi: usize| -> bool {
+                p_tokens[pi] == q_tokens[qi] || stems_overlap(&p_stems[pi], &q_stems[qi])
+            };
+
+            let tier = if p_tokens.len() == q_tokens.len()
+                && (0..p_tokens.len()).all(|i| token_match(i, i))
+            {
+                Some(0u8)
+            } else if q_tokens.len() > p_tokens.len()
+                && p_tokens.len() >= 2
+                && (0..=(q_tokens.len() - p_tokens.len())).any(|start| {
+                    (0..p_tokens.len()).all(|i| token_match(i, start + i))
+                })
+            {
+                Some(1u8)
+            } else if p_tokens.len() >= q_tokens.len()
+                && (0..=(p_tokens.len() - q_tokens.len())).any(|start| {
+                    (0..q_tokens.len()).all(|i| token_match(start + i, i))
+                })
+            {
+                Some(2u8)
+            } else {
+                None
+            };
+
+            if let Some(t) = tier {
+                seen.insert(dedup_key.clone());
+                ranked.push((
+                    t,
+                    !from_unit,
+                    p_tokens.len(),
+                    dedup_key,
+                    DetectedPhrase {
+                        phrase: display_phrase,
+                        meaning_zh,
+                        note,
+                        from_unit,
+                    },
+                ));
+            }
+        };
+
+    for expr in unit_expressions {
+        let cleaned = clean_unit_phrase(&expr.phrase);
+        if !cleaned.is_empty() {
+            consider(cleaned, expr.meaning.clone(), expr.note.clone(), true);
+        }
+    }
+
+    for &(phrase, meaning, note) in BUILTIN_PHRASES {
+        consider(
+            phrase.to_owned(),
+            meaning.to_owned(),
+            (!note.is_empty()).then(|| note.to_owned()),
+            false,
+        );
+    }
+
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    ranked.into_iter().take(limit).map(|(_, _, _, _, p)| p).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +366,31 @@ mod tests {
 
         let none = detect_phrases_at_token("Hello world.", "world", &[]);
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn search_phrases_ranks_exact_inflected_and_collocations_with_unit_priority() {
+        let unit_exprs = vec![UnitKeyExpression {
+            lemma: "pay".to_owned(),
+            phrase: "pay by card".to_owned(),
+            meaning: "刷卡付款（本课）".to_owned(),
+            note: Some("现金用 in cash".to_owned()),
+        }];
+
+        let exact = search_phrases("pay by card", &unit_exprs, 5);
+        assert!(!exact.is_empty());
+        assert_eq!(exact[0].phrase, "pay by card");
+        assert!(exact[0].from_unit);
+        assert_eq!(exact[0].meaning_zh, "刷卡付款（本课）");
+
+        let inflected = search_phrases("paid by card", &unit_exprs, 5);
+        assert!(!inflected.is_empty());
+        assert_eq!(inflected[0].phrase, "pay by card");
+
+        let single = search_phrases("forward", &[], 5);
+        assert!(single.iter().any(|p| p.phrase == "look forward to"));
+
+        assert!(search_phrases("   ", &unit_exprs, 5).is_empty());
+        assert!(search_phrases("pay", &unit_exprs, 0).is_empty());
     }
 }

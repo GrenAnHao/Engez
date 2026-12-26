@@ -193,6 +193,19 @@ impl Storage {
         rows.into_iter().map(parse_shadowing).collect()
     }
 
+    pub fn list_all_shadowing_attempts(&self) -> Result<Vec<ShadowingAttempt>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, source_kind, target_text, ref_audio_path, ref_start_ms, ref_end_ms,
+                    user_audio_path, contour_score, duration_ratio, voiced_ratio,
+                    transcript, missed_words_json, created_at
+             FROM shadowing_attempts ORDER BY created_at DESC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok(map_shadowing_raw(row)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows.into_iter().map(parse_shadowing).collect()
+    }
+
     pub fn delete_shadowing_attempt(&self, id: Uuid) -> Result<()> {
         let affected = self.conn.execute(
             "DELETE FROM shadowing_attempts WHERE id = ?1",

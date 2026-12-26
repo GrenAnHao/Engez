@@ -2236,6 +2236,15 @@ impl AppState {
         {
             lp.state = Some(next_optimistic.clone());
         }
+        if let Some(ref mut qd) = self.quick_dict.result
+            && qd
+                .entry
+                .as_ref()
+                .map(|e| e.lemma == clean)
+                .unwrap_or_else(|| qd.query.eq_ignore_ascii_case(clean))
+        {
+            qd.word_state = Some(next_optimistic.clone());
+        }
         if let Some(ref mut gs) = self.guided {
             gs.vocab_marked.insert(clean.to_owned(), familiarity);
             if let Some(ref mut lp) = gs.lookup_popover

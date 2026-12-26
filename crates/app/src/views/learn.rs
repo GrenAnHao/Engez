@@ -1,10 +1,12 @@
 use antd_rune::icons;
 use antd_rune::prelude::*;
-use english_core::{CefrLevel, UnitOrigin, UnitStage};
+use english_core::{
+    CefrLevel, UnitOrigin, UnitStage, compute_daily_goal_progress, goal_tag_label_zh,
+};
 use rune::{El, TextStyle, col, el, row, text};
 
 use crate::events::AsyncStatus;
-use crate::state::{AppState, GrowthTab};
+use crate::state::{AppState, GrowthTab, now_utc_ms};
 use crate::state_phonetics::PhoneticsSubTab;
 use crate::views::common::{KpiItem, elevated_card, elevated_card_pad, kpi_row, page, soft_shadow};
 use crate::views::word_lookup::cefr_tag_color;
@@ -15,6 +17,18 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let vocab_est = s.estimated_vocab();
     let due_count = s.plan.due_cards.len();
     let completed_count = s.completed_units_count();
+    let unresolved_count = s.mistakes.iter().filter(|m| !m.resolved).count();
+    let unit_progress_vec: Vec<_> = s.unit_progress.values().cloned().collect();
+    let word_states_vec: Vec<_> = s.word_states.values().cloned().collect();
+    let goal = compute_daily_goal_progress(
+        now_utc_ms(),
+        &s.profile,
+        &s.reviews,
+        &s.speaking_sessions,
+        &s.shadowing_attempts,
+        &unit_progress_vec,
+        &word_states_vec,
+    );
 
     let show_phonetics_kickstart = !s.profile.phonetics_onboarding_done
         && (s.profile.cefr_level == CefrLevel::A1 || s.phonetics.kickstart_opted_in);
@@ -176,6 +190,179 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         ui,
     );
 
+    let daily_goal_card = {
+        let mastered_ph = s.phonetics.mastered_count();
+        let total_ph = s.phoneme_catalog().len().max(48);
+        let shadow_total = s.shadowing_attempts.len();
+
+        let status_tag = if goal.goal_reached {
+            Tag::new("今日已达标").color(TagColor::Success).build(ui)
+        } else {
+            Tag::new(format!("综合 {:.0}%", goal.overall_pct))
+                .color(TagColor::Processing)
+                .build(ui)
+        };
+
+        let bottom_actions = (unresolved_count > 0 || !show_phonetics_kickstart).then(|| {
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(12.0)
+                .child(if unresolved_count > 0 {
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(Tag::new("待巩固").color(TagColor::Warning).build(ui))
+                        .child(
+                            Button::new(format!("错题 {unresolved_count} 条 · 立即回炉"))
+                                .key("learn-mistake-remediation-btn")
+                                .size(ComponentSize::Small)
+                                .icon(&icons::BOOK)
+                                .on_press(|st: &mut AppState| st.open_mistake_remediation())
+                                .build(ui),
+                        )
+                } else {
+                    el()
+                })
+                .children((!show_phonetics_kickstart).then(|| {
+                    row()
+                        .key("learn-phonetics-progress-strip")
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(format!(
+                                "48 音标掌握 {mastered_ph}/{total_ph} · 跟读 {shadow_total} 次"
+                            ))
+                            .font(theme.font_sm())
+                            .color(theme.color_text_secondary),
+                        )
+                        .child(
+                            Button::new("音标与辨音")
+                                .key("learn-strip-open-phonetics")
+                                .size(ComponentSize::Small)
+                                .text_btn()
+                                .on_press(|st: &mut AppState| {
+                                    st.open_phonetics_sub_tab(PhoneticsSubTab::Chart);
+                                })
+                                .build(ui),
+                        )
+                        .child(
+                            Button::new("跟读对比")
+                                .key("learn-strip-open-shadowing")
+                                .size(ComponentSize::Small)
+                                .text_btn()
+                                .on_press(|st: &mut AppState| {
+                                    st.open_phonetics_sub_tab(PhoneticsSubTab::Shadowing);
+                                })
+                                .build(ui),
+                        )
+                }))
+        });
+
+        elevated_card_pad(
+            Card::new()
+                .key("learn-daily-goal-card")
+                .title("今日学习目标")
+                .extra(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(status_tag)
+                        .child(
+                            Button::new("调整目标")
+                                .key("learn-goal-settings-btn")
+                                .size(ComponentSize::Small)
+                                .text_btn()
+                                .on_press(|st: &mut AppState| st.open_growth(GrowthTab::Settings))
+                                .build(ui),
+                        ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(14.0)
+                        .child(
+                            Row::new()
+                                .gutter(20.0, 12.0)
+                                .cols([
+                                    Col::new(
+                                        12,
+                                        col()
+                                            .w_full()
+                                            .gap(4.0)
+                                            .child(
+                                                row()
+                                                    .w_full()
+                                                    .justify_between()
+                                                    .child(Text::new("今日学习时长").build(ui))
+                                                    .child(
+                                                        Text::new(format!(
+                                                            "{:.1} / {} 分钟",
+                                                            goal.estimated_minutes_today,
+                                                            goal.target_minutes
+                                                        ))
+                                                        .secondary()
+                                                        .build(ui),
+                                                    ),
+                                            )
+                                            .child(
+                                                Progress::new(goal.minutes_pct)
+                                                    .stroke_color(theme.primary.base)
+                                                    .show_info(false)
+                                                    .build(ui),
+                                            )
+                                            .child(
+                                                text(format!(
+                                                    "今日复习 {} 次 · 开口/跟读 {} 次",
+                                                    goal.reviews_today, goal.speaking_today
+                                                ))
+                                                .font(theme.font_sm())
+                                                .color(theme.color_text_tertiary),
+                                            ),
+                                    ),
+                                    Col::new(
+                                        12,
+                                        col()
+                                            .w_full()
+                                            .gap(4.0)
+                                            .child(
+                                                row()
+                                                    .w_full()
+                                                    .justify_between()
+                                                    .child(Text::new("今日词态目标").build(ui))
+                                                    .child(
+                                                        Text::new(format!(
+                                                            "{} / {} 词",
+                                                            goal.words_practiced_today,
+                                                            goal.target_new_words
+                                                        ))
+                                                        .secondary()
+                                                        .build(ui),
+                                                    ),
+                                            )
+                                            .child(
+                                                Progress::new(goal.words_pct)
+                                                    .stroke_color(theme.success.base)
+                                                    .show_info(false)
+                                                    .build(ui),
+                                            )
+                                            .child(
+                                                text("背词书或分级精读标词自动计入")
+                                                    .font(theme.font_sm())
+                                                    .color(theme.color_text_tertiary),
+                                            ),
+                                    ),
+                                ])
+                                .build(ui),
+                        )
+                        .children(bottom_actions),
+                ),
+            18.0,
+            ui,
+        )
+    };
+
     let kpis = kpi_row(
         ui,
         vec![
@@ -322,7 +509,12 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                     text(
                                         best_score
                                             .map(|sc| format!("最高分 {sc}%"))
-                                            .unwrap_or_else(|| format!("目标：{}", unit.goal_tag)),
+                                            .unwrap_or_else(|| {
+                                                format!(
+                                                    "目标：{}",
+                                                    goal_tag_label_zh(&unit.goal_tag)
+                                                )
+                                            }),
                                     )
                                     .font(theme.font_sm())
                                     .color(theme.color_text_tertiary),
@@ -457,6 +649,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         .gap(22.0)
         .children(phonetics_kickstart)
         .child(hero)
+        .child(daily_goal_card)
         .child(kpis)
         .child(roadmap)
         .child(ai_card);

@@ -396,6 +396,128 @@ pub fn estimate_vocab_size(states: &[UserWordState], placement_est: Option<i32>)
     }
 }
 
+fn strip_bracketed_notes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '（' | '(' | '[' | '【' => depth += 1,
+            '）' | ')' | ']' | '】' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn strip_leading_pos_prefix(s: &str) -> &str {
+    let mut cur = s.trim();
+    loop {
+        let lower = cur.to_ascii_lowercase();
+        let mut matched_len = None;
+        for prefix in [
+            "n./v.", "v./n.", "adj./adv.", "adv./adj.", "n.", "v.", "vt.", "vi.", "adj.", "adv.",
+            "prep.", "conj.", "pron.", "num.", "int.", "art.", "aux.", "phr.", "pl.",
+        ] {
+            if lower.starts_with(prefix) {
+                matched_len = Some(prefix.len());
+                break;
+            }
+        }
+        if let Some(len) = matched_len {
+            let next = cur[len..].trim_start_matches(['/', '&', ' ', '\t']);
+            if next.len() < cur.len() {
+                cur = next;
+                continue;
+            }
+        }
+        break;
+    }
+    cur.trim()
+}
+
+fn normalize_zh_gloss(raw: &str) -> (String, Vec<String>, Vec<(char, char)>) {
+    let first = raw.lines().next().unwrap_or(raw).trim();
+    let no_notes = strip_bracketed_notes(first);
+    let stripped = strip_leading_pos_prefix(&no_notes);
+    let trim_punct = |t: &str| -> String {
+        t.trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '…' | '.' | '。' | '~' | '～' | ':' | '：' | '!' | '！')
+        })
+        .to_ascii_lowercase()
+    };
+    let full = trim_punct(stripped);
+    let senses: Vec<String> = stripped
+        .split(['；', ';', '，', ',', '、', '/', '｜', '|', ' '])
+        .map(|part| trim_punct(strip_leading_pos_prefix(part)))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let is_cjk = |c: char| ('\u{4E00}'..='\u{9FFF}').contains(&c);
+    let is_func = |c: char| {
+        matches!(
+            c,
+            '的' | '地'
+                | '得'
+                | '了'
+                | '着'
+                | '过'
+                | '和'
+                | '与'
+                | '或'
+                | '及'
+                | '在'
+                | '于'
+                | '把'
+                | '被'
+                | '使'
+                | '让'
+                | '之'
+                | '所'
+                | '某'
+                | '一'
+                | '不'
+        )
+    };
+    let mut bigrams = Vec::new();
+    for sense in &senses {
+        let chars: Vec<char> = sense.chars().collect();
+        for win in chars.windows(2) {
+            let (c1, c2) = (win[0], win[1]);
+            if is_cjk(c1) && is_cjk(c2) && !is_func(c1) && !is_func(c2) {
+                bigrams.push((c1, c2));
+            }
+        }
+    }
+    (full, senses, bigrams)
+}
+
+/// Checks whether two Chinese dictionary glosses overlap closely enough to cause confusing
+/// multiple-choice distractors (e.g. `"日常安排"` vs `"日程；安排"`).
+pub fn zh_meanings_overlap(a: &str, b: &str) -> bool {
+    let (full_a, senses_a, bigrams_a) = normalize_zh_gloss(a);
+    let (full_b, senses_b, bigrams_b) = normalize_zh_gloss(b);
+    if full_a.is_empty() || full_b.is_empty() {
+        return false;
+    }
+    if full_a == full_b {
+        return true;
+    }
+    for sa in &senses_a {
+        for sb in &senses_b {
+            if sa == sb {
+                return true;
+            }
+            let len_a = sa.chars().count();
+            let len_b = sb.chars().count();
+            if len_a >= 2 && len_b >= 2 && (sa.contains(sb.as_str()) || sb.contains(sa.as_str())) {
+                return true;
+            }
+        }
+    }
+    bigrams_a.iter().any(|bg| bigrams_b.contains(bg))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +613,19 @@ mod tests {
         ];
         assert_eq!(estimate_vocab_size(&states, Some(1500)), 1502);
         assert_eq!(estimate_vocab_size(&states, None), 2);
+    }
+
+    #[test]
+    fn zh_meanings_overlap_catches_synonyms_and_preserves_distinct_words() {
+        assert!(zh_meanings_overlap("日常安排", "日程；安排"));
+        assert!(zh_meanings_overlap("计划", "计划；打算"));
+        assert!(zh_meanings_overlap("日程表", "日程安排"));
+        assert!(zh_meanings_overlap("n. 日常安排", "v. 日程；安排（临时）"));
+
+        assert!(!zh_meanings_overlap("习惯", "日常安排"));
+        assert!(!zh_meanings_overlap("习惯", "预约"));
+        assert!(!zh_meanings_overlap("日常安排", "预约"));
+        assert!(!zh_meanings_overlap("咖啡", "习惯"));
+        assert!(!zh_meanings_overlap("预约", "咖啡"));
     }
 }

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use english_core::{
     DictationDiff, LexiconEntry, MistakeErrorTag, MistakeSource, classify_spelling_error,
-    compare_dictation,
+    compare_dictation, zh_meanings_overlap,
 };
 use rune::TextEdit;
 
@@ -67,67 +67,126 @@ fn short_meaning(raw: &str) -> String {
     }
 }
 
-fn build_wordbook_choices(
+fn deterministic_shuffle<T>(items: &mut [T], seed: &mut u64) {
+    if items.len() < 2 {
+        return;
+    }
+    let mut next = || {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    };
+    for i in (1..items.len()).rev() {
+        let j = (next() as usize) % (i + 1);
+        items.swap(i, j);
+    }
+}
+
+fn seed_for_lemma(lemma: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in lemma.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    if hash == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        hash
+    }
+}
+
+fn has_semantic_overlap(opts: &[String], candidate: &str) -> bool {
+    opts.iter()
+        .any(|existing| zh_meanings_overlap(existing, candidate))
+}
+
+pub fn build_wordbook_choices(
     target: &LexiconEntry,
     batch: &[LexiconEntry],
     builtin_lexicon: &[LexiconEntry],
 ) -> (Vec<String>, usize) {
     let correct = short_meaning(&target.zh_meaning);
     let mut opts = vec![correct.clone()];
-    let mut seen: HashSet<String> = HashSet::new();
-    seen.insert(correct.clone());
+    let mut exact_seen: HashSet<String> = HashSet::new();
+    exact_seen.insert(correct.clone());
 
-    for cand in batch.iter().chain(builtin_lexicon.iter()) {
+    let mut seed = seed_for_lemma(&target.lemma);
+    // Warm up xorshift state.
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+
+    let mut matched_lex: Vec<&LexiconEntry> = builtin_lexicon
+        .iter()
+        .filter(|cand| {
+            !cand.lemma.eq_ignore_ascii_case(&target.lemma)
+                && ((target.cefr.is_some() && cand.cefr == target.cefr)
+                    || (target.pos.is_some() && cand.pos == target.pos))
+        })
+        .collect();
+    deterministic_shuffle(&mut matched_lex, &mut seed);
+
+    let mut batch_pool: Vec<&LexiconEntry> = batch
+        .iter()
+        .filter(|cand| !cand.lemma.eq_ignore_ascii_case(&target.lemma))
+        .collect();
+    deterministic_shuffle(&mut batch_pool, &mut seed);
+
+    let mut rest_lex: Vec<&LexiconEntry> = builtin_lexicon
+        .iter()
+        .filter(|cand| !cand.lemma.eq_ignore_ascii_case(&target.lemma))
+        .collect();
+    deterministic_shuffle(&mut rest_lex, &mut seed);
+
+    // Deterministic slice from the bundled extended ECDICT lexicon (same CEFR first).
+    let mut ext_same_cefr: Vec<&LexiconEntry> = english_storage::seeds::extended_lexicon()
+        .values()
+        .filter(|cand| {
+            !cand.lemma.eq_ignore_ascii_case(&target.lemma)
+                && (target.cefr.is_none() || cand.cefr == target.cefr)
+        })
+        .collect();
+    ext_same_cefr.sort_by(|a, b| a.lemma.cmp(&b.lemma));
+    ext_same_cefr.truncate(160);
+    deterministic_shuffle(&mut ext_same_cefr, &mut seed);
+
+    // Pass 1: strict semantic overlap deduplication across shuffled pools.
+    for cand in matched_lex
+        .iter()
+        .chain(batch_pool.iter())
+        .chain(rest_lex.iter())
+        .chain(ext_same_cefr.iter())
+    {
         if opts.len() >= 4 {
             break;
         }
-        if cand.lemma.eq_ignore_ascii_case(&target.lemma) {
-            continue;
-        }
         let m = short_meaning(&cand.zh_meaning);
-        if !m.is_empty() && seen.insert(m.clone()) {
+        if !m.is_empty() && !exact_seen.contains(&m) && !has_semantic_overlap(&opts, &m) {
+            exact_seen.insert(m.clone());
             opts.push(m);
         }
     }
+
+    // Pass 2: exact-string fallback only when fewer than 4 distinct options were found.
     if opts.len() < 4 {
-        for cand in english_storage::seeds::extended_lexicon()
-            .values()
-            .take(80)
+        for cand in matched_lex
+            .iter()
+            .chain(batch_pool.iter())
+            .chain(rest_lex.iter())
+            .chain(ext_same_cefr.iter())
         {
             if opts.len() >= 4 {
                 break;
             }
-            if cand.lemma.eq_ignore_ascii_case(&target.lemma) {
-                continue;
-            }
             let m = short_meaning(&cand.zh_meaning);
-            if !m.is_empty() && seen.insert(m.clone()) {
+            if !m.is_empty() && exact_seen.insert(m.clone()) {
                 opts.push(m);
             }
         }
     }
 
-    if opts.len() >= 2 {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in target.lemma.as_bytes() {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        let mut rng = if hash == 0 { 0x9e37_79b9_7f4a_7c15 } else { hash };
-        let mut next = || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng
-        };
-        let _ = next();
-        let _ = next();
-        for i in (1..opts.len()).rev() {
-            let j = (next() as usize) % (i + 1);
-            opts.swap(i, j);
-        }
-    }
-
+    deterministic_shuffle(&mut opts, &mut seed);
     let correct_idx = opts.iter().position(|o| o == &correct).unwrap_or(0);
     (opts, correct_idx)
 }
@@ -233,5 +292,52 @@ impl AppState {
     pub fn wordbook_reveal_current(&mut self) {
         self.wordbook_study.passed = Some(false);
         self.wordbook_study.revealed = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn habit_choices_never_pair_overlapping_routine_and_schedule_glosses() {
+        let builtin = english_storage::seeds::load_builtin_lexicon().unwrap();
+        let find = |lemma: &str| {
+            builtin
+                .iter()
+                .find(|e| e.lemma == lemma)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing lemma {lemma}"))
+        };
+        let batch = vec![
+            find("habit"),
+            find("routine"),
+            find("schedule"),
+            find("plan"),
+            find("appointment"),
+        ];
+        let (opts, correct_idx) = build_wordbook_choices(&batch[0], &batch, &builtin);
+        assert_eq!(opts.len(), 4);
+        assert_eq!(opts[correct_idx], "习惯");
+        for i in 0..opts.len() {
+            for j in (i + 1)..opts.len() {
+                assert!(
+                    !zh_meanings_overlap(&opts[i], &opts[j]),
+                    "overlapping distractors found in {opts:?}: '{}' vs '{}'",
+                    opts[i],
+                    opts[j]
+                );
+            }
+        }
+        assert!(
+            !(opts.iter().any(|o| o.contains("日常安排"))
+                && opts.iter().any(|o| o.contains("日程；安排"))),
+            "options must not simultaneously contain 日常安排 and 日程；安排: {opts:?}"
+        );
+
+        // Deterministic across repeated calls.
+        let (opts2, idx2) = build_wordbook_choices(&batch[0], &batch, &builtin);
+        assert_eq!(opts, opts2);
+        assert_eq!(correct_idx, idx2);
     }
 }

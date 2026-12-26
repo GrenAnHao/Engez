@@ -4,12 +4,18 @@ use antd_rune::desktop::FilePicker;
 use antd_rune::icons;
 use antd_rune::prelude::*;
 use english_ai::ConfigValueSource;
-use english_core::{CefrLevel, TtsMode, WordFamiliarity};
+use english_core::{
+    CefrLevel, TtsMode, WordFamiliarity, compute_activity_heatmap, compute_shadowing_summary,
+};
 use rune::{El, col, el, row, text};
 
 use crate::events::AsyncStatus;
-use crate::state::{AppState, GrowthTab};
-use crate::views::common::{KpiItem, elevated_card, kpi_row, page};
+use crate::state::{AppState, GrowthTab, now_utc_ms};
+use crate::state_phonetics::PhoneticsSubTab;
+use crate::views::common::{
+    KpiItem, elevated_card, format_wordbook_option_label, kpi_row, page, render_microphone_selector,
+};
+use crate::views::growth_charts;
 use crate::views::stats;
 use crate::views::word_lookup::cefr_tag_color;
 
@@ -41,6 +47,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
 
 fn render_overview(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
+    let now_ms = now_utc_ms();
     let vocab_est = s.estimated_vocab();
     let known = s
         .word_states
@@ -59,42 +66,104 @@ fn render_overview(s: &AppState, ui: &UiCtx) -> El {
         .count();
     let total_tracked = (known + learning + ignored).max(1);
 
+    let total_phonemes = s.phoneme_catalog().len().max(48);
+    let mastered_phonemes = s.phonetics.mastered_count();
+    let practiced_phonemes = s.phonetics.practiced_count();
+    let unresolved_count = s.mistakes.iter().filter(|m| !m.resolved).count();
+
+    let unit_progress_vec: Vec<_> = s.unit_progress.values().cloned().collect();
+    let heatmap = compute_activity_heatmap(
+        now_ms,
+        12,
+        &s.reviews,
+        &s.speaking_sessions,
+        &s.shadowing_attempts,
+        &unit_progress_vec,
+    );
+    let shadow_summary = compute_shadowing_summary(now_ms, &s.shadowing_attempts);
+
+    let export_btn = Button::new("导出数据")
+        .key("stats-export-btn")
+        .primary()
+        .icon(&icons::DOWNLOAD)
+        .disabled(s.export_status.is_loading())
+        .on_press_tx(|st: &mut AppState, tx| stats::prompt_export(st, tx))
+        .build(ui);
+
+    let streak_hint = format!(
+        "今日复习 {} · 近 7 天 {}",
+        s.stats.reviews_today, s.stats.reviews_this_week
+    );
+    let course_hint = format!(
+        "已完成 {} / {} 节课程",
+        s.completed_units_count(),
+        s.curriculum_units.len()
+    );
+    let phonetics_hint = format!(
+        "已练 {} 音素 · 跟读 {} 次",
+        practiced_phonemes, shadow_summary.total_attempts
+    );
+    let mistake_hint = format!("情景对话 {} 场 · 待回炉巩固", s.dialogue_sessions.len());
+
     let growth_kpis = kpi_row(
         ui,
         vec![
             KpiItem {
                 label: "当前等级 / 词汇量",
                 value: format!("{} · {vocab_est}", s.profile.cefr_level.as_str()),
-                hint: Some("点击设置可重测或切级"),
+                hint: Some(&course_hint),
                 icon: &icons::BOOK,
                 accent_bg: theme.primary.bg,
                 accent_fg: theme.primary.base,
             },
             KpiItem {
-                label: "已完成课程",
-                value: format!("{} / {}", s.completed_units_count(), s.curriculum_units.len()),
-                hint: Some("内置 + AI 定制"),
-                icon: &icons::CHECK_CIRCLE,
+                label: "连续学习",
+                value: format!("{} 天", s.stats.streak_days),
+                hint: Some(&streak_hint),
+                icon: &icons::FIRE,
                 accent_bg: theme.success.bg,
                 accent_fg: theme.success.base,
             },
             KpiItem {
-                label: "口语对话场次",
-                value: s.dialogue_sessions.len().to_string(),
-                hint: Some("多轮情景 + 离线跟读"),
-                icon: &icons::MESSAGE,
+                label: "48 音标掌握",
+                value: format!("{mastered_phonemes} / {total_phonemes}"),
+                hint: Some(&phonetics_hint),
+                icon: &icons::AUDIO,
                 accent_bg: theme.info.bg,
                 accent_fg: theme.info.base,
             },
             KpiItem {
-                label: "连续学习",
-                value: format!("{} 天", s.stats.streak_days),
-                hint: Some("今日复习进度"),
-                icon: &icons::FIRE,
+                label: "未解决错题",
+                value: unresolved_count.to_string(),
+                hint: Some(&mistake_hint),
+                icon: &icons::CHECK_CIRCLE,
                 accent_bg: theme.warning.bg,
                 accent_fg: theme.warning.base,
             },
         ],
+    );
+
+    let heatmap_card = elevated_card(
+        Card::new()
+            .key("growth-heatmap-card")
+            .title("近 12 周学习活跃热力图")
+            .extra(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        Tag::new(format!("活跃 {} 天", heatmap.active_days_count))
+                            .color(TagColor::Success)
+                            .build(ui),
+                    )
+                    .child(
+                        Tag::new(format!("累计 {} 次练习", heatmap.total_events))
+                            .color(TagColor::Processing)
+                            .build(ui),
+                    ),
+            )
+            .child(growth_charts::activity_heatmap_canvas(&heatmap, ui)),
+        ui,
     );
 
     let mastery_card = elevated_card(
@@ -112,12 +181,141 @@ fn render_overview(s: &AppState, ui: &UiCtx) -> El {
         ui,
     );
 
-    col()
+    let phoneme_pct = (mastered_phonemes as f32 / total_phonemes as f32 * 100.0).clamp(0.0, 100.0);
+    let diag_summary_text = s
+        .phonetics
+        .diagnostics
+        .first()
+        .map(|d| {
+            let pct = if d.total_questions <= 0 {
+                0
+            } else {
+                (d.correct_count * 100) / d.total_questions
+            };
+            format!(
+                "最近快测：{}/{}（{}%），待巩固难点包 {} 组",
+                d.correct_count,
+                d.total_questions,
+                pct,
+                d.weak_packs.len()
+            )
+        })
+        .unwrap_or_else(|| "尚未完成发音难点快测，可花 30 秒定位高频易混音".to_owned());
+
+    let shadow_detail_line = format!(
+        "累计跟读 {} 次 · 近 7 天 {} 次 · 平均语调分 {} · 最高分 {} · 平均有效发声 {}",
+        shadow_summary.total_attempts,
+        shadow_summary.attempts_last_7_days,
+        shadow_summary
+            .avg_contour_score
+            .map(|v| format!("{v}/100"))
+            .unwrap_or_else(|| "—".to_owned()),
+        shadow_summary
+            .best_contour_score
+            .map(|v| format!("{v}/100"))
+            .unwrap_or_else(|| "—".to_owned()),
+        shadow_summary
+            .avg_voiced_ratio_pct
+            .map(|v| format!("{v}%"))
+            .unwrap_or_else(|| "—".to_owned()),
+    );
+
+    let phonetics_shadow_card = elevated_card(
+        Card::new()
+            .key("growth-phonetics-shadowing-card")
+            .title("音标掌握与跟读统计")
+            .extra(
+                row()
+                    .gap(8.0)
+                    .child(
+                        Button::new("音标工作台")
+                            .key("growth-open-phonetics-btn")
+                            .size(ComponentSize::Small)
+                            .on_press(|st: &mut AppState| {
+                                st.open_phonetics_sub_tab(PhoneticsSubTab::Chart);
+                            })
+                            .build(ui),
+                    )
+                    .child(
+                        Button::new("跟读台")
+                            .key("growth-open-shadowing-btn")
+                            .size(ComponentSize::Small)
+                            .on_press(|st: &mut AppState| {
+                                st.open_phonetics_sub_tab(PhoneticsSubTab::Shadowing);
+                            })
+                            .build(ui),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(12.0)
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(4.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .child(Text::new("48 音标掌握进度").build(ui))
+                                    .child(
+                                        Text::new(format!("{mastered_phonemes} / {total_phonemes}"))
+                                            .secondary()
+                                            .build(ui),
+                                    ),
+                            )
+                            .child(
+                                Progress::new(phoneme_pct)
+                                    .stroke_color(theme.info.base)
+                                    .show_info(false)
+                                    .build(ui),
+                            ),
+                    )
+                    .child(
+                        text(diag_summary_text)
+                            .font(theme.font_sm())
+                            .color(theme.color_text_secondary)
+                            .wrap(),
+                    )
+                    .child(Divider::new().build(ui))
+                    .child(
+                        text(shadow_detail_line)
+                            .font(theme.font_sm())
+                            .color(theme.color_text)
+                            .wrap(),
+                    ),
+            ),
+        ui,
+    );
+
+    let middle_row = Row::new()
+        .gutter(20.0, 20.0)
+        .cols([
+            Col::new(12, mastery_card),
+            Col::new(12, phonetics_shadow_card),
+        ])
+        .build(ui);
+
+    let body = col()
         .w_full()
         .gap(20.0)
+        .children(stats::render_export_feedback(s, ui))
+        .children(stats::render_error_banner(s, ui))
         .child(growth_kpis)
-        .child(mastery_card)
-        .child(stats::view(s, ui))
+        .child(heatmap_card)
+        .child(middle_row)
+        .child(stats::render_distributions_row(s, ui))
+        .children(stats::render_unresolved_mistakes_card(s, ui));
+
+    page(
+        ui,
+        Some("成长总览 · 本地离线聚合".to_owned()),
+        "学习成长",
+        Some("汇总词汇量、连续学习、近 12 周活跃度、音标掌握与跟读对比统计".to_owned()),
+        Some(export_btn),
+        body,
+    )
 }
 
 fn metric_bar(ui: &UiCtx, label: &str, count: usize, total: usize, color: rune::Color) -> El {
@@ -154,7 +352,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
     let wb_options: Vec<SelectOption> = s
         .wordbooks
         .iter()
-        .map(|w| SelectOption::new(w.id.clone(), format!("{} ({})", w.title, w.cefr_range)))
+        .map(|w| SelectOption::new(w.id.clone(), format_wordbook_option_label(&w.title, &w.cefr_range)))
         .collect();
 
     let profile_card = elevated_card(
@@ -503,6 +701,18 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .font(theme.font_sm())
                             .color(theme.color_text_secondary)
                             .wrap(),
+                    )
+                    .child(Divider::new().build(ui))
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(8.0)
+                            .child(
+                                text("录音麦克风设备（仅存本机 config.toml，不入库不入备份）")
+                                    .font(theme.font_strong())
+                                    .color(theme.color_text),
+                            )
+                            .child(render_microphone_selector(s, ui, "set", true)),
                     ),
             ),
         ui,
@@ -622,7 +832,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             &s.settings_draft.api_key_edit,
                             s.settings_draft.api_key_visible,
                         )
-                        .placeholder("sk-...（默认 DeepSeek；留空仅用离线功能；Ollama 可填 ollama）")
+                        .placeholder("sk-...（留空仅用离线；Ollama 填 ollama）")
                         .width(420.0)
                         .on_edit(|st: &mut AppState| &mut st.settings_draft.api_key_edit)
                         .on_toggle_visible(|st: &mut AppState| {

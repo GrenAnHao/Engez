@@ -359,6 +359,42 @@ fn push_distractors(
     }
 }
 
+fn push_distractors_semantic(
+    correct_value: &str,
+    picked: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    pool: &mut [String],
+    rng: &mut StdRng,
+    target_count: usize,
+) {
+    if picked.len() >= target_count || pool.is_empty() {
+        return;
+    }
+    pool.shuffle(rng);
+    for cand in pool.iter() {
+        if picked.len() >= target_count {
+            break;
+        }
+        let trimmed = cand.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.contains(&key) {
+            continue;
+        }
+        if crate::lexicon::zh_meanings_overlap(correct_value, trimmed)
+            || picked
+                .iter()
+                .any(|existing| crate::lexicon::zh_meanings_overlap(existing, trimmed))
+        {
+            continue;
+        }
+        seen.insert(key);
+        picked.push(trimmed.to_owned());
+    }
+}
+
 fn build_choice_data(
     card: &Card,
     meta: &WarmupCardMeta,
@@ -415,17 +451,43 @@ fn build_choice_data(
                 })
                 .map(|e| e.zh_meaning.clone())
                 .collect();
-            push_distractors(&mut distractors, &mut seen, &mut matched_pool, &mut rng, 3);
-
             let mut card_pool: Vec<String> = all_cards
                 .iter()
                 .filter(|c| c.id != card.id && c.card_type == CardType::Word)
                 .map(|c| c.back.clone())
                 .collect();
-            push_distractors(&mut distractors, &mut seen, &mut card_pool, &mut rng, 3);
-
             let mut remaining_lex: Vec<String> =
                 lexicon.iter().map(|e| e.zh_meaning.clone()).collect();
+
+            // Pass 1: semantic deduplication across all pools.
+            push_distractors_semantic(
+                &correct_value,
+                &mut distractors,
+                &mut seen,
+                &mut matched_pool,
+                &mut rng,
+                3,
+            );
+            push_distractors_semantic(
+                &correct_value,
+                &mut distractors,
+                &mut seen,
+                &mut card_pool,
+                &mut rng,
+                3,
+            );
+            push_distractors_semantic(
+                &correct_value,
+                &mut distractors,
+                &mut seen,
+                &mut remaining_lex,
+                &mut rng,
+                3,
+            );
+
+            // Pass 2: exact-string fallback only when fewer than 3 distractors exist.
+            push_distractors(&mut distractors, &mut seen, &mut matched_pool, &mut rng, 3);
+            push_distractors(&mut distractors, &mut seen, &mut card_pool, &mut rng, 3);
             push_distractors(&mut distractors, &mut seen, &mut remaining_lex, &mut rng, 3);
         }
         CardType::Sentence | CardType::Listening | CardType::Speaking => {

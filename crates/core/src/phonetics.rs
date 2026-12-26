@@ -1211,6 +1211,202 @@ pub fn extract_weak_phonemes_for_words(
     ranked.into_iter().take(5).map(|(_, h)| h).collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CmuPronunciationInfo {
+    pub matched_word: String,
+    pub phones: Vec<String>,
+    pub arpabet_display: String,
+    pub ipa_approx: String,
+    pub stress_pattern: String,
+    pub syllable_count: usize,
+}
+
+fn arpabet_base_to_ipa(base: &str, stress: Option<char>) -> &'static str {
+    match base {
+        "AA" => "ɑː",
+        "AE" => "æ",
+        "AH" => {
+            if stress == Some('0') {
+                "ə"
+            } else {
+                "ʌ"
+            }
+        }
+        "AO" => "ɔː",
+        "AW" => "aʊ",
+        "AY" => "aɪ",
+        "B" => "b",
+        "CH" => "tʃ",
+        "D" => "d",
+        "DH" => "ð",
+        "EH" => "e",
+        "ER" => {
+            if stress == Some('0') {
+                "ər"
+            } else {
+                "ɜːr"
+            }
+        }
+        "EY" => "eɪ",
+        "F" => "f",
+        "G" => "ɡ",
+        "HH" => "h",
+        "IH" => "ɪ",
+        "IY" => "iː",
+        "JH" => "dʒ",
+        "K" => "k",
+        "L" => "l",
+        "M" => "m",
+        "N" => "n",
+        "NG" => "ŋ",
+        "OW" => "oʊ",
+        "OY" => "ɔɪ",
+        "P" => "p",
+        "R" => "r",
+        "S" => "s",
+        "SH" => "ʃ",
+        "T" => "t",
+        "TH" => "θ",
+        "UH" => "ʊ",
+        "UW" => "uː",
+        "V" => "v",
+        "W" => "w",
+        "Y" => "j",
+        "Z" => "z",
+        "ZH" => "ʒ",
+        _ => "",
+    }
+}
+
+fn phone_stress(phone: &str) -> Option<char> {
+    phone
+        .bytes()
+        .last()
+        .filter(|b| matches!(b, b'0' | b'1' | b'2'))
+        .map(char::from)
+}
+
+fn format_cmu_pronunciation(matched_word: String, phones: Vec<String>) -> CmuPronunciationInfo {
+    let arpabet_display = phones.join(" ");
+    let mut stresses = Vec::new();
+    let mut ipa_parts: Vec<(&'static str, Option<char>)> = Vec::with_capacity(phones.len());
+    for p in &phones {
+        let st = phone_stress(p);
+        let base = strip_stress(p);
+        if let Some(s) = st {
+            stresses.push(s);
+        }
+        ipa_parts.push((arpabet_base_to_ipa(base, st), st));
+    }
+
+    // Group phones into vowel-centered syllables so primary/secondary stress marks appear
+    // before the syllable onset (standard IPA style, e.g. /ˈhæbət/, /ˈskedʒuːl/).
+    let vowel_indices: Vec<usize> = ipa_parts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, st))| st.map(|_| i))
+        .collect();
+    let mut stress_marks: HashMap<usize, char> = HashMap::new();
+    if vowel_indices.len() > 1 {
+        for (syll_idx, &vi) in vowel_indices.iter().enumerate() {
+            let st = ipa_parts[vi].1;
+            let mark = match st {
+                Some('1') => Some('ˈ'),
+                Some('2') => Some('ˌ'),
+                _ => None,
+            };
+            if let Some(m) = mark {
+                let onset_pos = if syll_idx == 0 {
+                    0
+                } else {
+                    let prev_v = vowel_indices[syll_idx - 1];
+                    let cons_between = vi - prev_v - 1;
+                    match cons_between {
+                        0 => vi,
+                        1 => vi - 1,
+                        _ => prev_v + 1 + (cons_between / 2),
+                    }
+                };
+                stress_marks.insert(onset_pos, m);
+            }
+        }
+    }
+
+    let mut ipa = String::from("/");
+    for (idx, (sym, _)) in ipa_parts.iter().enumerate() {
+        if let Some(&m) = stress_marks.get(&idx) {
+            ipa.push(m);
+        }
+        ipa.push_str(sym);
+    }
+    ipa.push('/');
+
+    let syllable_count = stresses.len();
+    let stress_pattern = match syllable_count {
+        0 => "无音节标记".to_owned(),
+        1 => "单音节".to_owned(),
+        _ => {
+            let labels: Vec<&str> = stresses
+                .iter()
+                .map(|c| match c {
+                    '1' => "重",
+                    '2' => "次重",
+                    _ => "轻",
+                })
+                .collect();
+            let pattern = labels.join("-");
+            if let Some(pos) = stresses.iter().position(|c| *c == '1') {
+                format!("{pattern}（第 {} 音节重读）", pos + 1)
+            } else {
+                pattern
+            }
+        }
+    };
+
+    CmuPronunciationInfo {
+        matched_word,
+        phones,
+        arpabet_display,
+        ipa_approx: ipa,
+        stress_pattern,
+        syllable_count,
+    }
+}
+
+/// Looks up CMUdict pronunciation, GA IPA approximation, and syllable stress pattern.
+/// Checks `query`, then `lemma`, then lemmatized candidates of `query`.
+pub fn lookup_cmu_pronunciation(
+    query: &str,
+    lemma: Option<&str>,
+    cmudict: &HashMap<String, Vec<String>>,
+) -> Option<CmuPronunciationInfo> {
+    let clean = query
+        .trim()
+        .trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\'' && c != '-')
+        .to_ascii_lowercase();
+    if !clean.is_empty()
+        && let Some(phones) = cmudict.get(&clean)
+    {
+        return Some(format_cmu_pronunciation(clean, phones.clone()));
+    }
+    if let Some(l) = lemma.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = l.to_ascii_lowercase();
+        if let Some(phones) = cmudict.get(&lower) {
+            return Some(format_cmu_pronunciation(lower, phones.clone()));
+        }
+    }
+    if !clean.is_empty() {
+        for cand in crate::lexicon::lemmatize_candidates(&clean) {
+            if cand != clean
+                && let Some(phones) = cmudict.get(&cand)
+            {
+                return Some(format_cmu_pronunciation(cand, phones.clone()));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1461,5 +1657,52 @@ mod tests {
         assert!(hints.iter().any(|h| h.phoneme_id == "th" && h.pack_id.as_deref() == Some("cn-dental-fricative")));
         assert!(hints.iter().any(|h| h.phoneme_id == "iy" && h.pack_id.as_deref() == Some("cn-vowel-ih-iy")));
         assert!(!hints.iter().any(|h| h.phoneme_id == "k"));
+    }
+
+    #[test]
+    fn lookup_cmu_pronunciation_formats_ipa_stress_and_lemmatizes() {
+        let mut cmu = HashMap::new();
+        cmu.insert(
+            "schedule".to_owned(),
+            vec!["S", "K", "EH1", "JH", "UW0", "L"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        );
+        cmu.insert(
+            "algorithm".to_owned(),
+            vec!["AE1", "L", "G", "ER0", "IH2", "DH", "AH0", "M"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        );
+        cmu.insert(
+            "ship".to_owned(),
+            vec!["SH", "IH1", "P"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        );
+
+        let sched = lookup_cmu_pronunciation("schedule", None, &cmu).unwrap();
+        assert_eq!(sched.syllable_count, 2);
+        assert_eq!(sched.arpabet_display, "S K EH1 JH UW0 L");
+        assert!(sched.ipa_approx.starts_with('/'));
+        assert!(sched.ipa_approx.contains('ˈ'));
+        assert!(sched.stress_pattern.contains("重-轻"));
+
+        let algo = lookup_cmu_pronunciation("algorithms", Some("algorithm"), &cmu).unwrap();
+        assert_eq!(algo.matched_word, "algorithm");
+        assert_eq!(algo.syllable_count, 4);
+        assert!(algo.ipa_approx.contains('ˈ'));
+        assert!(algo.ipa_approx.contains('ˌ'));
+        assert!(algo.stress_pattern.contains("次重"));
+
+        let ship = lookup_cmu_pronunciation("ship", None, &cmu).unwrap();
+        assert_eq!(ship.syllable_count, 1);
+        assert_eq!(ship.stress_pattern, "单音节");
+        assert!(!ship.ipa_approx.contains('ˈ'));
+
+        assert!(lookup_cmu_pronunciation("nonexistentword", None, &cmu).is_none());
     }
 }

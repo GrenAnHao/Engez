@@ -158,6 +158,113 @@ pub const fn item_kind_label(kind: ItemKind) -> &'static str {
     }
 }
 
+/// Formats a wordbook selector label without duplicating a CEFR level suffix that is
+/// already embedded in `title` (e.g. `"日常基础词书（A2）"` + `"A2"` stays `"日常基础词书（A2）"`).
+pub fn format_wordbook_option_label(title: &str, cefr_range: &str) -> String {
+    let norm = |s: &str| {
+        s.replace(['–', '—', '－'], "-")
+            .to_ascii_lowercase()
+    };
+    let cefr_trimmed = cefr_range.trim();
+    if cefr_trimmed.is_empty() || norm(title).contains(&norm(cefr_trimmed)) {
+        title.to_owned()
+    } else {
+        format!("{title}（{cefr_trimmed}）")
+    }
+}
+
+/// Shared non-blocking microphone device selector, refresh trigger, and one-click switch away
+/// from virtual/remote microphones. Selection persists only in local `config.toml`.
+pub fn render_microphone_selector(
+    s: &crate::state::AppState,
+    ui: &UiCtx,
+    key_prefix: &str,
+    show_virtual_warning: bool,
+) -> El {
+    let default_label = s
+        .audio_input_devices
+        .iter()
+        .find(|d| d.is_default())
+        .map(|d| format!("系统默认（{}）", d.name()))
+        .unwrap_or_else(|| "系统默认麦克风".to_owned());
+    let mut mic_opts = vec![SelectOption::new("", default_label)];
+    for d in &s.audio_input_devices {
+        mic_opts.push(SelectOption::new(d.id(), d.name()));
+    }
+    let active_val = s.selected_input_device_id.as_deref().unwrap_or("");
+
+    let controls = Flex::new()
+        .wrap(true)
+        .align(FlexAlign::Center)
+        .gap(FlexGap::Px(10.0))
+        .child(
+            Select::new(format!("{key_prefix}-mic-select"), mic_opts)
+                .value(Some(active_val))
+                .width(260.0)
+                .on_choose::<crate::state::AppState>(|st, v, _| {
+                    st.select_audio_input_device(if v.is_empty() {
+                        None
+                    } else {
+                        Some(v.to_owned())
+                    });
+                })
+                .build(ui),
+        )
+        .child(
+            Button::new("刷新麦克风")
+                .key(format!("{key_prefix}-mic-refresh-btn"))
+                .size(ComponentSize::Small)
+                .on_press(|st: &mut crate::state::AppState| {
+                    st.refresh_audio_input_devices();
+                })
+                .build(ui),
+        )
+        .build(ui);
+
+    let virtual_banner = show_virtual_warning
+        .then(|| {
+            match (
+                s.effective_input_device(),
+                s.suggested_physical_input_device(),
+            ) {
+                (Some(eff_dev), Some(phys_dev)) => {
+                    let phys_id = phys_dev.id().to_owned();
+                    let phys_label = format!("一键切换到 {}", phys_dev.name());
+                    Some(
+                        col()
+                            .w_full()
+                            .gap(8.0)
+                            .child(
+                                Alert::new(format!(
+                                    "当前麦克风「{}」可能是虚拟/远程设备，可能录不到真实人声，建议切换为物理麦克风。",
+                                    eff_dev.name()
+                                ))
+                                .key(format!("{key_prefix}-virtual-mic-alert"))
+                                .alert_type(AlertType::Warning)
+                                .show_icon(true)
+                                .build(ui),
+                            )
+                            .child(
+                                row().child(
+                                    Button::new(phys_label)
+                                        .key(format!("{key_prefix}-switch-physical-mic-btn"))
+                                        .primary()
+                                        .on_press(move |st: &mut crate::state::AppState| {
+                                            st.select_audio_input_device(Some(phys_id.clone()));
+                                        })
+                                        .build(ui),
+                                ),
+                            ),
+                    )
+                }
+                _ => None,
+            }
+        })
+        .flatten();
+
+    col().w_full().gap(8.0).child(controls).children(virtual_banner)
+}
+
 fn filter_valid_ranges(source: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
     let len = source.len();
     ranges

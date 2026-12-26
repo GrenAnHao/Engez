@@ -12,7 +12,8 @@ use crate::state_phonetics::{
 };
 use crate::state_shadowing::{ShadowingAsrStatus, ShadowingPhase, ShadowingTriggerMode};
 use crate::views::common::{
-    elevated_card_pad, render_recording_level_meter, render_wavy_diff_panel, soft_shadow,
+    elevated_card_pad, render_microphone_selector, render_recording_level_meter,
+    render_wavy_diff_panel, soft_shadow,
 };
 use crate::views::phonetics_diagrams::{
     VOWEL_TRAP_H, VOWEL_TRAP_W, trapezoid_point, vocal_tract_diagram, vowel_trapezoid_backdrop,
@@ -92,17 +93,16 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
 
     col()
         .w_full()
-        .gap(18.0)
+        .gap(12.0)
         .child(
             col()
-                .gap(4.0)
+                .gap(2.0)
                 .child(Title::new("音标与辨音工作台", 2).build(ui))
                 .child(
-                    Paragraph::new(
-                        "美式 GA 音标为主（附英式 RP 对照）· 内置 48 个真人孤立音素录音与 25,000+ 离线 CMUdict 最小对立对",
-                    )
-                    .secondary()
-                    .build(ui),
+                    text("美式 GA 音标为主（附英式 RP 对照）· 内置 48 个真人孤立音素录音与 25,000+ 离线 CMUdict 最小对立对")
+                        .font(theme.font_sm())
+                        .color(theme.color_text_secondary)
+                        .wrap(),
                 ),
         )
         .child(header)
@@ -146,15 +146,64 @@ fn render_chart_view(s: &AppState, ui: &UiCtx) -> El {
     })
     .build(ui);
 
-    let priority_tag = CheckableTag::new(
-        "ph-cn-priority-toggle",
-        "高亮中国学习者高频难点",
-        s.phonetics.cn_priority_only,
-    )
-    .on_change(|st: &mut AppState| {
-        st.phonetics.cn_priority_only = !st.phonetics.cn_priority_only;
-    })
-    .build(ui);
+    let cn_active = s.phonetics.cn_priority_only;
+    let priority_toggle = el()
+        .key("ph-cn-priority-pill")
+        .px(10.0)
+        .py(4.0)
+        .radius(999.0)
+        .fill(if cn_active {
+            theme.warning.bg
+        } else {
+            theme.color_bg_layout
+        })
+        .border(
+            1.0,
+            if cn_active {
+                theme.warning.base
+            } else {
+                theme.color_border
+            },
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Switch::new("ph-cn-priority-toggle", cn_active)
+                        .size(ComponentSize::Small)
+                        .on_change(|st: &mut AppState| {
+                            st.phonetics.cn_priority_only = !st.phonetics.cn_priority_only;
+                        })
+                        .build(ui),
+                )
+                .child(
+                    el()
+                        .key("ph-cn-priority-label")
+                        .cursor(Cursor::Pointer)
+                        .on_press(|st: &mut AppState| {
+                            st.phonetics.cn_priority_only = !st.phonetics.cn_priority_only;
+                        })
+                        .child(
+                            text("高亮中国学习者高频难点")
+                                .font(theme.font_sm())
+                                .color(if cn_active {
+                                    theme.warning.text
+                                } else {
+                                    theme.color_text
+                                }),
+                        ),
+                )
+                .child(
+                    Tag::new(if cn_active { "已开启" } else { "点击开启" })
+                        .color(if cn_active {
+                            TagColor::Warning
+                        } else {
+                            TagColor::Default
+                        })
+                        .build(ui),
+                ),
+        );
 
     let legend = row()
         .gap(12.0)
@@ -179,7 +228,7 @@ fn render_chart_view(s: &AppState, ui: &UiCtx) -> El {
                         .justify_between()
                         .center_y()
                         .gap(12.0)
-                        .child(row().gap(10.0).center_y().child(category_switch).child(priority_tag))
+                        .child(row().gap(10.0).center_y().child(category_switch).child(priority_toggle))
                         .child(legend),
                 )
                 .child(chart_content),
@@ -547,8 +596,8 @@ fn render_phoneme_detail_card(s: &AppState, ui: &UiCtx, entry: &PhonemeEntry) ->
                 .radius(8.0)
                 .fill(theme.color_bg_layout)
                 .border(1.0, theme.color_border_secondary)
-                .px(12.0)
-                .py(8.0)
+                .px(10.0)
+                .py(5.0)
                 .cursor(Cursor::Pointer)
                 .on_press(move |st: &mut AppState| {
                     st.set_phonetics_rate(st.phonetics.drill_rate);
@@ -626,7 +675,7 @@ fn render_phoneme_detail_card(s: &AppState, ui: &UiCtx, entry: &PhonemeEntry) ->
             col()
                 .w_full()
                 .min_w(0.0)
-                .gap(14.0)
+                .gap(8.0)
                 .child(
                     row()
                         .w_full()
@@ -639,7 +688,7 @@ fn render_phoneme_detail_card(s: &AppState, ui: &UiCtx, entry: &PhonemeEntry) ->
                                 .center_y()
                                 .child(
                                     text(&entry.ipa_us)
-                                        .font(TextStyle::new(30.0, 700.0).lh(36.0))
+                                        .font(TextStyle::new(26.0, 700.0).lh(32.0))
                                         .color(theme.primary.base),
                                 )
                                 .children(entry.ipa_uk.as_ref().map(|uk| {
@@ -683,6 +732,7 @@ fn render_phoneme_detail_card(s: &AppState, ui: &UiCtx, entry: &PhonemeEntry) ->
                             Button::new("播放真人音素")
                                 .key("ph-play-isolated-btn")
                                 .primary()
+                                .size(ComponentSize::Small)
                                 .icon(&icons::AUDIO)
                                 .on_press(move |st: &mut AppState| st.play_phoneme_only(&pid_play))
                                 .build(ui),
@@ -696,12 +746,13 @@ fn render_phoneme_detail_card(s: &AppState, ui: &UiCtx, entry: &PhonemeEntry) ->
                         .radius(8.0)
                         .fill(theme.primary.bg)
                         .border(1.0, theme.primary.border)
-                        .padding(10.0)
+                        .px(10.0)
+                        .py(8.0)
                         .child(
                             col()
                                 .w_full()
                                 .min_w(0.0)
-                                .gap(6.0)
+                                .gap(4.0)
                                 .child(
                                     text(format!("口型要领：{}", entry.mouth_tip_zh))
                                         .w_full()
@@ -719,15 +770,25 @@ fn render_phoneme_detail_card(s: &AppState, ui: &UiCtx, entry: &PhonemeEntry) ->
                         ),
                 )
                 .child(
-                    Alert::new(format!("常见误区：{}", entry.cn_pitfall))
-                        .alert_type(AlertType::Warning)
-                        .show_icon(true)
-                        .build(ui),
+                    el().w_full()
+                        .min_w(0.0)
+                        .radius(8.0)
+                        .fill(theme.warning.bg)
+                        .border(1.0, theme.warning.border)
+                        .px(10.0)
+                        .py(6.0)
+                        .child(
+                            text(format!("常见误区：{}", entry.cn_pitfall))
+                                .w_full()
+                                .font(theme.font_sm())
+                                .color(theme.warning.text)
+                                .wrap(),
+                        ),
                 )
                 .child(
                     col()
                         .w_full()
-                        .gap(6.0)
+                        .gap(4.0)
                         .child(
                             text("示范例词（点击发音）")
                                 .font(theme.font_strong())
@@ -745,6 +806,7 @@ fn render_phoneme_detail_card(s: &AppState, ui: &UiCtx, entry: &PhonemeEntry) ->
                         .child(
                             Button::new("练此音素辨音")
                                 .key("ph-go-contrast-btn")
+                                .size(ComponentSize::Small)
                                 .on_press(move |st: &mut AppState| {
                                     st.start_phoneme_contrast_from_chart(&pid_contrast)
                                 })
@@ -752,7 +814,7 @@ fn render_phoneme_detail_card(s: &AppState, ui: &UiCtx, entry: &PhonemeEntry) ->
                         ),
                 ),
         ),
-        18.0,
+        14.0,
         ui,
     )
 }
@@ -1935,85 +1997,9 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                                 })
                                 .build(ui)
                             }))
-                            .child({
-                                let default_label = s
-                                    .audio_input_devices
-                                    .iter()
-                                    .find(|d| d.is_default())
-                                    .map(|d| format!("系统默认（{}）", d.name()))
-                                    .unwrap_or_else(|| "系统默认麦克风".to_owned());
-                                let mut mic_opts =
-                                    vec![SelectOption::new("", default_label)];
-                                for d in &s.audio_input_devices {
-                                    mic_opts.push(SelectOption::new(d.id(), d.name()));
-                                }
-                                let active_val =
-                                    s.selected_input_device_id.as_deref().unwrap_or("");
-                                Select::new("sh-mic-select", mic_opts)
-                                    .value(Some(active_val))
-                                    .width(240.0)
-                                    .on_choose::<AppState>(|st, v, _| {
-                                        st.select_audio_input_device(if v.is_empty() {
-                                            None
-                                        } else {
-                                            Some(v.to_owned())
-                                        });
-                                    })
-                                    .build(ui)
-                            })
-                            .child(
-                                Button::new("刷新麦克风")
-                                    .key("sh-mic-refresh-btn")
-                                    .size(ComponentSize::Small)
-                                    .on_press(|st: &mut AppState| {
-                                        st.refresh_audio_input_devices();
-                                    })
-                                    .build(ui),
-                            )
                             .build(ui),
                     )
-                    .children((!is_recording).then(|| {
-                        let (eff, phys) = (
-                            s.effective_input_device(),
-                            s.suggested_physical_input_device(),
-                        );
-                        match (eff, phys) {
-                            (Some(eff_dev), Some(phys_dev)) => {
-                                let phys_id = phys_dev.id().to_owned();
-                                let phys_label = format!("一键切换到 {}", phys_dev.name());
-                                Some(
-                                    Flex::new()
-                                        .wrap(true)
-                                        .align(FlexAlign::Center)
-                                        .gap(FlexGap::Px(10.0))
-                                        .child(
-                                            Alert::new(format!(
-                                                "当前麦克风「{}」可能是虚拟/远程设备，可能录不到真实人声，建议切换为物理麦克风。",
-                                                eff_dev.name()
-                                            ))
-                                            .key("sh-virtual-mic-alert")
-                                            .alert_type(AlertType::Warning)
-                                            .show_icon(true)
-                                            .build(ui),
-                                        )
-                                        .child(
-                                            Button::new(phys_label)
-                                                .key("sh-switch-physical-mic-btn")
-                                                .primary()
-                                                .size(ComponentSize::Small)
-                                                .on_press(move |st: &mut AppState| {
-                                                    st.select_audio_input_device(Some(
-                                                        phys_id.clone(),
-                                                    ));
-                                                })
-                                                .build(ui),
-                                        )
-                                        .build(ui),
-                                )
-                            }
-                            _ => None,
-                        }
-                    }).flatten())
+                    .child(render_microphone_selector(s, ui, "sh", !is_recording))
                     .child(
                         Flex::new()
                             .wrap(true)

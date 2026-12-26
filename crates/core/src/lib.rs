@@ -28,7 +28,7 @@ pub use dictation::{DictationDiff, compare_dictation, normalize_tokens};
 pub use error::CoreError;
 pub use lexicon::{
     LexiconEntry, TextToken, UserWordState, WordFamiliarity, estimate_vocab_size,
-    lemmatize_candidates, tokenize_for_reading,
+    lemmatize_candidates, tokenize_for_reading, zh_meanings_overlap,
 };
 pub use model::{
     Card, CardType, DailyPlan, Item, ItemKind, ListeningCardFront, Material, MaterialSourceType,
@@ -44,28 +44,33 @@ pub use mistakes::{
     normalize_mistake_key,
 };
 pub use phonetics::{
-    ArticulationProfile, CmuEntry, CuratedMinimalPair, DiagnosticQuestion, DiagnosticSummary,
-    IntonationDirection, IntonationGuide, LipShape, MannerOfArticulation, MinimalPairDrillKind,
-    MinimalPairFeedback, MinimalPairItem, MinimalPairPack, MinimalPairQuestion,
-    MinimalPairQueueMode, MinimalPairSession, PhonemeCategory, PhonemeConfusionStat, PhonemeEntry,
-    PhonemeExample, PhonemeMasteryStatus, PhonemeProgress, PhoneticsDiagnosticAnswer,
-    PhoneticsDiagnosticEngine, PhoneticsDiagnosticRecord, PlaceOfArticulation, TongueTipTarget,
-    WeakPhonemeHint, WordStressGuide, build_intonation_guide, canonical_pair_key, curated_to_item,
-    extract_weak_phonemes_for_words, generate_minimal_pairs, parse_canonical_pair_key,
-    phoneme_id_to_arpabet, promote_phoneme_mastery, strip_stress,
+    ArticulationProfile, CmuEntry, CmuPronunciationInfo, CuratedMinimalPair, DiagnosticQuestion,
+    DiagnosticSummary, IntonationDirection, IntonationGuide, LipShape, MannerOfArticulation,
+    MinimalPairDrillKind, MinimalPairFeedback, MinimalPairItem, MinimalPairPack,
+    MinimalPairQuestion, MinimalPairQueueMode, MinimalPairSession, PhonemeCategory,
+    PhonemeConfusionStat, PhonemeEntry, PhonemeExample, PhonemeMasteryStatus, PhonemeProgress,
+    PhoneticsDiagnosticAnswer, PhoneticsDiagnosticEngine, PhoneticsDiagnosticRecord,
+    PlaceOfArticulation, TongueTipTarget, WeakPhonemeHint, WordStressGuide, build_intonation_guide,
+    canonical_pair_key, curated_to_item, extract_weak_phonemes_for_words, generate_minimal_pairs,
+    lookup_cmu_pronunciation, parse_canonical_pair_key, phoneme_id_to_arpabet,
+    promote_phoneme_mastery, strip_stress,
 };
-pub use phrases::{DetectedPhrase, detect_phrases_at_token};
+pub use phrases::{DetectedPhrase, detect_phrases_at_token, search_phrases};
 pub use profile::{
     CefrLevel, LearnerGoal, LearnerProfile, ListeningDrillKind, PLACEMENT_TOTAL_QUESTIONS,
     PlacementEngine, PlacementQuestion, PlacementQuestionKind, PlacementResult,
-    ReadingHighlightMode, SpeakingHintLevel, StageProfile, TtsMode,
+    ReadingHighlightMode, SpeakingHintLevel, StageProfile, TtsMode, goal_tag_label_zh,
 };
 pub use scheduler::{DEFAULT_DESIRED_RETENTION, MS_PER_DAY, Scheduler, schedule};
 pub use session::{
     GuidedSession, GuidedStep, SpeakingPromptCheck, build_guided_session,
     evaluate_speaking_response, select_next_recommended_unit,
 };
-pub use stats::{StudyStats, compute_study_stats, utc_date_from_ms, utc_day_start_ms};
+pub use stats::{
+    ActivityHeatmap, ActivityHeatmapDay, DailyGoalProgress, ShadowingGrowthSummary, StudyStats,
+    compute_activity_heatmap, compute_daily_goal_progress, compute_shadowing_summary,
+    compute_study_stats, utc_date_from_ms, utc_day_start_ms,
+};
 pub use subtitle::parse_subtitles;
 pub use warmup::{
     WarmupCardMeta, WarmupChallenge, WarmupChoiceData, WarmupDrillKind, WarmupEvalOutcome,
