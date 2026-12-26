@@ -33,6 +33,18 @@ fn wait_for_events(state: &mut AppState, expected_min: usize) {
     );
 }
 
+fn wait_until(state: &mut AppState, mut pred: impl FnMut(&AppState) -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !pred(state) && std::time::Instant::now() < deadline {
+        state.drain_events();
+        if !pred(state) {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    state.drain_events();
+    assert!(pred(state), "timed out waiting for expected state");
+}
+
 #[test]
 fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
     let dir = tempdir().unwrap();
@@ -95,6 +107,11 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
         wait_for_events(&mut state, 1); // UnitProgressSaved
     }
 
+    wait_until(&mut state, |s| {
+        s.unit_progress
+            .get(&first_a1.id)
+            .is_some_and(|p| p.stage == UnitStage::Completed && p.best_score == Some(100))
+    });
     let prog = state.unit_progress.get(&first_a1.id).unwrap();
     assert_eq!(prog.stage, UnitStage::Completed);
     assert_eq!(prog.best_score, Some(100));
@@ -1030,7 +1047,11 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
 
     // Skip drills with 0 score -> mastery gate keeps unit InProgress (not Completed).
     state.guided_next_step();
-    wait_for_events(&mut state, 1);
+    wait_until(&mut state, |s| {
+        s.unit_progress
+            .get(&cafe.id)
+            .is_some_and(|p| p.best_score == Some(0))
+    });
     assert_eq!(state.guided.as_ref().unwrap().final_score, Some(0));
     let prog = state.unit_progress.get(&cafe.id).unwrap();
     assert_eq!(prog.stage, UnitStage::InProgress);

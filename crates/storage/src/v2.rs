@@ -767,16 +767,23 @@ impl Storage {
             "INSERT INTO unit_progress (unit_id, stage, best_score, last_step_idx, completed_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(unit_id) DO UPDATE SET
-                stage = excluded.stage,
+                stage = CASE
+                    WHEN unit_progress.stage = 'completed' OR excluded.stage = 'completed' THEN 'completed'
+                    WHEN unit_progress.stage = 'in_progress' OR excluded.stage = 'in_progress' THEN 'in_progress'
+                    ELSE excluded.stage
+                END,
                 best_score = CASE
                     WHEN excluded.best_score IS NULL THEN unit_progress.best_score
                     WHEN unit_progress.best_score IS NULL THEN excluded.best_score
                     WHEN excluded.best_score > unit_progress.best_score THEN excluded.best_score
                     ELSE unit_progress.best_score
                 END,
-                last_step_idx = excluded.last_step_idx,
+                last_step_idx = CASE
+                    WHEN excluded.updated_at > unit_progress.updated_at THEN excluded.last_step_idx
+                    ELSE MAX(unit_progress.last_step_idx, excluded.last_step_idx)
+                END,
                 completed_at = COALESCE(unit_progress.completed_at, excluded.completed_at),
-                updated_at = excluded.updated_at",
+                updated_at = MAX(unit_progress.updated_at, excluded.updated_at)",
             params![
                 p.unit_id,
                 p.stage.as_str(),

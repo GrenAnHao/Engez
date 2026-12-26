@@ -1322,7 +1322,7 @@ impl AppState {
                 }
             }
             AppEvent::UnitProgressSaved(p) => {
-                self.unit_progress.insert(p.unit_id.clone(), p);
+                self.merge_unit_progress(p);
             }
             AppEvent::CustomUnitGenerated(unit) => {
                 self.custom_unit_status = AsyncStatus::Ready(unit.clone());

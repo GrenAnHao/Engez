@@ -1930,6 +1930,36 @@ impl AppState {
         }
     }
 
+    pub(crate) fn merge_unit_progress(&mut self, incoming: UnitProgress) {
+        let stage_rank = |s: UnitStage| -> u8 {
+            match s {
+                UnitStage::NotStarted => 0,
+                UnitStage::InProgress => 1,
+                UnitStage::Completed => 2,
+            }
+        };
+        let entry = self
+            .unit_progress
+            .entry(incoming.unit_id.clone())
+            .or_insert_with(|| incoming.clone());
+        if stage_rank(incoming.stage) > stage_rank(entry.stage) {
+            entry.stage = incoming.stage;
+        }
+        entry.best_score = match (entry.best_score, incoming.best_score) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if incoming.updated_at > entry.updated_at {
+            entry.last_step_idx = incoming.last_step_idx;
+            entry.updated_at = incoming.updated_at;
+        } else {
+            entry.last_step_idx = entry.last_step_idx.max(incoming.last_step_idx);
+        }
+        entry.completed_at = entry.completed_at.or(incoming.completed_at);
+    }
+
     pub fn persist_unit_progress(
         &mut self,
         unit_id: String,
@@ -1939,14 +1969,14 @@ impl AppState {
         completed_at: Option<i64>,
     ) {
         let progress = UnitProgress {
-            unit_id: unit_id.clone(),
+            unit_id,
             stage,
             best_score,
             last_step_idx,
             completed_at,
             updated_at: now_utc_ms(),
         };
-        self.unit_progress.insert(unit_id, progress.clone());
+        self.merge_unit_progress(progress.clone());
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();

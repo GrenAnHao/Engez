@@ -39,6 +39,9 @@ jobs:
           if (Test-Path "assets/lexicon/NOTICE.md") {
             Copy-Item "assets/lexicon/NOTICE.md" "$outDir/LEXICON_NOTICE.md"
           }
+          if (Test-Path "assets/phonetics/NOTICE.md") {
+            Copy-Item "assets/phonetics/NOTICE.md" "$outDir/PHONETICS_NOTICE.md"
+          }
           if (Test-Path "LICENSE") {
             Copy-Item "LICENSE" "$outDir/"
           }
