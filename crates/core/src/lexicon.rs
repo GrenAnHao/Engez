@@ -77,6 +77,12 @@ pub struct LexiconEntry {
     pub example_en: Option<String>,
     #[serde(default)]
     pub example_zh: Option<String>,
+    /// ECDICT space-separated tags (`cet4 cet6 ky ...`), present on extended offline entries.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// ECDICT `/`-separated `k:v` exchange string (`p:.../d:.../i:.../s:...`), optional.
+    #[serde(default)]
+    pub exchange: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,7 +264,7 @@ fn ends_with_single_cvc(stem: &str) -> bool {
     let prev = bytes[bytes.len() - 2];
     last.is_ascii_lowercase()
         && !is_vowel(last)
-        && !matches!(last, b'w' | b'x' | b'y')
+        && !matches!(last, b'w'..=b'y')
         && is_vowel(prev)
         && (bytes.len() == 2 || !is_vowel(bytes[bytes.len() - 3]))
 }
@@ -416,8 +422,25 @@ fn strip_leading_pos_prefix(s: &str) -> &str {
         let lower = cur.to_ascii_lowercase();
         let mut matched_len = None;
         for prefix in [
-            "n./v.", "v./n.", "adj./adv.", "adv./adj.", "n.", "v.", "vt.", "vi.", "adj.", "adv.",
-            "prep.", "conj.", "pron.", "num.", "int.", "art.", "aux.", "phr.", "pl.",
+            "n./v.",
+            "v./n.",
+            "adj./adv.",
+            "adv./adj.",
+            "n.",
+            "v.",
+            "vt.",
+            "vi.",
+            "adj.",
+            "adv.",
+            "prep.",
+            "conj.",
+            "pron.",
+            "num.",
+            "int.",
+            "art.",
+            "aux.",
+            "phr.",
+            "pl.",
         ] {
             if lower.starts_with(prefix) {
                 matched_len = Some(prefix.len());
@@ -442,7 +465,8 @@ fn normalize_zh_gloss(raw: &str) -> (String, Vec<String>, Vec<(char, char)>) {
     let stripped = strip_leading_pos_prefix(&no_notes);
     let trim_punct = |t: &str| -> String {
         t.trim_matches(|c: char| {
-            c.is_whitespace() || matches!(c, '…' | '.' | '。' | '~' | '～' | ':' | '：' | '!' | '！')
+            c.is_whitespace()
+                || matches!(c, '…' | '.' | '。' | '~' | '～' | ':' | '：' | '!' | '！')
         })
         .to_ascii_lowercase()
     };
@@ -627,5 +651,128 @@ mod tests {
         assert!(!zh_meanings_overlap("日常安排", "预约"));
         assert!(!zh_meanings_overlap("咖啡", "习惯"));
         assert!(!zh_meanings_overlap("预约", "咖啡"));
+    }
+}
+
+const TAG_LABEL_MAP: &[(&str, &str)] = &[
+    ("zk", "中考"),
+    ("gk", "高考"),
+    ("cet4", "CET-4"),
+    ("cet6", "CET-6"),
+    ("ky", "考研"),
+    ("ielts", "雅思"),
+    ("toefl", "托福"),
+    ("gre", "GRE"),
+];
+
+/// Checks exact whitespace-token membership of a tag inside `entry.tag`.
+pub fn entry_has_tag(entry: &LexiconEntry, tag: &str) -> bool {
+    entry.tag.as_deref().is_some_and(|raw| {
+        raw.split_whitespace()
+            .any(|tok| tok.eq_ignore_ascii_case(tag))
+    })
+}
+
+/// Returns short user-facing labels for known exam/learner tags in canonical study order.
+pub fn entry_tag_labels(entry: &LexiconEntry) -> Vec<String> {
+    TAG_LABEL_MAP
+        .iter()
+        .filter(|(code, _)| entry_has_tag(entry, code))
+        .map(|(_, label)| (*label).to_owned())
+        .collect()
+}
+
+/// Parses ECDICT `exchange` (`p/d/i/3/s/r/t` keys) into up to 4 labeled common inflection forms.
+pub fn common_exchange_items(exchange: &str) -> Vec<(&'static str, String)> {
+    const KEY_ORDER: &[(&str, &str)] = &[
+        ("p", "过去式"),
+        ("d", "过去分词"),
+        ("i", "现在分词"),
+        ("3", "三单"),
+        ("s", "复数"),
+        ("r", "比较级"),
+        ("t", "最高级"),
+    ];
+    let mut by_key: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    for part in exchange.split('/') {
+        if let Some((k, v)) = part.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            if !v.is_empty() {
+                let canon = match k {
+                    "p" => "p",
+                    "d" => "d",
+                    "i" => "i",
+                    "3" => "3",
+                    "s" => "s",
+                    "r" => "r",
+                    "t" => "t",
+                    _ => continue,
+                };
+                by_key.entry(canon).or_insert_with(|| v.to_owned());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (code, label) in KEY_ORDER {
+        if let Some(v) = by_key.get(code) {
+            out.push((*label, v.clone()));
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tag_exchange_tests {
+    use super::*;
+
+    fn sample_entry(tag: Option<&str>) -> LexiconEntry {
+        LexiconEntry {
+            lemma: "abandon".to_owned(),
+            phonetic: None,
+            pos: None,
+            zh_meaning: "放弃".to_owned(),
+            en_brief: None,
+            cefr: None,
+            freq_rank: None,
+            example_en: None,
+            example_zh: None,
+            tag: tag.map(str::to_owned),
+            exchange: None,
+        }
+    }
+
+    #[test]
+    fn exam_tag_labels_and_token_matching_are_exact() {
+        let e = sample_entry(Some("gk cet4 cet6 ky toefl"));
+        assert!(entry_has_tag(&e, "cet4"));
+        assert!(entry_has_tag(&e, "CET6"));
+        assert!(!entry_has_tag(&e, "cet"));
+        assert_eq!(
+            entry_tag_labels(&e),
+            vec!["高考", "CET-4", "CET-6", "考研", "托福"]
+        );
+        assert!(entry_tag_labels(&sample_entry(None)).is_empty());
+    }
+
+    #[test]
+    fn exchange_parser_orders_common_keys_and_caps_four() {
+        let items = common_exchange_items(
+            "d:abandoned/p:abandoned/i:abandoning/3:abandons/s:abandons/0:abandon",
+        );
+        assert_eq!(
+            items,
+            vec![
+                ("过去式", "abandoned".to_string()),
+                ("过去分词", "abandoned".to_string()),
+                ("现在分词", "abandoning".to_string()),
+                ("三单", "abandons".to_string()),
+            ]
+        );
+        assert!(common_exchange_items("").is_empty());
+        assert!(common_exchange_items("garbage").is_empty());
     }
 }

@@ -57,12 +57,16 @@ pub fn parse_subtitles(material_id: Uuid, input: &str) -> Result<Vec<Segment>, C
             } else {
                 return Err(CoreError::SubtitleParseError {
                     line: block_start_line,
-                    message: format!("expected timing line containing '-->', got '{}'", lines[i].trim()),
+                    message: format!(
+                        "expected timing line containing '-->', got '{}'",
+                        lines[i].trim()
+                    ),
                 });
             }
         }
 
-        let (start_ms, end_ms) = parse_timing_line(lines[time_line_idx], time_line_idx + 1, is_vtt)?;
+        let (start_ms, end_ms) =
+            parse_timing_line(lines[time_line_idx], time_line_idx + 1, is_vtt)?;
         i = time_line_idx + 1;
 
         let mut text_lines = Vec::new();
@@ -104,7 +108,11 @@ pub fn parse_subtitles(material_id: Uuid, input: &str) -> Result<Vec<Segment>, C
     Ok(segments)
 }
 
-fn parse_timing_line(line: &str, line_no: usize, allow_short_vtt: bool) -> Result<(i64, i64), CoreError> {
+fn parse_timing_line(
+    line: &str,
+    line_no: usize,
+    allow_short_vtt: bool,
+) -> Result<(i64, i64), CoreError> {
     let Some((lhs, rhs)) = line.split_once("-->") else {
         return Err(CoreError::SubtitleParseError {
             line: line_no,
@@ -158,7 +166,11 @@ fn parse_timestamp(raw: &str, line_no: usize, allow_short_vtt: bool) -> Result<i
 
     let parts: Vec<&str> = hms.split(':').collect();
     let (hours, minutes, seconds) = match parts.as_slice() {
-        [h, m, s] => (parse_num(h, line_no, raw)?, parse_num(m, line_no, raw)?, parse_num(s, line_no, raw)?),
+        [h, m, s] => (
+            parse_num(h, line_no, raw)?,
+            parse_num(m, line_no, raw)?,
+            parse_num(s, line_no, raw)?,
+        ),
         [m, s] if allow_short_vtt => (0, parse_num(m, line_no, raw)?, parse_num(s, line_no, raw)?),
         _ => {
             return Err(CoreError::SubtitleParseError {

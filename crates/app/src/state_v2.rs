@@ -11,15 +11,15 @@ use english_ai::{
 use english_audio::AudioError;
 use english_core::{
     Card, CardType, CefrLevel, CurriculumUnit, DialogueMode, DialogueRole, DialogueSession,
-    DialogueTurn, DictationDiff, ExerciseKind, GuidedSession, GuidedStep, Item, ItemKind, LearnerGoal,
-    LearnerProfile, LexiconEntry, ListeningCardFront, ListeningDrillKind, Mistake, MistakeSource,
-    PlacementEngine, PlacementResult, Rating, Review, RoleplayScenario, SpeakingPromptCheck,
-    StageProfile, TtsMode, UnitExercise, UnitKeyExpression, UnitLine, UnitOrigin, UnitPayload,
-    UnitProgress, UnitSpeakingPrompt, UnitStage, UserWordState, WarmupChallenge, WarmupEvalOutcome,
-    WarmupModePreference, WordFamiliarity, build_guided_session, build_warmup_challenge,
-    check_warmup_choice, check_warmup_typing, check_warmup_voice, compare_dictation,
-    estimate_vocab_size, evaluate_speaking_response, normalize_tokens, schedule,
-    select_next_recommended_unit, DEFAULT_DESIRED_RETENTION,
+    DialogueTurn, DictationDiff, ExerciseKind, GuidedSession, GuidedStep, Item, ItemKind,
+    LearnerGoal, LearnerProfile, LexiconEntry, ListeningCardFront, ListeningDrillKind, Mistake,
+    MistakeSource, PlacementEngine, PlacementResult, Rating, Review, RoleplayScenario,
+    SpeakingPromptCheck, StageProfile, TtsMode, UnitExercise, UnitKeyExpression, UnitLine,
+    UnitOrigin, UnitPayload, UnitProgress, UnitSpeakingPrompt, UnitStage, UserWordState,
+    WarmupChallenge, WarmupEvalOutcome, WarmupModePreference, WordFamiliarity,
+    build_guided_session, build_warmup_challenge, check_warmup_choice, check_warmup_typing,
+    check_warmup_voice, compare_dictation, estimate_vocab_size, evaluate_speaking_response,
+    normalize_tokens, schedule, select_next_recommended_unit,
 };
 use rune::{FakeMicrophone, TextEdit};
 use uuid::Uuid;
@@ -89,7 +89,11 @@ pub fn shuffled_exercise_options(ex: &UnitExercise) -> Vec<String> {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    let mut state = if hash == 0 { 0x9e37_79b9_7f4a_7c15 } else { hash };
+    let mut state = if hash == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        hash
+    };
     for i in (1..out.len()).rev() {
         state ^= state << 13;
         state ^= state >> 7;
@@ -212,7 +216,10 @@ pub fn graded_listening_choice_options(
         }
     }
     if opts.len() < 4 {
-        for other_unit in all_units.iter().filter(|u| u.id != unit.id && u.cefr == unit.cefr) {
+        for other_unit in all_units
+            .iter()
+            .filter(|u| u.id != unit.id && u.cefr == unit.cefr)
+        {
             for other in &other_unit.payload.lines {
                 if opts.len() >= 4 {
                     break;
@@ -227,7 +234,10 @@ pub fn graded_listening_choice_options(
         }
     }
     if opts.len() < 4 {
-        for other_unit in all_units.iter().filter(|u| u.id != unit.id && u.cefr != unit.cefr) {
+        for other_unit in all_units
+            .iter()
+            .filter(|u| u.id != unit.id && u.cefr != unit.cefr)
+        {
             for other in &other_unit.payload.lines {
                 if opts.len() >= 4 {
                     break;
@@ -256,7 +266,11 @@ pub fn graded_listening_choice_options(
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    let mut rng = if hash == 0 { 0x9e37_79b9_7f4a_7c15 } else { hash };
+    let mut rng = if hash == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        hash
+    };
     let mut next_u64 = || {
         rng ^= rng << 13;
         rng ^= rng >> 7;
@@ -407,6 +421,7 @@ pub struct SettingsDraft {
     pub whisper_cpp_bin_edit: TextEdit,
     pub whisper_cpp_model_edit: TextEdit,
     pub timeout_secs_edit: TextEdit,
+    pub whisper_timeout_secs_edit: TextEdit,
     pub api_key_visible: bool,
     pub test_status: AsyncStatus<ConnectionTestResult>,
     pub ecdict_notice: Option<(bool, String)>,
@@ -437,6 +452,7 @@ impl SettingsDraft {
                     .unwrap_or_default(),
             ),
             timeout_secs_edit: TextEdit::new(cfg.timeout_secs.to_string()),
+            whisper_timeout_secs_edit: TextEdit::new(cfg.whisper_timeout_secs.to_string()),
             api_key_visible: false,
             test_status: AsyncStatus::Idle,
             ecdict_notice: None,
@@ -446,6 +462,11 @@ impl SettingsDraft {
             ecdict_download_stage: None,
         }
     }
+}
+
+fn clean_non_empty(s: &str) -> Option<String> {
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_owned())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -580,7 +601,7 @@ impl AppState {
                     let stage = self.stage_profile();
                     self.graded_listening.unit_id = self.recommended_unit().map(|u| u.id.clone());
                     self.graded_listening.drill_mode = stage.listening_drill;
-                    self.set_listening_rate(stage.default_rate as f32);
+                    self.set_listening_material_rate(stage.default_rate as f32);
                 }
             }
             PracticeTab::Wordbook => {
@@ -684,11 +705,16 @@ impl AppState {
             placement_vocab_est: vocab_est,
             onboarding_completed: true,
             tts_mode: self.profile.tts_mode,
-            tts_voice: self.profile.tts_voice.clone(),
+            local_tts_voice: self.profile.local_tts_voice.clone(),
+            openai_tts_voice: self.profile.openai_tts_voice.clone(),
+            openai_tts_model: self.profile.openai_tts_model.clone(),
             tts_rate: stage.default_rate,
             external_ecdict_path: self.profile.external_ecdict_path.clone(),
             phonetics_onboarding_done: !self.onboarding.start_with_phonetics
                 && cefr != CefrLevel::A1,
+            desired_retention: 0.9,
+            day_rollover_hour: 4,
+            listening_material_rate: stage.default_rate,
             updated_at: now_ms,
         };
         if self.onboarding.start_with_phonetics {
@@ -698,26 +724,31 @@ impl AppState {
         self.roadmap_cefr_filter = Some(cefr);
         self.graded_reader_show_translation = stage.show_translation_default;
         self.graded_listening.drill_mode = stage.listening_drill;
-        self.set_listening_rate(stage.default_rate as f32);
+        self.set_listening_material_rate(stage.default_rate as f32);
+        self.set_tts_rate(stage.default_rate as f32);
         self.save_learner_profile(profile, true);
     }
 
     pub fn save_learner_profile(&mut self, profile: LearnerProfile, go_learn: bool) {
-        self.save_learner_profile_opts(
-            profile,
-            go_learn,
-            Some("已保存学习画像".to_owned()),
-            true,
-        );
+        self.save_learner_profile_opts(profile, go_learn, Some("已保存学习画像".to_owned()), true);
     }
 
     pub fn save_learner_profile_opts(
         &mut self,
-        profile: LearnerProfile,
+        mut profile: LearnerProfile,
         go_learn: bool,
         toast: Option<String>,
         refresh: bool,
     ) {
+        // Strictly increasing per-dispatch timestamps so SQLite's `updated_at` guard and
+        // `ProfileSaved` ignore stale saves even when async writes complete out of order.
+        let ts = now_utc_ms().max(self.profile_updated_seq_ms.saturating_add(1));
+        self.profile_updated_seq_ms = ts;
+        profile.updated_at = ts;
+        // Optimistically mirror the latest dispatched profile (with its monotonic timestamp) into
+        // memory so older in-flight ProfileSaved completions and stale snapshot profiles cannot
+        // roll back newer field edits while SQLite writes are still in flight.
+        self.profile = profile.clone();
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
@@ -727,9 +758,7 @@ impl AppState {
                 let st = storage.lock().map_err(|e| e.to_string())?;
                 st.upsert_learner_profile(&profile)
                     .map_err(|e| e.to_string())?;
-                if refresh
-                    && let Some(ref wb_id) = profile.active_wordbook_id
-                {
+                if refresh && let Some(ref wb_id) = profile.active_wordbook_id {
                     let _ = st.enroll_wordbook(wb_id, profile.updated_at);
                 }
                 Ok(profile)
@@ -776,6 +805,11 @@ impl AppState {
         prof.tts_mode = mode;
         prof.updated_at = now_utc_ms();
         self.profile.tts_mode = mode;
+        if mode == TtsMode::Local
+            && let Ok(mut hybrid) = self.hybrid_audio.lock()
+        {
+            hybrid.tts_mut().set_voice(prof.local_tts_voice.clone());
+        }
         self.save_learner_profile_opts(
             prof,
             false,
@@ -784,27 +818,82 @@ impl AppState {
         );
     }
 
-    pub fn set_tts_voice_preference(&mut self, voice_id: String) {
-        if self.profile.tts_voice.as_deref() == Some(voice_id.as_str()) {
+    pub fn set_local_tts_voice_preference(&mut self, voice_id: String) {
+        let clean = voice_id.trim().to_owned();
+        let next = (!clean.is_empty()).then(|| clean.clone());
+        if self.profile.local_tts_voice == next {
             return;
         }
         let mut prof = self.profile.clone();
-        prof.tts_voice = Some(voice_id.clone());
+        prof.local_tts_voice = next.clone();
         prof.updated_at = now_utc_ms();
-        self.profile.tts_voice = Some(voice_id.clone());
+        self.profile.local_tts_voice = next;
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.tts_mut().set_voice(Some(voice_id));
+            hybrid.tts_mut().set_voice(clean_non_empty(&clean));
         }
-        self.save_learner_profile_opts(prof, false, Some("已更新默认英文音色".to_owned()), false);
+        self.save_learner_profile_opts(
+            prof,
+            false,
+            Some("已更新本地系统英文音色".to_owned()),
+            false,
+        );
+    }
+
+    pub fn set_openai_tts_voice_preference(&mut self, voice: String) {
+        let clean = voice.trim().to_owned();
+        if self.profile.openai_tts_voice == clean {
+            return;
+        }
+        let mut prof = self.profile.clone();
+        prof.openai_tts_voice = if clean.is_empty() {
+            DEFAULT_TTS_VOICE.to_owned()
+        } else {
+            clean
+        };
+        prof.updated_at = now_utc_ms();
+        self.profile.openai_tts_voice = prof.openai_tts_voice.clone();
+        self.save_learner_profile_opts(
+            prof,
+            false,
+            Some("已更新在线神经语音音色".to_owned()),
+            false,
+        );
+    }
+
+    pub fn set_openai_tts_model_preference(&mut self, model: String) {
+        let clean = model.trim().to_owned();
+        if self.profile.openai_tts_model == clean {
+            return;
+        }
+        let mut prof = self.profile.clone();
+        prof.openai_tts_model = if clean.is_empty() {
+            DEFAULT_TTS_MODEL.to_owned()
+        } else {
+            clean
+        };
+        prof.updated_at = now_utc_ms();
+        self.profile.openai_tts_model = prof.openai_tts_model.clone();
+        self.save_learner_profile_opts(
+            prof,
+            false,
+            Some("已更新在线神经语音模型".to_owned()),
+            false,
+        );
+    }
+
+    /// Adjusts TTS speech rate only (never modifies listening material rate).
+    pub fn set_tts_rate(&mut self, rate: f32) {
+        let clamped = rate.clamp(0.5, 1.5);
+        self.profile.tts_rate = f64::from(clamped);
+        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+            hybrid.tts_mut().set_rate(f64::from(clamped));
+        }
     }
 
     pub fn commit_tts_rate_preference(&mut self, rate: f32) {
         let rounded = (rate.clamp(0.5, 1.5) * 100.0).round() / 100.0;
-        self.set_listening_rate(rounded);
+        self.set_tts_rate(rounded);
         let rounded_f64 = f64::from(rounded);
-        if (self.profile.tts_rate - rounded_f64).abs() < 1e-4 {
-            return;
-        }
         let mut prof = self.profile.clone();
         prof.tts_rate = rounded_f64;
         prof.updated_at = now_utc_ms();
@@ -822,11 +911,14 @@ impl AppState {
         let mut updated = self.profile.clone();
         updated.cefr_level = cefr;
         updated.tts_rate = stage.default_rate;
+        updated.listening_material_rate = stage.default_rate;
+        self.profile.listening_material_rate = stage.default_rate;
         updated.updated_at = now_utc_ms();
         self.roadmap_cefr_filter = Some(cefr);
         self.graded_reader_show_translation = stage.show_translation_default;
         self.graded_listening.drill_mode = stage.listening_drill;
-        self.set_listening_rate(stage.default_rate as f32);
+        self.set_listening_material_rate(stage.default_rate as f32);
+        self.set_tts_rate(stage.default_rate as f32);
         self.save_learner_profile(updated, false);
     }
 
@@ -840,23 +932,63 @@ impl AppState {
         self.speak_english_opt(text, Some(line_idx));
     }
 
+    pub(crate) fn openai_tts_voice_key(&self) -> String {
+        let v = self.profile.openai_tts_voice.trim();
+        if v.is_empty() {
+            DEFAULT_TTS_VOICE.to_owned()
+        } else {
+            v.to_owned()
+        }
+    }
+
+    pub(crate) fn openai_tts_model_key(&self) -> String {
+        let m = self.profile.openai_tts_model.trim();
+        if m.is_empty() {
+            DEFAULT_TTS_MODEL.to_owned()
+        } else {
+            m.to_owned()
+        }
+    }
+
+    /// Single neutral-speed cache path for OpenAI-compatible neural TTS.
+    ///
+    /// Both online playback and the shadowing reference player resolve cached files here so
+    /// a cached MP3 is always synthesized at `speed = 1.0` and sped up only by the local player.
+    pub(crate) fn openai_tts_cached_path(&self, text: &str) -> PathBuf {
+        let mode_tag = format!("openai:{}", self.openai_tts_model_key());
+        let key = tts_cache_key(&mode_tag, &self.openai_tts_voice_key(), 1.0, text);
+        tts_cache_path(&self.paths.tts_cache_dir, &key)
+    }
+
     fn speak_english_opt(&mut self, text: &str, line_idx: Option<usize>) {
+        self.speak_english_opt_with_rate(text, line_idx, None);
+    }
+
+    /// Speaks English TTS at an explicit temporary rate without mutating profile `tts_rate` or material rate.
+    pub fn speak_english_at_rate(&mut self, text: &str, rate: f64) {
+        self.speak_english_opt_with_rate(text, None, Some(rate));
+    }
+
+    fn speak_english_opt_with_rate(
+        &mut self,
+        text: &str,
+        line_idx: Option<usize>,
+        rate_override: Option<f64>,
+    ) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
         }
-        let rate = f64::from(self.listening_rate).clamp(0.5, 1.5);
-        let mode = self.profile.tts_mode;
-        let voice = self.profile.tts_voice.clone();
+        let rate = rate_override
+            .unwrap_or(self.profile.tts_rate)
+            .clamp(0.5, 1.5);
 
-        match mode {
+        match self.profile.tts_mode {
             TtsMode::Local => {
                 self.speak_local_now(trimmed, rate, line_idx);
             }
             TtsMode::OpenAi => {
-                let voice_key = voice.as_deref().unwrap_or(DEFAULT_TTS_VOICE);
-                let key = tts_cache_key("openai", voice_key, rate, trimmed);
-                let cache_path = tts_cache_path(&self.paths.tts_cache_dir, &key);
+                let cache_path = self.openai_tts_cached_path(trimmed);
                 if cache_path.is_file() {
                     if let Ok(mut hybrid) = self.hybrid_audio.lock() {
                         hybrid.set_rate(rate);
@@ -882,19 +1014,25 @@ impl AppState {
                 let tx = self.event_tx.clone();
                 let waker = self.waker.clone();
                 let text_owned = trimmed.to_owned();
-                let voice_owned = voice.clone();
+                let voice_owned = self.openai_tts_voice_key();
+                let model_owned = self.openai_tts_model_key();
                 let cache_dir = self.paths.tts_cache_dir.clone();
                 self.runtime.spawn(async move {
+                    // Synthesize at neutral speed = 1.0 so cached MP3 works at every playback rate;
+                    // local AudioController applies `rate` exactly once on playback.
                     let res = ai
                         .synthesize_speech_openai(
                             &text_owned,
-                            voice_owned.as_deref(),
-                            Some(DEFAULT_TTS_MODEL),
-                            rate,
+                            Some(&voice_owned),
+                            Some(&model_owned),
+                            1.0,
                         )
                         .await;
                     match res {
                         Ok(bytes) => {
+                            if let Some(parent) = cache_path.parent() {
+                                let _ = tokio::fs::create_dir_all(parent).await;
+                            }
                             let write_res = tokio::fs::create_dir_all(&cache_dir).await;
                             let write_ok = if write_res.is_ok() {
                                 tokio::fs::write(&cache_path, &bytes).await.is_ok()
@@ -928,65 +1066,13 @@ impl AppState {
                     }
                 });
             }
-            TtsMode::Edge => {
-                let voice_key = voice.as_deref().unwrap_or("en-US-AriaNeural");
-                let key = tts_cache_key("edge", voice_key, rate, trimmed);
-                let cache_path = tts_cache_path(&self.paths.tts_cache_dir, &key);
-                if cache_path.is_file() {
-                    if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-                        hybrid.set_rate(rate);
-                        let _ = hybrid.play_text_or_cache_with_line(
-                            trimmed,
-                            Some(&cache_path),
-                            line_idx,
-                        );
-                        self.tts_state.active_line_idx = line_idx;
-                        self.listening_is_playing = true;
-                    }
-                    return;
-                }
-                let ai = Arc::clone(&self.ai);
-                let tx = self.event_tx.clone();
-                let waker = self.waker.clone();
-                let text_owned = trimmed.to_owned();
-                let voice_owned = voice.clone();
-                self.runtime.spawn(async move {
-                    match ai
-                        .synthesize_speech_edge(&text_owned, voice_owned.as_deref(), rate)
-                        .await
-                    {
-                        Ok(bytes) => {
-                            if let Some(parent) = cache_path.parent() {
-                                let _ = tokio::fs::create_dir_all(parent).await;
-                            }
-                            if tokio::fs::write(&cache_path, &bytes).await.is_ok() {
-                                let _ = tx.send(AppEvent::TtsAudioCached {
-                                    path: cache_path,
-                                    text: text_owned,
-                                    line_idx,
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx.send(AppEvent::TtsFallbackLocal {
-                                text: text_owned,
-                                reason: format!("Edge 语音不可用（{e}），已自动回退本地语音"),
-                                line_idx,
-                            });
-                        }
-                    }
-                    if let Some(w) = waker {
-                        w();
-                    }
-                });
-            }
         }
     }
 
     pub fn speak_local_now(&mut self, text: &str, rate: f64, line_idx: Option<usize>) {
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             hybrid.set_rate(rate);
-            if let Some(v) = &self.profile.tts_voice {
+            if let Some(v) = &self.profile.local_tts_voice {
                 hybrid.tts_mut().set_voice(Some(v.clone()));
             }
             match hybrid.play_text_or_cache_with_line(text, None, line_idx) {
@@ -1016,10 +1102,10 @@ impl AppState {
         if lines.is_empty() {
             return;
         }
-        let rate = f64::from(self.listening_rate).clamp(0.5, 1.5);
+        let rate = self.profile.tts_rate.clamp(0.5, 1.5);
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             hybrid.set_rate(rate);
-            if let Some(v) = &self.profile.tts_voice {
+            if let Some(v) = &self.profile.local_tts_voice {
                 hybrid.tts_mut().set_voice(Some(v.clone()));
             }
             match hybrid.tts_mut().enqueue_lines(lines) {
@@ -1063,11 +1149,11 @@ impl AppState {
             return;
         };
         let stage = StageProfile::for_level(unit.cefr);
-        let session =
-            build_guided_session(&self.plan, Some(&unit), unit.cefr, 8, now_utc_ms());
+        let session = build_guided_session(&self.plan, Some(&unit), unit.cefr, 8, now_utc_ms());
         let warmup_queue = session.warmup_cards.clone();
 
-        self.set_listening_rate(stage.default_rate as f32);
+        self.set_listening_material_rate(stage.default_rate as f32);
+        self.set_tts_rate(stage.default_rate as f32);
         self.stop_all_audio();
         let started_ms = now_utc_ms();
         self.guided = Some(GuidedSessionState {
@@ -1115,7 +1201,8 @@ impl AppState {
 
     pub fn guided_next_step(&mut self) {
         self.stop_warmup_recording_if_active();
-        let mut save_args: Option<(String, UnitStage, Option<i32>, i32, Option<i64>)> = None;
+        type ProgressSaveArgs = (String, UnitStage, Option<i32>, i32, Option<i64>);
+        let mut save_args: Option<ProgressSaveArgs> = None;
         if let Some(gs) = self.guided.as_mut() {
             gs.lookup_popover = None;
             if gs.session.advance() {
@@ -1129,11 +1216,7 @@ impl AppState {
                         .filter_map(|&i| gs.unit.payload.exercises.get(i))
                         .filter(|ex| gs.exercise_results.get(&ex.id).is_some_and(|r| r.passed))
                         .count();
-                    let score = if total == 0 {
-                        100
-                    } else {
-                        ((correct * 100) / total) as i32
-                    };
+                    let score = english_core::percent_ratio(correct, total, 100) as i32;
                     gs.final_score = Some(score);
                     let passed_mastery = total == 0 || score >= 60;
                     if passed_mastery {
@@ -1245,11 +1328,13 @@ impl AppState {
             return;
         };
         if response.is_empty() {
-            self.messages.warning("请先录入语音或输入英文回答后再请求 AI 点评");
+            self.messages
+                .warning("请先录入语音或输入英文回答后再请求 AI 点评");
             return;
         }
         if !self.ai.has_api_key() {
-            self.messages.warning("尚未配置 AI API Key，请先使用离线关键词检查");
+            self.messages
+                .warning("尚未配置 AI API Key，请先使用离线关键词检查");
             return;
         }
         if let Some(gs) = self.guided.as_mut() {
@@ -1284,7 +1369,10 @@ impl AppState {
                 .lock()
                 .map_err(|e| e.to_string())
                 .and_then(|mut hybrid| {
-                    hybrid.audio_mut().stop_recording().map_err(|e| e.to_string())
+                    hybrid
+                        .audio_mut()
+                        .stop_recording()
+                        .map_err(|e| e.to_string())
                 });
             self.speaking_is_recording = false;
             self.speaking_recording_elapsed_ms = 0;
@@ -1301,15 +1389,27 @@ impl AppState {
                         }
                     }
                     if asr_ok && let Some(unit_id) = unit_id {
+                        let (asr_seq, asr_flag) = self.asr_guided.begin();
                         let ai = Arc::clone(&self.ai);
                         let tx = self.event_tx.clone();
                         let waker = self.waker.clone();
                         self.runtime.spawn(async move {
-                            match ai.transcribe(&path).await {
-                                Ok(transcript) => {
+                            match ai
+                                .transcribe_with_cancel(&path, Some(Arc::clone(&asr_flag)))
+                                .await
+                            {
+                                Ok(transcript)
+                                    if !asr_flag.load(std::sync::atomic::Ordering::SeqCst) =>
+                                {
                                     let _ = tx.send(AppEvent::GuidedSpeakingTranscribed {
                                         unit_id,
                                         transcript,
+                                    });
+                                }
+                                Ok(_) | Err(english_ai::AiError::Cancelled) => {
+                                    let _ = tx.send(AppEvent::AsrCancelled {
+                                        scope: ErrorScope::Guided,
+                                        seq: asr_seq,
                                     });
                                 }
                                 Err(err) => {
@@ -1329,7 +1429,8 @@ impl AppState {
                             "录音完成，可回放自测或手动填写后点击「离线检查表达 / AI 表达点评」（当前接口不支持远端 Whisper）",
                         );
                     } else {
-                        self.messages.success("已录制完成，可回放或写下要点进行离线检查");
+                        self.messages
+                            .success("已录制完成，可回放或写下要点进行离线检查");
                     }
                 }
                 Err(err) => {
@@ -1469,7 +1570,12 @@ impl AppState {
             .guided
             .as_ref()
             .and_then(|g| g.warmup_challenge.as_ref())
-            .map(|c| (c.meta.listening_front.clone(), c.meta.english_target.clone()))
+            .map(|c| {
+                (
+                    c.meta.listening_front.clone(),
+                    c.meta.english_target.clone(),
+                )
+            })
         else {
             return;
         };
@@ -1482,7 +1588,7 @@ impl AppState {
             {
                 let audio = hybrid.audio_mut();
                 if audio.load_audio(&path).is_ok() {
-                    audio.set_rate(f64::from(self.listening_rate));
+                    audio.set_rate(f64::from(self.listening_material_rate));
                     audio.play_segment(front.start_ms, front.end_ms, false);
                     self.listening_is_playing = true;
                     return;
@@ -1499,11 +1605,7 @@ impl AppState {
         if gs.warmup_attempt.is_some() {
             return;
         }
-        let Some(choice) = gs
-            .warmup_challenge
-            .as_ref()
-            .and_then(|c| c.choice.as_ref())
-        else {
+        let Some(choice) = gs.warmup_challenge.as_ref().and_then(|c| c.choice.as_ref()) else {
             return;
         };
         if option_idx >= choice.options.len() {
@@ -1608,7 +1710,10 @@ impl AppState {
     pub fn guided_warmup_stop_recording(&mut self) -> Result<PathBuf, String> {
         let path = {
             let mut hybrid = self.hybrid_audio.lock().map_err(|e| e.to_string())?;
-            hybrid.audio_mut().stop_recording().map_err(|e| e.to_string())?
+            hybrid
+                .audio_mut()
+                .stop_recording()
+                .map_err(|e| e.to_string())?
         };
         self.speaking_is_recording = false;
         self.speaking_recording_elapsed_ms = 0;
@@ -1623,8 +1728,7 @@ impl AppState {
         if let Some(gs) = self.guided.as_mut() {
             gs.warmup_voice_audio_path = Some(path.clone());
             if asr_ok && card_id.is_some() {
-                gs.warmup_voice_status =
-                    AsyncStatus::Loading("正在识别你的英文发音...".to_owned());
+                gs.warmup_voice_status = AsyncStatus::Loading("正在识别你的英文发音...".to_owned());
             } else {
                 gs.warmup_voice_status = AsyncStatus::Idle;
                 gs.warmup_attempt = Some(WarmupEvalOutcome::VoiceSelfCheck);
@@ -1633,17 +1737,27 @@ impl AppState {
         }
 
         if asr_ok && let Some(card_id) = card_id {
+            let (asr_seq, asr_flag) = self.asr_guided.begin();
             let ai = Arc::clone(&self.ai);
             let tx = self.event_tx.clone();
             let waker = self.waker.clone();
             let path_for_task = path.clone();
             self.runtime.spawn(async move {
-                match ai.transcribe(&path_for_task).await {
-                    Ok(transcript) => {
+                match ai
+                    .transcribe_with_cancel(&path_for_task, Some(Arc::clone(&asr_flag)))
+                    .await
+                {
+                    Ok(transcript) if !asr_flag.load(std::sync::atomic::Ordering::SeqCst) => {
                         let _ = tx.send(AppEvent::WarmupVoiceTranscribed {
                             card_id,
                             audio_path: path_for_task,
                             transcript,
+                        });
+                    }
+                    Ok(_) | Err(english_ai::AiError::Cancelled) => {
+                        let _ = tx.send(AppEvent::AsrCancelled {
+                            scope: ErrorScope::Guided,
+                            seq: asr_seq,
                         });
                     }
                     Err(err) => {
@@ -1737,7 +1851,12 @@ impl AppState {
             return;
         };
         let now_ms = now_utc_ms();
-        let outcome = match schedule(&card, rating, now_ms, DEFAULT_DESIRED_RETENTION) {
+        let outcome = match schedule(
+            &card,
+            rating,
+            now_ms,
+            self.profile.effective_desired_retention(),
+        ) {
             Ok(out) => out,
             Err(e) => {
                 self.messages.error(e.to_string());
@@ -2062,7 +2181,13 @@ impl AppState {
 
         self.runtime.spawn(async move {
             match ai
-                .generate_custom_unit(&trimmed, cefr.as_str(), &goal, &known_words, &recent_mistakes)
+                .generate_custom_unit(
+                    &trimmed,
+                    cefr.as_str(),
+                    &goal,
+                    &known_words,
+                    &recent_mistakes,
+                )
                 .await
             {
                 Ok(generated) => {
@@ -2351,30 +2476,29 @@ impl AppState {
                             now_ms,
                         )
                         .map_err(|e| e.to_string())?;
-                    let (resolved_meaning, resolved_example) = if meaning.trim().is_empty()
-                        || meaning.trim() == "待补充释义"
-                    {
-                        let entry = st.lookup_lexicon(&clean).ok().flatten();
-                        let m = entry
-                            .as_ref()
-                            .and_then(|e| {
-                                let zh = e.zh_meaning.trim();
-                                if !zh.is_empty() {
-                                    Some(zh.to_owned())
-                                } else {
-                                    e.en_brief
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(ToOwned::to_owned)
-                                }
-                            })
-                            .unwrap_or_else(|| "待补充释义".to_owned());
-                        let ex = example.or_else(|| entry.and_then(|e| e.example_en));
-                        (m, ex)
-                    } else {
-                        (meaning.trim().to_owned(), example)
-                    };
+                    let (resolved_meaning, resolved_example) =
+                        if meaning.trim().is_empty() || meaning.trim() == "待补充释义" {
+                            let entry = st.lookup_lexicon(&clean).ok().flatten();
+                            let m = entry
+                                .as_ref()
+                                .and_then(|e| {
+                                    let zh = e.zh_meaning.trim();
+                                    if !zh.is_empty() {
+                                        Some(zh.to_owned())
+                                    } else {
+                                        e.en_brief
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToOwned::to_owned)
+                                    }
+                                })
+                                .unwrap_or_else(|| "待补充释义".to_owned());
+                            let ex = example.or_else(|| entry.and_then(|e| e.example_en));
+                            (m, ex)
+                        } else {
+                            (meaning.trim().to_owned(), example)
+                        };
                     let (_item, _card, created) = st
                         .ensure_word_card(
                             &clean,
@@ -2697,11 +2821,8 @@ impl AppState {
         let Some(line) = unit.payload.lines.get(line_idx).cloned() else {
             return;
         };
-        let target = resolve_graded_listening_target(
-            self.graded_listening.drill_mode,
-            &line.text,
-            &attempt,
-        );
+        let target =
+            resolve_graded_listening_target(self.graded_listening.drill_mode, &line.text, &attempt);
         self.graded_listening
             .last_attempt_by_line
             .insert(line_idx, (attempt.clone(), target.clone()));
@@ -3101,13 +3222,23 @@ impl AppState {
 
     pub fn transcribe_and_send_roleplay_audio(&mut self, audio_path: PathBuf) {
         self.roleplay.reply_status = AsyncStatus::Loading("正在转写口语录音...".to_owned());
+        let (asr_seq, asr_flag) = self.asr_roleplay.begin();
         let ai = Arc::clone(&self.ai);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
         self.runtime.spawn(async move {
-            match ai.transcribe(&audio_path).await {
-                Ok(transcript) => {
+            match ai
+                .transcribe_with_cancel(&audio_path, Some(Arc::clone(&asr_flag)))
+                .await
+            {
+                Ok(transcript) if !asr_flag.load(std::sync::atomic::Ordering::SeqCst) => {
                     let _ = tx.send(AppEvent::RoleplayTranscribed { transcript });
+                }
+                Ok(_) | Err(english_ai::AiError::Cancelled) => {
+                    let _ = tx.send(AppEvent::AsrCancelled {
+                        scope: ErrorScope::Roleplay,
+                        seq: asr_seq,
+                    });
                 }
                 Err(err) => {
                     let _ = tx.send(AppEvent::Error {
@@ -3154,9 +3285,8 @@ impl AppState {
                         .find_item_by_text(ItemKind::Sentence, text)
                         .map_err(|e| e.to_string())?;
                     if let Some(item) = existing {
-                        let existing_cards = st
-                            .list_cards_by_item(item.id)
-                            .map_err(|e| e.to_string())?;
+                        let existing_cards =
+                            st.list_cards_by_item(item.id).map_err(|e| e.to_string())?;
                         if let Some(c) = existing_cards.into_iter().next() {
                             cards.push(c);
                             continue;
@@ -3220,6 +3350,49 @@ impl AppState {
         });
     }
 
+    pub fn set_desired_retention_preference(&mut self, value: f64) {
+        let clamped = if value.is_finite() {
+            value.clamp(0.5, 0.99)
+        } else {
+            english_core::DEFAULT_DESIRED_RETENTION
+        };
+        if (self.profile.desired_retention - clamped).abs() < f64::EPSILON {
+            return;
+        }
+        self.profile.desired_retention = clamped;
+        let mut updated = self.profile.clone();
+        updated.desired_retention = clamped;
+        self.save_learner_profile_opts(
+            updated,
+            false,
+            Some(format!(
+                "FSRS 期望记忆保持率已设为 {:.0}%（越高复习越密集）",
+                clamped * 100.0
+            )),
+            false,
+        );
+    }
+
+    pub fn set_day_rollover_hour_preference(&mut self, hour: i32) {
+        let h = hour.clamp(0, 23);
+        if self.profile.day_rollover_hour == h {
+            return;
+        }
+        self.profile.day_rollover_hour = h;
+        let mut updated = self.profile.clone();
+        updated.day_rollover_hour = h;
+        self.save_learner_profile_opts(
+            updated,
+            false,
+            Some(if h == 0 {
+                "学习日切日时间已设为 00:00（本地午夜）".to_owned()
+            } else {
+                format!("学习日切日时间已设为 {h:02}:00（此前学习计入前一天）")
+            }),
+            true,
+        );
+    }
+
     pub fn set_daily_goals(&mut self, daily_minutes: i32, daily_new_words: i32) {
         let mins = daily_minutes.clamp(5, 120);
         let words = daily_new_words.clamp(5, 100);
@@ -3239,9 +3412,7 @@ impl AppState {
             Some(format!("已更新每日目标：{mins} 分钟 / {words} 词")),
             false,
         );
-        if words_changed
-            && let Some(wb_id) = self.profile.active_wordbook_id.clone()
-        {
+        if words_changed && let Some(wb_id) = self.profile.active_wordbook_id.clone() {
             self.load_wordbook_batch(wb_id, words as usize);
         }
     }

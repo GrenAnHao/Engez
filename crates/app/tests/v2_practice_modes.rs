@@ -6,8 +6,7 @@ use english_ai::AiConfig;
 use english_app::paths::AppPaths;
 use english_app::state::SegmentPracticeStatus;
 use english_app::state_v2::{
-    graded_listening_choice_options, graded_listening_cloze_mask,
-    resolve_graded_listening_target,
+    graded_listening_choice_options, graded_listening_cloze_mask, resolve_graded_listening_target,
 };
 use english_app::views::build_shell;
 use english_app::{AppState, LibraryTab, NavRoute, PracticeTab};
@@ -96,7 +95,9 @@ fn wordbook_graded_reader_listening_and_library_flows() {
     state.speaking_seed_attempted = true;
 
     let fake = FakeSpeech::new();
-    fake.set_voices(vec![SpeechVoice::new("en-us", "Aria", "en-US").is_default(true)]);
+    fake.set_voices(vec![
+        SpeechVoice::new("en-us", "Aria", "en-US").is_default(true),
+    ]);
     state.set_tts_engine(TtsEngine::with_speech(Speech::fake(&fake)));
 
     state.refresh_all();
@@ -165,7 +166,12 @@ fn wordbook_graded_reader_listening_and_library_flows() {
     });
     let pop = state.reader_lookup_popover.as_ref().unwrap();
     assert_eq!(pop.entry.as_ref().unwrap().lemma, "study");
-    state.mark_word_familiarity("study".to_owned(), Some("studies".to_owned()), WordFamiliarity::Learning, true);
+    state.mark_word_familiarity(
+        "study".to_owned(),
+        Some("studies".to_owned()),
+        WordFamiliarity::Learning,
+        true,
+    );
     wait_until(&mut state, "study marked Learning", |st| {
         st.word_states
             .get("study")
@@ -399,15 +405,14 @@ fn roleplay_supports_mocked_ai_multiturn_and_offline_no_key_mode() {
 fn graded_listening_choice_shuffle_cloze_dual_match_tts_fallback_and_auto_meaning() {
     let dir = tempdir().unwrap();
     let paths = AppPaths::from_root(dir.path().to_path_buf());
-    let mut state = AppState::new_with_paths(
-        paths,
-        AiConfig::default(),
-        Rc::new(antd_rune::NoopHost),
-    );
+    let mut state =
+        AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
     state.speaking_seed_attempted = true;
 
     let fake = FakeSpeech::new();
-    fake.set_voices(vec![SpeechVoice::new("en-us", "Aria", "en-US").is_default(true)]);
+    fake.set_voices(vec![
+        SpeechVoice::new("en-us", "Aria", "en-US").is_default(true),
+    ]);
     state.set_tts_engine(TtsEngine::with_speech(Speech::fake(&fake)));
 
     state.refresh_all();
@@ -428,7 +433,10 @@ fn graded_listening_choice_shuffle_cloze_dual_match_tts_fallback_and_auto_meanin
             non_zero_hits += 1;
         }
     }
-    assert!(non_zero_hits > 0, "correct answer must not stay fixed at index 0");
+    assert!(
+        non_zero_hits > 0,
+        "correct answer must not stay fixed at index 0"
+    );
 
     // 2. Cloze accepts either missing word OR full sentence, flags typo, supports override.
     let line_text = unit.payload.lines[1].text.clone();
@@ -523,7 +531,9 @@ fn graded_listening_choice_shuffle_cloze_dual_match_tts_fallback_and_auto_meanin
     state.current_review = Some(listen_card);
     state.play_review_listening_card().unwrap();
     assert!(
-        fake.spoken().iter().any(|s| s.text.contains("Please speak slowly")),
+        fake.spoken()
+            .iter()
+            .any(|s| s.text.contains("Please speak slowly")),
         "expected TTS fallback for empty audio_path, got {:?}",
         fake.spoken()
     );
@@ -531,7 +541,12 @@ fn graded_listening_choice_shuffle_cloze_dual_match_tts_fallback_and_auto_meanin
     let _ = build_shell(&state, &ui);
 
     // 4. add_word_to_review with empty meaning auto-fills Chinese meaning from 29k lexicon.
-    state.add_word_to_review("algorithm".to_owned(), String::new(), None, Some("library".to_owned()));
+    state.add_word_to_review(
+        "algorithm".to_owned(),
+        String::new(),
+        None,
+        Some("library".to_owned()),
+    );
     wait_until(&mut state, "algorithm card created", |st| {
         st.storage
             .lock()
@@ -560,11 +575,8 @@ fn wordbook_quiz_first_choice_spelling_browse_and_shortcuts() {
 
     let dir = tempdir().unwrap();
     let paths = AppPaths::from_root(dir.path().to_path_buf());
-    let mut state = AppState::new_with_paths(
-        paths,
-        AiConfig::default(),
-        Rc::new(antd_rune::NoopHost),
-    );
+    let mut state =
+        AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
     state.speaking_seed_attempted = true;
     state.refresh_all();
     wait_for_events(&mut state, 1);
@@ -626,11 +638,8 @@ fn reader_popover_detects_phrase_collocations_and_guided_speaking_switches_promp
 
     let dir = tempdir().unwrap();
     let paths = AppPaths::from_root(dir.path().to_path_buf());
-    let mut state = AppState::new_with_paths(
-        paths,
-        AiConfig::default(),
-        Rc::new(antd_rune::NoopHost),
-    );
+    let mut state =
+        AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
     state.speaking_seed_attempted = true;
     state.refresh_all();
     wait_for_events(&mut state, 1);
@@ -656,7 +665,10 @@ fn reader_popover_detects_phrase_collocations_and_guided_speaking_switches_promp
         "card",
         &cafe.payload.key_vocab,
     );
-    assert!(hits.iter().any(|p| p.phrase == "pay by card" && p.from_unit));
+    assert!(
+        hits.iter()
+            .any(|p| p.phrase == "pay by card" && p.from_unit)
+    );
 
     let theme = state.theme();
     let ui = UiCtx::new(
@@ -670,15 +682,22 @@ fn reader_popover_detects_phrase_collocations_and_guided_speaking_switches_promp
 
     // 2. Guided speaking switches between prompt 0 and prompt 1 cleanly.
     state.start_guided_session(&cafe.id);
-    while state
-        .guided
-        .as_ref()
-        .and_then(|g| g.session.current_step())
+    while state.guided.as_ref().and_then(|g| g.session.current_step())
         != Some(&GuidedStep::UnitSpeaking)
     {
         state.guided_next_step();
     }
-    assert!(state.guided.as_ref().unwrap().unit.payload.speaking_prompts.len() >= 2);
+    assert!(
+        state
+            .guided
+            .as_ref()
+            .unwrap()
+            .unit
+            .payload
+            .speaking_prompts
+            .len()
+            >= 2
+    );
     state.guided.as_mut().unwrap().speaking_user_edit = rune::TextEdit::new("draft answer");
     state.guided_switch_speaking_prompt(1);
     let gs = state.guided.as_ref().unwrap();

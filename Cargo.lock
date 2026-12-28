@@ -373,10 +373,10 @@ dependencies = [
  "english-audio",
  "english-core",
  "english-storage",
- "reqwest",
  "rune",
  "rusqlite",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "toml 0.8.23",
@@ -418,9 +418,11 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "uuid",
+ "zip",
 ]
 
 [[package]]

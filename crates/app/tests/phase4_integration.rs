@@ -236,7 +236,11 @@ fn phase4_today_plan_streak_export_and_error_states() {
     assert_eq!(state.plan.speaking_prompts[0].id, pending_prompt_id);
     assert_eq!(state.stats.reviews_today, 1);
     assert_eq!(state.stats.reviews_this_week, 2);
-    assert!(state.stats.streak_days >= 2, "streak={}", state.stats.streak_days);
+    assert!(
+        state.stats.streak_days >= 2,
+        "streak={}",
+        state.stats.streak_days
+    );
     assert!(
         state.stats.speaking_duration_ms_today >= 5_500,
         "dur={}",

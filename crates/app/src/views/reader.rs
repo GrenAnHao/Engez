@@ -40,6 +40,27 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     })
                     .build(ui),
             )
+            .children(s.active_material_id.into_iter().map(|mid| {
+                antd_rune::feedback::Popconfirm::uncontrolled(
+                    format!("reader-delete-material-pop-{}", mid),
+                    "删除当前阅读材料？",
+                    Button::new("删除材料")
+                        .key(format!("reader-delete-material-btn-{}", mid))
+                        .size(ComponentSize::Small)
+                        .text_btn()
+                        .danger(true)
+                        .build(ui),
+                )
+                .description(
+                    "将删除该材料正文与关联字幕片段；已收藏的词句与复习卡片会保留（来源置空）。",
+                )
+                .ok_text("删除")
+                .cancel_text("取消")
+                .ok_danger(true)
+                .disabled(s.pending_deletions > 0)
+                .on_confirm(move |st: &mut AppState, _tx| st.request_delete_material(mid))
+                .build(ui)
+            }))
             .child(
                 Button::new(if s.reader_import_open {
                     "收起新建"
@@ -230,17 +251,19 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             .w_full()
             .gap(20.0)
             .selectable(true)
-            .on_selection_change(move |st: &mut AppState, change: &rune::SelectionChange, _| {
-                if !change.dragging()
-                    && let Some(sel) = change.selection()
-                {
-                    let picked = sel.text().trim().to_owned();
-                    if !picked.is_empty() {
-                        let ctx = extract_enclosing_sentence(&raw_owned, &picked);
-                        st.set_reader_selection(picked, ctx);
+            .on_selection_change(
+                move |st: &mut AppState, change: &rune::SelectionChange, _| {
+                    if !change.dragging()
+                        && let Some(sel) = change.selection()
+                    {
+                        let picked = sel.text().trim().to_owned();
+                        if !picked.is_empty() {
+                            let ctx = extract_enclosing_sentence(&raw_owned, &picked);
+                            st.set_reader_selection(picked, ctx);
+                        }
                     }
-                }
-            })
+                },
+            )
             .children(paragraphs.into_iter().map(|para| {
                 text(para)
                     .font(TextStyle::new(17.0, 400.0).lh(30.0))
@@ -256,46 +279,49 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     .secondary()
                     .build(ui),
             )
-            .children(sentences.into_iter().enumerate().take(24).map(|(idx, sent)| {
-                let s_clone = sent.clone();
-                let num_pill = el()
-                    .w(26.0)
-                    .h(22.0)
-                    .radius(4.0)
-                    .fill(theme.color_bg_container)
-                    .center()
-                    .child(
-                        text(format!("{:02}", idx + 1))
-                            .font(theme.font_tabular(11.0))
-                            .color(theme.color_text_tertiary),
-                    );
-                row()
-                    .key(format!("reader-sent-{idx}"))
-                    .w_full()
-                    .px(14.0)
-                    .py(10.0)
-                    .radius(8.0)
-                    .fill(theme.color_fill_quaternary)
-                    .hover_fill(theme.primary.bg)
-                    .cursor(rune::Cursor::Pointer)
-                    .center_y()
-                    .gap(12.0)
-                    .on_press(move |st: &mut AppState| {
-                        st.set_reader_selection(s_clone.clone(), s_clone.clone());
-                    })
-                    .child(num_pill)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
+            .children(
+                sentences
+                    .into_iter()
+                    .enumerate()
+                    .take(24)
+                    .map(|(idx, sent)| {
+                        let s_clone = sent.clone();
+                        let num_pill = el()
+                            .w(26.0)
+                            .h(22.0)
+                            .radius(4.0)
+                            .fill(theme.color_bg_container)
+                            .center()
                             .child(
-                                text(sent)
-                                    .font(theme.font_base())
-                                    .color(theme.color_text)
-                                    .wrap(),
-                            ),
-                    )
-            }));
+                                text(format!("{:02}", idx + 1))
+                                    .font(theme.font_tabular(11.0))
+                                    .color(theme.color_text_tertiary),
+                            );
+                        row()
+                            .key(format!("reader-sent-{idx}"))
+                            .w_full()
+                            .px(14.0)
+                            .py(10.0)
+                            .radius(8.0)
+                            .fill(theme.color_fill_quaternary)
+                            .hover_fill(theme.primary.bg)
+                            .cursor(rune::Cursor::Pointer)
+                            .center_y()
+                            .gap(12.0)
+                            .on_press(move |st: &mut AppState| {
+                                st.set_reader_selection(s_clone.clone(), s_clone.clone());
+                            })
+                            .child(num_pill)
+                            .child(
+                                col().grow(1.0).min_w(0.0).child(
+                                    text(sent)
+                                        .font(theme.font_base())
+                                        .color(theme.color_text)
+                                        .wrap(),
+                                ),
+                            )
+                    }),
+            );
 
         elevated_card_pad(
             Card::new()

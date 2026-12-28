@@ -70,6 +70,8 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
         freq_rank: Some(500),
         example_en: None,
         example_zh: None,
+        tag: None,
+        exchange: None,
     }];
     state.wordbook_study.spelling_edit = rune::TextEdit::new("recieve");
     state.wordbook_submit_spelling();
@@ -171,7 +173,14 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
         mods: Mods::default(),
     };
     assert!(state.handle_global_key(&plain_enter, &mut tx));
-    assert!(state.mistakes_ui.remediation.as_ref().unwrap().is_finished());
+    assert!(
+        state
+            .mistakes_ui
+            .remediation
+            .as_ref()
+            .unwrap()
+            .is_finished()
+    );
 
     // Render upgraded Library -> Mistakes tab + Listening cause-tag chips headlessly
     state.start_offline_mistake_remediation(None, None);
@@ -322,7 +331,11 @@ fn shadowing_state_machine_analysis_whisper_diff_and_charts() {
     let aid = state.shadowing.active_attempt_id.unwrap();
     state.apply_shadowing_transcript(aid, "I this is big".to_owned());
     match &state.shadowing.asr_status {
-        ShadowingAsrStatus::Ready { weak_phonemes, diff, .. } => {
+        ShadowingAsrStatus::Ready {
+            weak_phonemes,
+            diff,
+            ..
+        } => {
             assert!(!diff.passed);
             assert!(weak_phonemes.iter().any(|h| h.phoneme_id == "th"));
             assert!(weak_phonemes.iter().any(|h| h.phoneme_id == "iy"));
@@ -484,7 +497,10 @@ fn input_device_config_persists_and_virtual_mic_suggests_physical() {
         Some("realtek-1")
     );
     let raw = std::fs::read_to_string(&cfg).unwrap();
-    assert!(raw.contains("deepseek-chat"), "must preserve [ai] section: {raw}");
+    assert!(
+        raw.contains("deepseek-chat"),
+        "must preserve [ai] section: {raw}"
+    );
 
     english_app::paths::save_input_device_id(&cfg, None).unwrap();
     assert_eq!(english_app::paths::load_input_device_id(&cfg), None);
@@ -510,20 +526,14 @@ fn input_device_config_persists_and_virtual_mic_suggests_physical() {
             48_000,
         ),
     ];
-    assert_eq!(
-        state.effective_input_device().unwrap().id(),
-        "todesk-1"
-    );
+    assert_eq!(state.effective_input_device().unwrap().id(), "todesk-1");
     assert_eq!(
         state.suggested_physical_input_device().unwrap().id(),
         "realtek-1"
     );
 
     state.select_audio_input_device(Some("realtek-1".to_owned()));
-    assert_eq!(
-        state.effective_input_device().unwrap().id(),
-        "realtek-1"
-    );
+    assert_eq!(state.effective_input_device().unwrap().id(), "realtek-1");
     assert!(state.suggested_physical_input_device().is_none());
 
     let deadline = std::time::Instant::now() + Duration::from_secs(4);

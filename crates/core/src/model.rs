@@ -473,9 +473,12 @@ pub fn infer_card_type(selected_text: &str) -> CardType {
         return CardType::Word;
     }
     let has_whitespace = trimmed.chars().any(char::is_whitespace);
-    let has_sentence_punct = trimmed
-        .chars()
-        .any(|c| matches!(c, '.' | '!' | '?' | ';' | ':' | ',' | '。' | '！' | '？' | '；' | '：' | '，'));
+    let has_sentence_punct = trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '.' | '!' | '?' | ';' | ':' | ',' | '。' | '！' | '？' | '；' | '：' | '，'
+        )
+    });
     if has_whitespace || has_sentence_punct {
         CardType::Sentence
     } else {

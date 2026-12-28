@@ -1,32 +1,22 @@
 schema: spec-driven
 
-# Project context (optional)
-# Add only constraints that should guide OpenSpec artifacts and workflows.
-# Include constraints an agent cannot infer by reading the code.
-# Keep general project documentation and discoverable codebase facts out.
-# Example:
-#   context: |
-#     Designs and tasks must cover Windows, macOS, and Linux
-#     Write all artifacts in Spanish
+context: |
+  Engez 是 Windows 优先（当前仅发布 Windows）的 Rust 桌面英语学习软件（GUI 为 anomalyco/rune + antd-rune，固定 git rev）。
+  架构与硬约束（必须遵守）：
+  - 5 crate 工作区：english-core 与 english-storage 禁止依赖 rune 或 antd-rune；english-audio 强制 `#![forbid(unsafe_code)]`；english-app 不直接依赖 rusqlite/reqwest（通过库 crate 公开 API 访问 SQL/HTTP）。
+  - UI 线程非阻塞：视图渲染与交互回调禁止同步执行 SQLite、磁盘重 IO、子进程阻塞等待或 DSP 计算，一律经 spawn_blocking/tokio 异步任务 + AppEvent 回传刷新。
+  - 目录与凭据分离：个人数据（user/user-data.db、user/audio、user/backups）、可清理缓存（cache/tts）、可重建静态资产（assets/...）与本地凭据（config.toml）严格分离；API Key 与机器绝对路径不入库、不入备份、不入仓。
+  - Agent Notes 契约：命中行为、架构、跨文件契约、流程/工具链、测试策略、落盘/网络/配置格式的改动必须写或原地同步 `.agents/notes/`，并在提交前通过三个验证脚本。
+  - 正文语言：proposal/design/tasks 与 Agent Notes 正文可用简体中文，spec 的 Requirement/Scenario 结构保持 OpenSpec 规范标题。
 
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always state what is out of scope
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
+rules:
+  proposal:
+    - 明确列出对既有规格（openspec/specs 下真实存在的 capability 路径）的修改，不创建与既有能力重复的规格名
+  tasks:
+    - 每个任务的复选框描述里写明验证方式（测试名或 cargo 命令）
+    - 每个任务组自带该组所需的测试更新，不把测试全部堆到最后
 
-# Per-operation guidance (optional)
-# Add advisory guidance for how apply and archive work should be conducted.
-# This is separate from artifact rules above.
-# Example:
-#   operations:
-#     apply:
-#       guidance:
-#         - Keep test summaries concise
-#     archive:
-#       guidance:
-#         - Summarize the archive outcome before finishing
+operations:
+  archive:
+    guidance:
+      - 归档前必须已同步 delta 到 openspec/specs/ 且通过 openspec validate --strict 与 cargo test --workspace

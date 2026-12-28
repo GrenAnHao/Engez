@@ -57,6 +57,25 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     })
                     .build(ui),
             )
+            .children(s.listening_material_id.into_iter().map(|mid| {
+                antd_rune::feedback::Popconfirm::uncontrolled(
+                    format!("listening-delete-material-pop-{}", mid),
+                    "删除当前听力材料？",
+                    Button::new("删除材料")
+                        .key(format!("listening-delete-material-btn-{}", mid))
+                        .size(ComponentSize::Small)
+                        .text_btn()
+                        .danger(true)
+                        .build(ui),
+                )
+                .description("将删除该材料与字幕片段；已收藏的词句与复习卡会保留。仅自动回收本应用目录内无其他引用的复制音频文件，外部原文件绝不删除。")
+                .ok_text("删除")
+                .cancel_text("取消")
+                .ok_danger(true)
+                .disabled(s.pending_deletions > 0)
+                .on_confirm(move |st: &mut AppState, _tx| st.request_delete_material(mid))
+                .build(ui)
+            }))
             .child(
                 Button::new(if s.listening_import_open {
                     "收起导入"
@@ -222,17 +241,20 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     .gap(10.0)
                     .center_y()
                     .child(
-                        text(format!("语速 {:.2}×", s.listening_rate))
+                        text(format!("材料语速 {:.2}×", s.listening_material_rate))
                             .font(theme.font_tabular(13.0))
                             .color(theme.color_text_secondary),
                     )
                     .child(
-                        Slider::new("listening-rate-slider", s.listening_rate)
+                        Slider::new("listening-rate-slider", s.listening_material_rate)
                             .min(0.5)
                             .max(1.5)
                             .step(0.05)
                             .width(170.0)
-                            .on_change::<AppState>(|st, v, _| st.set_listening_rate(v))
+                            .on_change::<AppState>(|st, v, _| st.set_listening_material_rate(v))
+                            .on_change_complete::<AppState>(|st, v, _| {
+                                st.commit_listening_material_rate_preference(v)
+                            })
                             .build(ui),
                     ),
             );
@@ -433,22 +455,19 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                     .w_full()
                                     .gap(10.0)
                                     .center_y()
-                                    .child(
-                                        el().grow(1.0).min_w(0.0).child(wavy_error_input(
-                                            ui,
-                                            "listening-dictation-input",
-                                            &s.listening_dictation_edit,
-                                            "输入你听到的英文句子",
-                                            &current_error_ranges,
-                                            is_passed,
-                                            |st: &mut AppState| &mut st.listening_dictation_edit,
-                                            move |st: &mut AppState, _| {
-                                                let attempt =
-                                                    st.listening_dictation_edit.text.clone();
-                                                st.submit_listening_dictation(seg_id, attempt);
-                                            },
-                                        )),
-                                    )
+                                    .child(el().grow(1.0).min_w(0.0).child(wavy_error_input(
+                                        ui,
+                                        "listening-dictation-input",
+                                        &s.listening_dictation_edit,
+                                        "输入你听到的英文句子",
+                                        &current_error_ranges,
+                                        is_passed,
+                                        |st: &mut AppState| &mut st.listening_dictation_edit,
+                                        move |st: &mut AppState, _| {
+                                            let attempt = st.listening_dictation_edit.text.clone();
+                                            st.submit_listening_dictation(seg_id, attempt);
+                                        },
+                                    )))
                                     .child(
                                         Button::new("提交比对")
                                             .key("listening-dictation-submit")

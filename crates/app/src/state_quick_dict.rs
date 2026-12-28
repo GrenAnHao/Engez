@@ -224,11 +224,14 @@ impl AppState {
                 .as_ref()
                 .map(|e| e.lemma.clone())
                 .unwrap_or_else(|| query_lower.clone());
-            self.resolved_lemmas.insert(query_lower.clone(), resolved_key);
+            self.resolved_lemmas
+                .insert(query_lower.clone(), resolved_key);
             self.quick_dict
                 .recent_queries
                 .retain(|q| !q.eq_ignore_ascii_case(&result.query));
-            self.quick_dict.recent_queries.insert(0, result.query.clone());
+            self.quick_dict
+                .recent_queries
+                .insert(0, result.query.clone());
             self.quick_dict.recent_queries.truncate(MAX_RECENT_QUERIES);
         }
         self.quick_dict.result = Some(result);
@@ -236,12 +239,6 @@ impl AppState {
 
     pub fn quick_dict_send_to_shadowing(&mut self, text: String, translation: Option<String>) {
         self.close_quick_dict(None);
-        self.open_shadowing_with_target(
-            ShadowingSourceKind::Custom,
-            text,
-            translation,
-            None,
-            None,
-        );
+        self.open_shadowing_with_target(ShadowingSourceKind::Custom, text, translation, None, None);
     }
 }

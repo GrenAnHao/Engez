@@ -37,14 +37,3 @@ pub fn tts_cache_key(mode: &str, voice: &str, rate: f64, text: &str) -> String {
 pub fn tts_cache_path(cache_dir: &Path, key: &str) -> PathBuf {
     cache_dir.join(format!("{key}.mp3"))
 }
-
-#[cfg(feature = "edge-tts")]
-pub async fn synthesize_edge_placeholder(
-    _text: &str,
-    _voice: Option<&str>,
-    _rate: f64,
-) -> crate::error::Result<Vec<u8>> {
-    Err(crate::error::AiError::FeatureDisabled(
-        "edge-tts online bridge is not configured; switch to local or openai TTS".to_owned(),
-    ))
-}

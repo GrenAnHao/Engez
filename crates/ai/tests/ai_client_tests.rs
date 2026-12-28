@@ -14,9 +14,7 @@ struct MockReply {
     delay: Duration,
 }
 
-async fn spawn_mock_server(
-    reply: MockReply,
-) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+async fn spawn_mock_server(reply: MockReply) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let captured = Arc::new(Mutex::new(Vec::new()));
@@ -158,8 +156,12 @@ async fn split_sentence_correct_speaking_and_translate_segment() {
         .unwrap();
     assert_eq!(fb.issues.len(), 1);
     assert_eq!(fb.issues[0].error_type, "grammar");
-    let req_body = &captured.lock().unwrap()[0].1;
-    assert!(req_body.to_ascii_lowercase().contains("do not perform phoneme-level"));
+    let req_body = captured.lock().unwrap()[0].1.clone();
+    assert!(
+        req_body
+            .to_ascii_lowercase()
+            .contains("do not perform phoneme-level")
+    );
 
     let (base, _) = spawn_mock_server(chat_ok(r#"{"translation":"早上好。"}"#)).await;
     let tr = test_client(base, "sk-test", 5)
@@ -231,11 +233,12 @@ async fn transcribe_supports_multipart_api_missing_file_and_local_whisper_cli() 
         .await
         .unwrap();
     assert_eq!(text, "hello from whisper api");
-    let reqs = captured.lock().unwrap();
-    assert!(reqs[0].0.contains("/audio/transcriptions"));
-    assert!(reqs[0].0.contains("multipart/form-data"));
-    assert!(reqs[0].0.contains("Bearer sk-test"));
-    drop(reqs);
+    {
+        let reqs = captured.lock().unwrap();
+        assert!(reqs[0].0.contains("/audio/transcriptions"));
+        assert!(reqs[0].0.contains("multipart/form-data"));
+        assert!(reqs[0].0.contains("Bearer sk-test"));
+    }
 
     // Local whisper.cpp CLI success and failure.
     let (ok_bin, fail_bin) = make_mock_whisper_scripts(dir.path());
@@ -279,4 +282,200 @@ fn make_mock_whisper_scripts(dir: &std::path::Path) -> (PathBuf, PathBuf) {
     std::fs::write(&fail, "#!/bin/sh\necho 'bad model' >&2\nexit 2\n").unwrap();
     std::fs::set_permissions(&fail, std::fs::Permissions::from_mode(0o755)).unwrap();
     (ok, fail)
+}
+
+fn write_mock_whisper(
+    dir: &std::path::Path,
+    name: &str,
+    unix_body: &str,
+    win_body: &str,
+) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let _ = unix_body;
+        let p = dir.join(format!("{name}.cmd"));
+        std::fs::write(&p, format!("@echo off\r\n{win_body}\r\n")).unwrap();
+        p
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = win_body;
+        let p = dir.join(format!("{name}.sh"));
+        std::fs::write(&p, format!("#!/bin/sh\n{unix_body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+}
+
+#[tokio::test]
+async fn local_whisper_timeout_kills_child_despite_longer_http_timeout() {
+    let dir = tempdir().unwrap();
+    let audio = dir.path().join("a.wav");
+    std::fs::write(&audio, b"RIFFfakewav").unwrap();
+    let bin = write_mock_whisper(
+        dir.path(),
+        "hang_on_timeout",
+        "exec sleep 30",
+        "ping -n 30 127.0.0.1 >nul",
+    );
+    let client = AiClient::from_config(AiConfig {
+        base_url: "http://127.0.0.1:9".to_owned(),
+        whisper_cpp_bin: Some(bin),
+        timeout_secs: 30,        // HTTP timeout is 30s...
+        whisper_timeout_secs: 1, // ...but local whisper budget is 1s and must win.
+        ..AiConfig::default()
+    })
+    .unwrap();
+
+    let start = std::time::Instant::now();
+    let err = tokio::time::timeout(Duration::from_secs(5), client.transcribe(&audio))
+        .await
+        .expect("local whisper timeout must fire long before the 30s sleep")
+        .unwrap_err();
+    assert!(
+        matches!(err, AiError::Timeout { timeout_secs: 1 }),
+        "unexpected err: {err}"
+    );
+    assert!(err.is_retryable());
+    assert!(start.elapsed() < Duration::from_secs(4));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn local_whisper_cancel_flag_kills_and_reaps_child_and_pre_cancel_short_circuits() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempdir().unwrap();
+    let audio = dir.path().join("a.wav");
+    std::fs::write(&audio, b"RIFFfakewav").unwrap();
+    let pid_file = dir.path().join("child.pid");
+    let bin = write_mock_whisper(
+        dir.path(),
+        "hang_on_cancel",
+        &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
+        "unused on linux",
+    );
+    let client = AiClient::from_config(AiConfig {
+        base_url: "http://127.0.0.1:9".to_owned(),
+        whisper_cpp_bin: Some(bin),
+        whisper_timeout_secs: 30,
+        ..AiConfig::default()
+    })
+    .unwrap();
+
+    let client = Arc::new(client);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let client_bg = Arc::clone(&client);
+    let audio_bg = audio.clone();
+    let flag_bg = Arc::clone(&cancel);
+    let handle = tokio::spawn(async move {
+        client_bg
+            .transcribe_with_cancel(&audio_bg, Some(flag_bg))
+            .await
+    });
+
+    // Wait until the child process has written its PID.
+    let mut pid_str = String::new();
+    for _ in 0..50 {
+        if let Ok(s) = std::fs::read_to_string(&pid_file)
+            && !s.trim().is_empty()
+        {
+            pid_str = s.trim().to_owned();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pid: u32 = pid_str.parse().expect("child wrote pid file");
+    assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+
+    let t0 = std::time::Instant::now();
+    cancel.store(true, Ordering::SeqCst);
+    let res = tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("cancel returns promptly")
+        .unwrap();
+    let err = res.unwrap_err();
+    assert!(matches!(err, AiError::Cancelled));
+    assert!(!err.is_retryable());
+    assert!(t0.elapsed() < Duration::from_millis(1500));
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "child pid {pid} was killed and reaped (no zombie /proc entry)"
+    );
+
+    // Pre-set cancel flag short-circuits without spawning anything.
+    cancel.store(true, Ordering::SeqCst);
+    let err2 = client
+        .transcribe_with_cancel(&audio, Some(cancel))
+        .await
+        .unwrap_err();
+    assert!(matches!(err2, AiError::Cancelled));
+}
+
+#[tokio::test]
+async fn local_whisper_large_stderr_does_not_deadlock_pipes() {
+    let dir = tempdir().unwrap();
+    let audio = dir.path().join("a.wav");
+    std::fs::write(&audio, b"RIFFfakewav").unwrap();
+    let bin = write_mock_whisper(
+        dir.path(),
+        "verbose_stderr",
+        "awk 'BEGIN { for (i=0; i<4000; i++) printf \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\\n\" }' 1>&2\necho 'clean words'",
+        "powershell -NoProfile -Command \"[Console]::Error.Write(('e' * 200000))\"\necho clean words",
+    );
+    let client = AiClient::from_config(AiConfig {
+        base_url: "http://127.0.0.1:9".to_owned(),
+        whisper_cpp_bin: Some(bin),
+        whisper_timeout_secs: 10,
+        ..AiConfig::default()
+    })
+    .unwrap();
+    let text = tokio::time::timeout(Duration::from_secs(6), client.transcribe(&audio))
+        .await
+        .expect("verbose stderr must not deadlock stdout/pipe")
+        .unwrap();
+    assert_eq!(text, "clean words");
+}
+
+#[tokio::test]
+async fn remote_whisper_cancel_aborts_pending_http_request() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            drop(socket);
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let audio = dir.path().join("a.wav");
+    std::fs::write(&audio, b"RIFFfakewav").unwrap();
+    let client = AiClient::from_config(AiConfig {
+        base_url: format!("http://{addr}/v1"),
+        api_key: "sk-test".to_owned(),
+        timeout_secs: 30,
+        ..AiConfig::default()
+    })
+    .unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag_bg = Arc::clone(&cancel);
+    let audio_bg = audio.clone();
+    let handle = tokio::spawn(async move {
+        client
+            .transcribe_with_cancel(&audio_bg, Some(flag_bg))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    cancel.store(true, Ordering::SeqCst);
+    let res = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("remote cancel returns in <2s instead of waiting for 30s timeout")
+        .unwrap();
+    assert!(matches!(res.unwrap_err(), AiError::Cancelled));
+    server.abort();
 }

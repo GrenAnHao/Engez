@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod config;
+pub mod download;
 pub mod error;
 pub mod tts;
 pub mod types;
@@ -9,9 +10,11 @@ pub mod types;
 pub use client::AiClient;
 pub use config::{
     AiConfig, AiConfigSources, ConfigValueSource, DEFAULT_BASE_URL, DEFAULT_CHAT_PATH,
-    DEFAULT_MODEL, DEFAULT_TIMEOUT_SECS, DEFAULT_WHISPER_MODEL, PROVIDER_PRESETS, ProviderPreset,
+    DEFAULT_MODEL, DEFAULT_TIMEOUT_SECS, DEFAULT_WHISPER_MODEL, DEFAULT_WHISPER_TIMEOUT_SECS,
+    PROVIDER_PRESETS, ProviderPreset, patch_whisper_paths_in_config,
     provider_supports_remote_audio, resolve_api_root, resolve_chat_url,
 };
+pub use download::{DownloadOutcome, DownloadRequest, download_to_file_with_progress};
 pub use error::{AiError, Result};
 pub use tts::{DEFAULT_TTS_MODEL, DEFAULT_TTS_VOICE, tts_cache_key, tts_cache_path};
 pub use types::{

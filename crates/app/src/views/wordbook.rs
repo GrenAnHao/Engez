@@ -5,8 +5,7 @@ use rune::{Cursor, El, TextStyle, col, el, row, text};
 
 use crate::state::AppState;
 use crate::views::common::{
-    elevated_card, elevated_card_pad, page, render_wavy_diff_panel, soft_shadow,
-    wavy_error_input,
+    elevated_card, elevated_card_pad, page, render_wavy_diff_panel, soft_shadow, wavy_error_input,
 };
 use crate::views::word_lookup::cefr_tag_color;
 use crate::wordbook_study::WordbookQuizMode;
@@ -144,8 +143,10 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                         .key("wb-load-next-batch")
                                         .size(ComponentSize::Small)
                                         .on_press(|st: &mut AppState| {
-                                            if let Some(id) = st.profile.active_wordbook_id.clone() {
-                                                let limit = st.profile.daily_new_words.max(1) as usize;
+                                            if let Some(id) = st.profile.active_wordbook_id.clone()
+                                            {
+                                                let limit =
+                                                    st.profile.daily_new_words.max(1) as usize;
                                                 st.load_wordbook_batch(id, limit);
                                             }
                                         })
@@ -199,12 +200,15 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 row()
                     .gap(8.0)
                     .center_y()
-                    .children(word.cefr.map(|c| {
-                        Tag::new(c.as_str()).color(cefr_tag_color(c)).build(ui)
-                    }))
-                    .children(word.pos.as_deref().map(|pos| {
-                        Tag::new(pos).color(TagColor::Default).build(ui)
-                    }))
+                    .children(
+                        word.cefr
+                            .map(|c| Tag::new(c.as_str()).color(cefr_tag_color(c)).build(ui)),
+                    )
+                    .children(
+                        word.pos
+                            .as_deref()
+                            .map(|pos| Tag::new(pos).color(TagColor::Default).build(ui)),
+                    )
                     .children(word.freq_rank.map(|r| {
                         text(format!("词频 #{r}"))
                             .font(theme.font_sm())
@@ -212,17 +216,13 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     })),
             )
             .child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(mode_switcher)
-                    .child(
-                        Button::new("朗读发音")
-                            .key("wb-speak-btn")
-                            .icon(&icons::PLAY_CIRCLE)
-                            .on_press(move |st: &mut AppState| st.speak_english(&speak_w))
-                            .build(ui),
-                    ),
+                row().gap(8.0).center_y().child(mode_switcher).child(
+                    Button::new("朗读发音")
+                        .key("wb-speak-btn")
+                        .icon(&icons::PLAY_CIRCLE)
+                        .on_press(move |st: &mut AppState| st.speak_english(&speak_w))
+                        .build(ui),
+                ),
             );
 
         let prompt_section = if study.mode == WordbookQuizMode::Spelling && !is_revealed {
@@ -340,18 +340,16 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                             .w_full()
                             .gap(10.0)
                             .center_y()
-                            .child(
-                                el().grow(1.0).min_w(0.0).child(wavy_error_input(
-                                    ui,
-                                    format!("wb-spell-input-{}", word.lemma),
-                                    &study.spelling_edit,
-                                    "输入对应的英文单词，回车核对...",
-                                    &live_ranges,
-                                    false,
-                                    |st: &mut AppState| &mut st.wordbook_study.spelling_edit,
-                                    |st: &mut AppState, _| st.wordbook_submit_spelling(),
-                                )),
-                            )
+                            .child(el().grow(1.0).min_w(0.0).child(wavy_error_input(
+                                ui,
+                                format!("wb-spell-input-{}", word.lemma),
+                                &study.spelling_edit,
+                                "输入对应的英文单词，回车核对...",
+                                &live_ranges,
+                                false,
+                                |st: &mut AppState| &mut st.wordbook_study.spelling_edit,
+                                |st: &mut AppState, _| st.wordbook_submit_spelling(),
+                            )))
                             .child(
                                 Button::new("核对拼写")
                                     .key("wb-spell-submit")
@@ -430,21 +428,22 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 known_btn = known_btn.primary();
             }
 
-            let mut review_btn = Button::new(if !prefer_known && study.mode != WordbookQuizMode::Browse {
-                "加入复习（推荐）"
-            } else {
-                "加入复习（FSRS）"
-            })
-            .key("wb-add-review")
-            .size(ComponentSize::Large)
-            .on_press(move |st: &mut AppState| {
-                st.add_word_to_review(
-                    review_w.clone(),
-                    review_m.clone(),
-                    review_ex.clone(),
-                    Some("wordbook".to_owned()),
-                );
-            });
+            let mut review_btn =
+                Button::new(if !prefer_known && study.mode != WordbookQuizMode::Browse {
+                    "加入复习（推荐）"
+                } else {
+                    "加入复习（FSRS）"
+                })
+                .key("wb-add-review")
+                .size(ComponentSize::Large)
+                .on_press(move |st: &mut AppState| {
+                    st.add_word_to_review(
+                        review_w.clone(),
+                        review_m.clone(),
+                        review_ex.clone(),
+                        Some("wordbook".to_owned()),
+                    );
+                });
             if !prefer_known {
                 review_btn = review_btn.primary();
             }
@@ -596,7 +595,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         ui,
         Some("专项练 · 分级词汇（先测后学）".to_owned()),
         "背词书",
-        Some("6 本基于 ECDICT 扩充至 1,000–2,500 词的分级词书，先测再记、一键入库 FSRS".to_owned()),
+        Some("9 本内置词书（6 本分级主题 + 3 本四六级/考研考试词书），扩充至 1,000–2,500 词，先测再记、一键入库 FSRS".to_owned()),
         None,
         content,
     )

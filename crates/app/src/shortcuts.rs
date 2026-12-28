@@ -62,11 +62,7 @@ impl AppState {
         if self.current_review.is_none() {
             return false;
         }
-        let drill_kind = self
-            .review_recall
-            .challenge
-            .as_ref()
-            .map(|c| c.drill_kind);
+        let drill_kind = self.review_recall.challenge.as_ref().map(|c| c.drill_kind);
         let evaluated = self.review_answer_shown;
 
         match key {
@@ -81,7 +77,11 @@ impl AppState {
                 self.review_choose_option(idx);
                 true
             }
-            Key::Text(t) if !evaluated && drill_kind == Some(WarmupDrillKind::Typing) && t.eq_ignore_ascii_case("h") => {
+            Key::Text(t)
+                if !evaluated
+                    && drill_kind == Some(WarmupDrillKind::Typing)
+                    && t.eq_ignore_ascii_case("h") =>
+            {
                 self.review_request_hint();
                 true
             }
@@ -231,12 +231,7 @@ impl AppState {
                     true
                 }
                 "3" => {
-                    self.mark_word_familiarity(
-                        word.lemma,
-                        None,
-                        WordFamiliarity::Ignored,
-                        false,
-                    );
+                    self.mark_word_familiarity(word.lemma, None, WordFamiliarity::Ignored, false);
                     true
                 }
                 _ => false,
@@ -290,7 +285,8 @@ impl AppState {
                 let Some(idx) = parse_choice_key(t) else {
                     return false;
                 };
-                let opts = graded_listening_choice_options(&unit, active_idx, &self.curriculum_units);
+                let opts =
+                    graded_listening_choice_options(&unit, active_idx, &self.curriculum_units);
                 let Some(picked) = opts.get(idx).cloned() else {
                     return false;
                 };
@@ -405,9 +401,7 @@ impl AppState {
         };
         let has_feedback = self.mistakes_ui.remediation_last_feedback.is_some();
         match key {
-            Key::Text(t)
-                if !has_feedback && current.drill_kind == RemediationDrillKind::Choice =>
-            {
+            Key::Text(t) if !has_feedback && current.drill_kind == RemediationDrillKind::Choice => {
                 let Some(idx) = parse_choice_key(t) else {
                     return false;
                 };

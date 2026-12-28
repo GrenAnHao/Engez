@@ -116,7 +116,10 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     });
 
     let rec_label = if s.speaking_is_recording {
-        format!("停止录音 ({})", format_mm_ss(s.speaking_recording_elapsed_ms))
+        format!(
+            "停止录音 ({})",
+            format_mm_ss(s.speaking_recording_elapsed_ms)
+        )
     } else {
         "开始录音".to_owned()
     };
@@ -185,8 +188,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     .gap(6.0)
                     .child(Text::new("转写文本").secondary().build(ui))
                     .child(
-                        el()
-                            .w_full()
+                        el().w_full()
                             .radius(10.0)
                             .fill(theme.color_fill_quaternary)
                             .px(18.0)
@@ -274,9 +276,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                 Button::new("回放上次录音")
                                     .key("speaking-replay-btn")
                                     .size(ComponentSize::Large)
-                                    .on_press(|st: &mut AppState| {
-                                        st.play_last_speaking_recording()
-                                    })
+                                    .on_press(|st: &mut AppState| st.play_last_speaking_recording())
                                     .build(ui)
                             },
                         ),

@@ -1,7 +1,7 @@
 use antd_rune::icons;
 use antd_rune::prelude::*;
 use english_core::{
-    CefrLevel, UnitOrigin, UnitStage, compute_daily_goal_progress, goal_tag_label_zh,
+    CefrLevel, UnitOrigin, UnitStage, compute_daily_goal_progress_with_boundary, goal_tag_label_zh,
 };
 use rune::{El, TextStyle, col, el, row, text};
 
@@ -20,7 +20,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let unresolved_count = s.mistakes.iter().filter(|m| !m.resolved).count();
     let unit_progress_vec: Vec<_> = s.unit_progress.values().cloned().collect();
     let word_states_vec: Vec<_> = s.word_states.values().cloned().collect();
-    let goal = compute_daily_goal_progress(
+    let goal = compute_daily_goal_progress_with_boundary(
         now_utc_ms(),
         &s.profile,
         &s.reviews,
@@ -28,6 +28,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         &s.shadowing_attempts,
         &unit_progress_vec,
         &word_states_vec,
+        s.current_day_boundary(),
     );
 
     let show_phonetics_kickstart = !s.profile.phonetics_onboarding_done
@@ -51,7 +52,11 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                 row()
                                     .gap(8.0)
                                     .center_y()
-                                    .child(Tag::new("零基础发音入门").color(TagColor::Processing).build(ui))
+                                    .child(
+                                        Tag::new("零基础发音入门")
+                                            .color(TagColor::Processing)
+                                            .build(ui),
+                                    )
                                     .child(
                                         text(format!("已掌握 {mastered} / 48 音标"))
                                             .font(theme.font_sm())
@@ -265,18 +270,14 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 .key("learn-daily-goal-card")
                 .title("今日学习目标")
                 .extra(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(status_tag)
-                        .child(
-                            Button::new("调整目标")
-                                .key("learn-goal-settings-btn")
-                                .size(ComponentSize::Small)
-                                .text_btn()
-                                .on_press(|st: &mut AppState| st.open_growth(GrowthTab::Settings))
-                                .build(ui),
-                        ),
+                    row().gap(8.0).center_y().child(status_tag).child(
+                        Button::new("调整目标")
+                            .key("learn-goal-settings-btn")
+                            .size(ComponentSize::Small)
+                            .text_btn()
+                            .on_press(|st: &mut AppState| st.open_growth(GrowthTab::Settings))
+                            .build(ui),
+                    ),
                 )
                 .child(
                     col()
@@ -475,12 +476,18 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                                 .color(cefr_tag_color(unit.cefr))
                                                 .build(ui),
                                         )
-                                        .children((unit.origin == UnitOrigin::AiGenerated).then(|| {
-                                            Tag::new("AI 定制")
-                                                .color(TagColor::Custom(hex(0xC41D7F)))
-                                                .build(ui)
-                                        }))
-                                        .child(Tag::new(stage.label_zh()).color(status_color).build(ui)),
+                                        .children((unit.origin == UnitOrigin::AiGenerated).then(
+                                            || {
+                                                Tag::new("AI 定制")
+                                                    .color(TagColor::Custom(hex(0xC41D7F)))
+                                                    .build(ui)
+                                            },
+                                        ))
+                                        .child(
+                                            Tag::new(stage.label_zh())
+                                                .color(status_color)
+                                                .build(ui),
+                                        ),
                                 )
                                 .child(
                                     text(format!("#{} · {} 分钟", idx + 1, unit.est_minutes))

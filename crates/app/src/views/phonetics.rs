@@ -178,30 +178,31 @@ fn render_chart_view(s: &AppState, ui: &UiCtx) -> El {
                         .build(ui),
                 )
                 .child(
-                    el()
-                        .key("ph-cn-priority-label")
+                    el().key("ph-cn-priority-label")
                         .cursor(Cursor::Pointer)
                         .on_press(|st: &mut AppState| {
                             st.phonetics.cn_priority_only = !st.phonetics.cn_priority_only;
                         })
-                        .child(
-                            text("高亮中国学习者高频难点")
-                                .font(theme.font_sm())
-                                .color(if cn_active {
-                                    theme.warning.text
-                                } else {
-                                    theme.color_text
-                                }),
-                        ),
+                        .child(text("高亮中国学习者高频难点").font(theme.font_sm()).color(
+                            if cn_active {
+                                theme.warning.text
+                            } else {
+                                theme.color_text
+                            },
+                        )),
                 )
                 .child(
-                    Tag::new(if cn_active { "已开启" } else { "点击开启" })
-                        .color(if cn_active {
-                            TagColor::Warning
-                        } else {
-                            TagColor::Default
-                        })
-                        .build(ui),
+                    Tag::new(if cn_active {
+                        "已开启"
+                    } else {
+                        "点击开启"
+                    })
+                    .color(if cn_active {
+                        TagColor::Warning
+                    } else {
+                        TagColor::Default
+                    })
+                    .build(ui),
                 ),
         );
 
@@ -228,7 +229,13 @@ fn render_chart_view(s: &AppState, ui: &UiCtx) -> El {
                         .justify_between()
                         .center_y()
                         .gap(12.0)
-                        .child(row().gap(10.0).center_y().child(category_switch).child(priority_toggle))
+                        .child(
+                            row()
+                                .gap(10.0)
+                                .center_y()
+                                .child(category_switch)
+                                .child(priority_toggle),
+                        )
                         .child(legend),
                 )
                 .child(chart_content),
@@ -240,7 +247,10 @@ fn render_chart_view(s: &AppState, ui: &UiCtx) -> El {
     let right_card = if let Some(entry) = selected {
         render_phoneme_detail_card(s, ui, entry)
     } else {
-        Empty::new().simple(true).description("未加载到音标目录").build(ui)
+        Empty::new()
+            .simple(true)
+            .description("未加载到音标目录")
+            .build(ui)
     };
 
     Row::new()
@@ -273,7 +283,10 @@ fn render_vowel_panel(s: &AppState, ui: &UiCtx, catalog: &[PhonemeEntry]) -> El 
     } else {
         PhonemeCategory::Monophthong
     };
-    let vowels: Vec<&PhonemeEntry> = catalog.iter().filter(|p| p.category == target_cat).collect();
+    let vowels: Vec<&PhonemeEntry> = catalog
+        .iter()
+        .filter(|p| p.category == target_cat)
+        .collect();
     let all_diphthongs: Vec<PhonemeEntry> = catalog
         .iter()
         .filter(|p| p.category == PhonemeCategory::Diphthong)
@@ -311,28 +324,46 @@ fn render_vowel_panel(s: &AppState, ui: &UiCtx, catalog: &[PhonemeEntry]) -> El 
         .h(VOWEL_TRAP_H)
         .child(backdrop)
         .child(
-            el().absolute(66.0, 8.0)
-                .child(text("前元音 Front").font(theme.font_sm()).color(theme.color_text_tertiary)),
+            el().absolute(66.0, 8.0).child(
+                text("前元音 Front")
+                    .font(theme.font_sm())
+                    .color(theme.color_text_tertiary),
+            ),
         )
         .child(
-            el().absolute(256.0, 8.0)
-                .child(text("央").font(theme.font_sm()).color(theme.color_text_tertiary)),
+            el().absolute(256.0, 8.0).child(
+                text("央")
+                    .font(theme.font_sm())
+                    .color(theme.color_text_tertiary),
+            ),
         )
         .child(
-            el().absolute(420.0, 8.0)
-                .child(text("后元音 Back").font(theme.font_sm()).color(theme.color_text_tertiary)),
+            el().absolute(420.0, 8.0).child(
+                text("后元音 Back")
+                    .font(theme.font_sm())
+                    .color(theme.color_text_tertiary),
+            ),
         )
         .child(
-            el().absolute(10.0, 30.0)
-                .child(text("高").font(theme.font_sm()).color(theme.color_text_tertiary)),
+            el().absolute(10.0, 30.0).child(
+                text("高")
+                    .font(theme.font_sm())
+                    .color(theme.color_text_tertiary),
+            ),
         )
         .child(
-            el().absolute(10.0, 128.0)
-                .child(text("中").font(theme.font_sm()).color(theme.color_text_tertiary)),
+            el().absolute(10.0, 128.0).child(
+                text("中")
+                    .font(theme.font_sm())
+                    .color(theme.color_text_tertiary),
+            ),
         )
         .child(
-            el().absolute(10.0, 226.0)
-                .child(text("低").font(theme.font_sm()).color(theme.color_text_tertiary)),
+            el().absolute(10.0, 226.0).child(
+                text("低")
+                    .font(theme.font_sm())
+                    .color(theme.color_text_tertiary),
+            ),
         );
 
     for v in &vowels {
@@ -350,7 +381,9 @@ fn render_vowel_panel(s: &AppState, ui: &UiCtx, catalog: &[PhonemeEntry]) -> El 
     }
 
     // Secondary clean grid below the trapezoid for guaranteed zero-overlap scanning & quick tap.
-    let grid_tiles = vowels.iter().map(|v| phoneme_tile(s, ui, v, 78.0, 42.0, "vgrid"));
+    let grid_tiles = vowels
+        .iter()
+        .map(|v| phoneme_tile(s, ui, v, 78.0, 42.0, "vgrid"));
     let grid_row = Flex::new()
         .wrap(true)
         .gap(FlexGap::Px(8.0))
@@ -382,9 +415,13 @@ fn render_vowel_panel(s: &AppState, ui: &UiCtx, catalog: &[PhonemeEntry]) -> El 
             col()
                 .gap(8.0)
                 .child(
-                    text(if is_diph { "双元音快速选择" } else { "单元音快速选择" })
-                        .font(theme.font_sm())
-                        .color(theme.color_text_secondary),
+                    text(if is_diph {
+                        "双元音快速选择"
+                    } else {
+                        "单元音快速选择"
+                    })
+                    .font(theme.font_sm())
+                    .color(theme.color_text_secondary),
                 )
                 .child(grid_row),
         )
@@ -397,21 +434,19 @@ fn render_consonant_matrix(s: &AppState, ui: &UiCtx, catalog: &[PhonemeEntry]) -
 
     let mut header_row = row().w_full().gap(4.0).center_y();
     header_row = header_row.child(
-        el().w(68.0)
-            .shrink_by(0.0)
-            .child(text("方式 \\ 部位").font(theme.font_sm()).color(theme.color_text_tertiary)),
+        el().w(68.0).shrink_by(0.0).child(
+            text("方式 \\ 部位")
+                .font(theme.font_sm())
+                .color(theme.color_text_tertiary),
+        ),
     );
     for place in places {
         header_row = header_row.child(
-            el().grow(1.0)
-                .min_w(0.0)
-                .center()
-                .py(4.0)
-                .child(
-                    text(place.label_zh())
-                        .font(TextStyle::new(12.0, 600.0).lh(16.0))
-                        .color(theme.color_text_secondary),
-                ),
+            el().grow(1.0).min_w(0.0).center().py(4.0).child(
+                text(place.label_zh())
+                    .font(TextStyle::new(12.0, 600.0).lh(16.0))
+                    .color(theme.color_text_secondary),
+            ),
         );
     }
 
@@ -419,13 +454,11 @@ fn render_consonant_matrix(s: &AppState, ui: &UiCtx, catalog: &[PhonemeEntry]) -
     for manner in manners {
         let mut r = row().w_full().gap(4.0).center_y();
         r = r.child(
-            el().w(68.0)
-                .shrink_by(0.0)
-                .child(
-                    text(manner.label_zh())
-                        .font(TextStyle::new(12.0, 600.0).lh(16.0))
-                        .color(theme.color_text_secondary),
-                ),
+            el().w(68.0).shrink_by(0.0).child(
+                text(manner.label_zh())
+                    .font(TextStyle::new(12.0, 600.0).lh(16.0))
+                    .color(theme.color_text_secondary),
+            ),
         );
         for place in places {
             let mut matching: Vec<&PhonemeEntry> = catalog
@@ -495,14 +528,7 @@ fn render_consonant_matrix(s: &AppState, ui: &UiCtx, catalog: &[PhonemeEntry]) -
         )
 }
 
-fn phoneme_tile(
-    s: &AppState,
-    ui: &UiCtx,
-    entry: &PhonemeEntry,
-    w: f32,
-    h: f32,
-    scope: &str,
-) -> El {
+fn phoneme_tile(s: &AppState, ui: &UiCtx, entry: &PhonemeEntry, w: f32, h: f32, scope: &str) -> El {
     let theme = ui.theme();
     let selected = s.phonetics.selected_phoneme_id == entry.id;
     let status = s.phonetics.status_of(&entry.id);
@@ -530,8 +556,16 @@ fn phoneme_tile(
         theme.color_text
     };
     let dot_color = match status {
-        PhonemeMasteryStatus::Mastered => Some(if selected { rune::Color::WHITE } else { theme.success.base }),
-        PhonemeMasteryStatus::Learning => Some(if selected { rune::Color::WHITE } else { theme.primary.base }),
+        PhonemeMasteryStatus::Mastered => Some(if selected {
+            rune::Color::WHITE
+        } else {
+            theme.success.base
+        }),
+        PhonemeMasteryStatus::Learning => Some(if selected {
+            rune::Color::WHITE
+        } else {
+            theme.primary.base
+        }),
         PhonemeMasteryStatus::Unseen if entry.cn_priority && !selected => Some(theme.warning.base),
         PhonemeMasteryStatus::Unseen => None,
     };
@@ -553,7 +587,19 @@ fn phoneme_tile(
         .on_press(move |st: &mut AppState| st.select_and_play_phoneme(&pid))
         .child(
             text(label)
-                .font(TextStyle::new(if w <= 30.0 { 12.0 } else if w <= 48.0 { 13.0 } else { 15.0 }, 600.0).lh(16.0))
+                .font(
+                    TextStyle::new(
+                        if w <= 30.0 {
+                            12.0
+                        } else if w <= 48.0 {
+                            13.0
+                        } else {
+                            15.0
+                        },
+                        600.0,
+                    )
+                    .lh(16.0),
+                )
                 .color(fg),
         )
         .children(dot_color.map(|dc| {
@@ -698,30 +744,38 @@ fn render_phoneme_detail_card(s: &AppState, ui: &UiCtx, entry: &PhonemeEntry) ->
                                 })),
                         )
                         .child(
-                            Tag::new(if entry.voiced { "声带振动 (浊)" } else { "声带不振 (清)" })
-                                .color(if entry.voiced {
-                                    TagColor::Error
-                                } else {
-                                    TagColor::Default
-                                })
-                                .build(ui),
+                            Tag::new(if entry.voiced {
+                                "声带振动 (浊)"
+                            } else {
+                                "声带不振 (清)"
+                            })
+                            .color(if entry.voiced {
+                                TagColor::Error
+                            } else {
+                                TagColor::Default
+                            })
+                            .build(ui),
                         ),
                 )
                 .child(
                     row()
                         .gap(6.0)
                         .center_y()
-                        .child(Tag::new(entry.category.label_zh()).color(TagColor::Processing).build(ui))
+                        .child(
+                            Tag::new(entry.category.label_zh())
+                                .color(TagColor::Processing)
+                                .build(ui),
+                        )
                         .child(
                             Tag::new(entry.articulation.lip_shape.label_zh())
                                 .color(TagColor::Default)
                                 .build(ui),
                         )
-                        .children(entry.cn_priority.then(|| {
-                            Tag::new("中文高频难点")
-                                .color(TagColor::Warning)
-                                .build(ui)
-                        })),
+                        .children(
+                            entry.cn_priority.then(|| {
+                                Tag::new("中文高频难点").color(TagColor::Warning).build(ui)
+                            }),
+                        ),
                 )
                 .child(
                     row()
@@ -739,7 +793,12 @@ fn render_phoneme_detail_card(s: &AppState, ui: &UiCtx, entry: &PhonemeEntry) ->
                         )
                         .children(pair_btn),
                 )
-                .child(row().w_full().center().child(vocal_tract_diagram(entry, false, ui)))
+                .child(
+                    row()
+                        .w_full()
+                        .center()
+                        .child(vocal_tract_diagram(entry, false, ui)),
+                )
                 .child(
                     el().w_full()
                         .min_w(0.0)
@@ -962,7 +1021,12 @@ fn render_custom_pair_picker(s: &AppState, ui: &UiCtx) -> El {
     let opts: Vec<SelectOption> = s
         .phoneme_catalog()
         .iter()
-        .map(|p| SelectOption::new(p.id.clone(), format!("{} ({})", p.ipa_us, p.category.label_zh())))
+        .map(|p| {
+            SelectOption::new(
+                p.id.clone(),
+                format!("{} ({})", p.ipa_us, p.category.label_zh()),
+            )
+        })
         .collect();
 
     let sel_a = Select::new("ph-custom-a", opts.clone())
@@ -988,10 +1052,22 @@ fn render_custom_pair_picker(s: &AppState, ui: &UiCtx) -> El {
                 .w_full()
                 .gap(14.0)
                 .center_y()
-                .child(text("音素 A：").font(theme.font_strong()).color(theme.color_text))
+                .child(
+                    text("音素 A：")
+                        .font(theme.font_strong())
+                        .color(theme.color_text),
+                )
                 .child(el().w(200.0).child(sel_a))
-                .child(text("vs").font(theme.font_strong()).color(theme.color_text_secondary))
-                .child(text("音素 B：").font(theme.font_strong()).color(theme.color_text))
+                .child(
+                    text("vs")
+                        .font(theme.font_strong())
+                        .color(theme.color_text_secondary),
+                )
+                .child(
+                    text("音素 B：")
+                        .font(theme.font_strong())
+                        .color(theme.color_text),
+                )
                 .child(el().w(200.0).child(sel_b))
                 .child(
                     Button::new("生成最小对立对")
@@ -1021,8 +1097,14 @@ fn render_weak_confusion_summary(s: &AppState, ui: &UiCtx) -> El {
         .map(|c| {
             let pa = c.phoneme_a.clone();
             let pb = c.phoneme_b.clone();
-            let ia = s.find_phoneme(&pa).map(|p| p.ipa_us.as_str()).unwrap_or(&pa);
-            let ib = s.find_phoneme(&pb).map(|p| p.ipa_us.as_str()).unwrap_or(&pb);
+            let ia = s
+                .find_phoneme(&pa)
+                .map(|p| p.ipa_us.as_str())
+                .unwrap_or(&pa);
+            let ib = s
+                .find_phoneme(&pb)
+                .map(|p| p.ipa_us.as_str())
+                .unwrap_or(&pb);
             row()
                 .w_full()
                 .justify_between()
@@ -1032,7 +1114,11 @@ fn render_weak_confusion_summary(s: &AppState, ui: &UiCtx) -> El {
                     row()
                         .gap(8.0)
                         .center_y()
-                        .child(Tag::new(format!("{ia} ↔ {ib}")).color(TagColor::Error).build(ui))
+                        .child(
+                            Tag::new(format!("{ia} ↔ {ib}"))
+                                .color(TagColor::Error)
+                                .build(ui),
+                        )
                         .child(
                             text(format!(
                                 "错 {} 次 / 共 {} 次 · 正确率 {}% · 连对 {}",
@@ -1049,9 +1135,7 @@ fn render_weak_confusion_summary(s: &AppState, ui: &UiCtx) -> El {
                     Button::new("专项强化")
                         .key(format!("ph-conf-btn-{}", c.pair_key))
                         .size(ComponentSize::Small)
-                        .on_press(move |st: &mut AppState| {
-                            st.start_custom_minimal_pairs(&pa, &pb)
-                        })
+                        .on_press(move |st: &mut AppState| st.start_custom_minimal_pairs(&pa, &pb))
                         .build(ui),
                 )
         })
@@ -1065,7 +1149,11 @@ fn render_weak_confusion_summary(s: &AppState, ui: &UiCtx) -> El {
             col()
                 .w_full()
                 .gap(10.0)
-                .child(text("历史易混淆音素对").font(theme.font_strong()).color(theme.color_text))
+                .child(
+                    text("历史易混淆音素对")
+                        .font(theme.font_strong())
+                        .color(theme.color_text),
+                )
                 .children(rows),
         ),
         16.0,
@@ -1080,16 +1168,15 @@ fn render_active_minimal_pair_card(
 ) -> El {
     let theme = ui.theme();
     if sess.is_finished() {
-        let acc = if sess.answered_total == 0 {
-            0
-        } else {
-            (sess.correct_total * 100) / sess.answered_total
-        };
+        let acc = english_core::percent_ratio(sess.correct_total, sess.answered_total, 0);
         return elevated_card_pad(
             Card::new().key("ph-drill-done-card").child(
                 ResultView::new(
                     ResultStatus::Success,
-                    format!("本轮辨音完成！得分 {}/{}（{}%）", sess.correct_total, sess.answered_total, acc),
+                    format!(
+                        "本轮辨音完成！得分 {}/{}（{}%）",
+                        sess.correct_total, sess.answered_total, acc
+                    ),
                 )
                 .key("ph-drill-done")
                 .sub_title("混淆统计与音素掌握度已自动保存。")
@@ -1147,7 +1234,11 @@ fn render_active_minimal_pair_card(
             SegmentedOption::new("0.75", "0.75× 慢速"),
             SegmentedOption::new("1.0", "1.0× 常速"),
         ],
-        if s.phonetics.drill_rate < 0.9 { "0.75" } else { "1.0" },
+        if s.phonetics.drill_rate < 0.9 {
+            "0.75"
+        } else {
+            "1.0"
+        },
     )
     .on_change::<AppState>(|st, val, _| {
         st.set_phonetics_rate(if val == "0.75" { 0.75 } else { 1.0 });
@@ -1244,8 +1335,14 @@ fn render_active_minimal_pair_card(
                                     Row::new()
                                         .gutter(14.0, 14.0)
                                         .cols(vec![
-                                            Col::new(12, compact_phoneme_compare(ea, &q.pair.word_a, ui)),
-                                            Col::new(12, compact_phoneme_compare(eb, &q.pair.word_b, ui)),
+                                            Col::new(
+                                                12,
+                                                compact_phoneme_compare(ea, &q.pair.word_a, ui),
+                                            ),
+                                            Col::new(
+                                                12,
+                                                compact_phoneme_compare(eb, &q.pair.word_b, ui),
+                                            ),
                                         ])
                                         .build(ui),
                                 )
@@ -1279,7 +1376,9 @@ fn render_active_minimal_pair_card(
                                     .key("ph-replay-a")
                                     .size(ComponentSize::Small)
                                     .icon(&icons::AUDIO)
-                                    .on_press(|st: &mut AppState| st.replay_minimal_pair_word(false))
+                                    .on_press(|st: &mut AppState| {
+                                        st.replay_minimal_pair_word(false)
+                                    })
                                     .build(ui),
                             )
                             .child(
@@ -1308,7 +1407,8 @@ fn render_active_minimal_pair_card(
             )
     });
 
-    let progress_pct = ((sess.current_index() + 1) as f32 / sess.total_questions().max(1) as f32) * 100.0;
+    let progress_pct =
+        ((sess.current_index() + 1) as f32 / sess.total_questions().max(1) as f32) * 100.0;
 
     elevated_card_pad(
         Card::new().key("ph-active-drill-card").child(
@@ -1341,7 +1441,13 @@ fn render_active_minimal_pair_card(
                                         .build(ui),
                                 ),
                         )
-                        .child(row().gap(10.0).center_y().child(kind_switch).child(rate_switch)),
+                        .child(
+                            row()
+                                .gap(10.0)
+                                .center_y()
+                                .child(kind_switch)
+                                .child(rate_switch),
+                        ),
                 )
                 .child(
                     row()
@@ -1431,11 +1537,7 @@ fn compact_phoneme_compare(entry: &PhonemeEntry, sample_word: &str, ui: &UiCtx) 
 fn render_diagnostic_view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
     if let Some(ref sum) = s.phonetics.diagnostic_summary {
-        let acc = if sum.total_questions == 0 {
-            0
-        } else {
-            (sum.correct_count * 100) / sum.total_questions
-        };
+        let acc = english_core::percent_ratio(sum.correct_count, sum.total_questions, 0);
         let weak_cards: Vec<_> = sum
             .weak_pack_ids
             .iter()
@@ -1449,8 +1551,16 @@ fn render_diagnostic_view(s: &AppState, ui: &UiCtx) -> El {
                     .child(
                         col()
                             .gap(2.0)
-                            .child(text(&pk.title).font(theme.font_strong()).color(theme.color_text))
-                            .child(text(&pk.subtitle).font(theme.font_sm()).color(theme.color_text_secondary)),
+                            .child(
+                                text(&pk.title)
+                                    .font(theme.font_strong())
+                                    .color(theme.color_text),
+                            )
+                            .child(
+                                text(&pk.subtitle)
+                                    .font(theme.font_sm())
+                                    .color(theme.color_text_secondary),
+                            ),
                     )
                     .child(
                         Button::new("立即专项训练")
@@ -1491,7 +1601,11 @@ fn render_diagnostic_view(s: &AppState, ui: &UiCtx) -> El {
                         col()
                             .w_full()
                             .gap(10.0)
-                            .child(text("推荐优先训练").font(theme.font_strong()).color(theme.color_text))
+                            .child(
+                                text("推荐优先训练")
+                                    .font(theme.font_strong())
+                                    .color(theme.color_text),
+                            )
                             .children(weak_cards)
                     }))
                     .child(
@@ -1503,7 +1617,9 @@ fn render_diagnostic_view(s: &AppState, ui: &UiCtx) -> El {
                                 Button::new("再测一次")
                                     .key("ph-diag-retest")
                                     .on_press(|st: &mut AppState| {
-                                        st.start_phonetics_diagnostic(st.phonetics.diagnostic_full_mode)
+                                        st.start_phonetics_diagnostic(
+                                            st.phonetics.diagnostic_full_mode,
+                                        )
                                     })
                                     .build(ui),
                             )
@@ -1559,7 +1675,9 @@ fn render_diagnostic_view(s: &AppState, ui: &UiCtx) -> El {
                                             .color(TagColor::Processing)
                                             .build(ui),
                                     )
-                                    .child(Tag::new(&q.pack_title).color(TagColor::Default).build(ui)),
+                                    .child(
+                                        Tag::new(&q.pack_title).color(TagColor::Default).build(ui),
+                                    ),
                             )
                             .child(
                                 Progress::new((idx as f32 / total as f32) * 100.0)
@@ -1590,7 +1708,11 @@ fn render_diagnostic_view(s: &AppState, ui: &UiCtx) -> El {
                                         SegmentedOption::new("0.75", "0.75×"),
                                         SegmentedOption::new("1.0", "1.0×"),
                                     ],
-                                    if s.phonetics.drill_rate < 0.9 { "0.75" } else { "1.0" },
+                                    if s.phonetics.drill_rate < 0.9 {
+                                        "0.75"
+                                    } else {
+                                        "1.0"
+                                    },
                                 )
                                 .on_change::<AppState>(|st, val, _| {
                                     st.set_phonetics_rate(if val == "0.75" { 0.75 } else { 1.0 });
@@ -1609,21 +1731,27 @@ fn render_diagnostic_view(s: &AppState, ui: &UiCtx) -> El {
                             .cols(vec![
                                 Col::new(
                                     12,
-                                    Button::new(format!("1. {}   （{}）", q.pair.word_a, q.pair.zh_a))
-                                        .key("ph-diag-opt-0")
-                                        .size(ComponentSize::Large)
-                                        .block(true)
-                                        .on_press(|st: &mut AppState| st.submit_diagnostic_choice(0))
-                                        .build(ui),
+                                    Button::new(format!(
+                                        "1. {}   （{}）",
+                                        q.pair.word_a, q.pair.zh_a
+                                    ))
+                                    .key("ph-diag-opt-0")
+                                    .size(ComponentSize::Large)
+                                    .block(true)
+                                    .on_press(|st: &mut AppState| st.submit_diagnostic_choice(0))
+                                    .build(ui),
                                 ),
                                 Col::new(
                                     12,
-                                    Button::new(format!("2. {}   （{}）", q.pair.word_b, q.pair.zh_b))
-                                        .key("ph-diag-opt-1")
-                                        .size(ComponentSize::Large)
-                                        .block(true)
-                                        .on_press(|st: &mut AppState| st.submit_diagnostic_choice(1))
-                                        .build(ui),
+                                    Button::new(format!(
+                                        "2. {}   （{}）",
+                                        q.pair.word_b, q.pair.zh_b
+                                    ))
+                                    .key("ph-diag-opt-1")
+                                    .size(ComponentSize::Large)
+                                    .block(true)
+                                    .on_press(|st: &mut AppState| st.submit_diagnostic_choice(1))
+                                    .build(ui),
                                 ),
                             ])
                             .build(ui),
@@ -1698,7 +1826,10 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
     let sh = &s.shadowing;
     let is_recording = sh.phase == ShadowingPhase::Recording;
-    let has_ref_file = sh.ref_audio_path.as_deref().is_some_and(std::path::Path::is_file);
+    let has_ref_file = sh
+        .ref_audio_path
+        .as_deref()
+        .is_some_and(std::path::Path::is_file);
     let has_user_wav = sh.last_user_audio_path.is_some();
 
     let mut source_opts: Vec<SelectOption> = Vec::new();
@@ -2089,9 +2220,13 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
     );
 
     let mode_tag = if has_ref_file {
-        Tag::new("真实参考音频对比").color(TagColor::Success).build(ui)
+        Tag::new("真实参考音频对比")
+            .color(TagColor::Success)
+            .build(ui)
     } else {
-        Tag::new("本地 TTS · CMUdict 语调引导").color(TagColor::Processing).build(ui)
+        Tag::new("本地 TTS · CMUdict 语调引导")
+            .color(TagColor::Processing)
+            .build(ui)
     };
 
     let stats_row = (sh.user_analysis.is_some() || sh.comparison.is_some()).then(|| {
@@ -2226,7 +2361,18 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
             Card::new()
                 .key("sh-asr-loading")
                 .title("单词级转写反馈")
-                .child(Spin::new().spinning(true).tip("正在使用 Whisper 转写跟读录音...").build(ui)),
+                .child(
+                    col()
+                        .gap(10.0)
+                        .child(Spin::new().spinning(true).tip("正在使用 Whisper 转写跟读录音...").build(ui))
+                        .child(
+                            Button::new("取消转写")
+                                .key("sh-asr-cancel-btn")
+                                .size(ComponentSize::Small)
+                                .on_press(|st: &mut AppState| st.cancel_shadowing_transcription())
+                                .build(ui),
+                        ),
+                ),
             16.0,
             ui,
         )),
@@ -2322,6 +2468,7 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                         .gap(8.0)
                         .children(sh.recent_attempts.iter().take(5).map(|att| {
                             let p = att.user_audio_path.clone();
+                            let aid_copy = att.id;
                             row()
                                 .w_full()
                                 .justify_between()
@@ -2351,13 +2498,39 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                                         ),
                                 )
                                 .child(
-                                    Button::new("回放")
-                                        .key(format!("sh-hist-play-{}", att.id))
-                                        .size(ComponentSize::Small)
-                                        .on_press(move |st: &mut AppState| {
-                                            st.shadowing_replay_attempt(&p);
-                                        })
-                                        .build(ui),
+                                    row()
+                                        .gap(6.0)
+                                        .center_y()
+                                        .child(
+                                            Button::new("回放")
+                                                .key(format!("sh-hist-play-{}", att.id))
+                                                .size(ComponentSize::Small)
+                                                .on_press(move |st: &mut AppState| {
+                                                    st.shadowing_replay_attempt(&p);
+                                                })
+                                                .build(ui),
+                                        )
+                                        .child(
+                                            antd_rune::feedback::Popconfirm::uncontrolled(
+                                                format!("sh-hist-delete-pop-{}", att.id),
+                                                "删除这条跟读记录？",
+                                                Button::new("删除")
+                                                    .key(format!("sh-hist-delete-btn-{}", att.id))
+                                                    .size(ComponentSize::Small)
+                                                    .text_btn()
+                                                    .danger(true)
+                                                    .build(ui),
+                                            )
+                                            .description("删除该跟读历史；仅当个人录音无其他引用时一并删除录音文件，参考音频不受影响。")
+                                            .ok_text("删除")
+                                            .cancel_text("取消")
+                                            .ok_danger(true)
+                                            .disabled(s.pending_deletions > 0)
+                                            .on_confirm(move |st: &mut AppState, _tx| {
+                                                st.request_delete_shadowing_attempt(aid_copy);
+                                            })
+                                            .build(ui),
+                                        ),
                                 )
                         })),
                 ),

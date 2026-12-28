@@ -97,7 +97,11 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                         .color(cefr_tag_color(sc.cefr))
                                         .build(ui),
                                 )
-                                .child(Tag::new(sc.goal_tag.label_zh()).color(TagColor::Default).build(ui)),
+                                .child(
+                                    Tag::new(sc.goal_tag.label_zh())
+                                        .color(TagColor::Default)
+                                        .build(ui),
+                                ),
                         )
                         .child(
                             text(&sc.title)
@@ -120,7 +124,10 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let browser_card = elevated_card(
         Card::new()
             .key("rp-browser-card")
-            .title(format!("情景剧本库（共 {} 个）", s.roleplay_scenarios.len()))
+            .title(format!(
+                "情景剧本库（共 {} 个）",
+                s.roleplay_scenarios.len()
+            ))
             .child(
                 col()
                     .w_full()

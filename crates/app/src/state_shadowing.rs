@@ -1,9 +1,3 @@
-use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::Arc;
-
-use english_ai::tts_cache_key;
-use english_ai::tts_cache_path;
 use english_audio::{AudioAnalysis, ContourComparison, analyze_audio_file, compare_contours};
 use english_core::{
     DictationDiff, IntonationGuide, MistakeErrorTag, MistakeSource, ShadowingAttempt,
@@ -12,6 +6,10 @@ use english_core::{
 };
 use english_storage::seeds;
 use rune::{FakeMicrophone, TextEdit};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 use crate::events::AppEvent;
@@ -142,7 +140,9 @@ impl AppState {
             }
             return;
         }
-        if let Some(unit) = self.recommended_unit().or_else(|| self.curriculum_units.first())
+        if let Some(unit) = self
+            .recommended_unit()
+            .or_else(|| self.curriculum_units.first())
             && let Some(line) = unit.payload.lines.first()
         {
             self.set_shadowing_target(
@@ -175,7 +175,8 @@ impl AppState {
             self.recording_level = 0.0;
         }
         self.shadowing.source_kind = source_kind;
-        self.shadowing.intonation_guide = Some(build_intonation_guide(&trimmed, seeds::cmudict_map()));
+        self.shadowing.intonation_guide =
+            Some(build_intonation_guide(&trimmed, seeds::cmudict_map()));
         self.shadowing.target_text = trimmed;
         self.shadowing.target_translation = translation.filter(|t| !t.trim().is_empty());
         self.shadowing.ref_audio_path = ref_audio_path.filter(|p| !p.as_os_str().is_empty());
@@ -200,7 +201,13 @@ impl AppState {
         ref_audio_path: Option<PathBuf>,
         ref_bounds_ms: Option<(u64, u64)>,
     ) {
-        self.set_shadowing_target(source_kind, text, translation, ref_audio_path, ref_bounds_ms);
+        self.set_shadowing_target(
+            source_kind,
+            text,
+            translation,
+            ref_audio_path,
+            ref_bounds_ms,
+        );
         self.phonetics.sub_tab = PhoneticsSubTab::Shadowing;
         self.navigate(NavRoute::Practice(PracticeTab::Phonetics));
     }
@@ -211,15 +218,8 @@ impl AppState {
         {
             return Some(p.clone());
         }
-        // Reuse cached OpenAI neural TTS MP3 if present on disk.
-        let voice_key = self
-            .profile
-            .tts_voice
-            .as_deref()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or("alloy");
-        let key = tts_cache_key("openai", voice_key, self.shadowing.rate, &self.shadowing.target_text);
-        let cached = tts_cache_path(&self.paths.tts_cache_dir, &key);
+        // Reuse neutral-speed cached OpenAI neural TTS MP3 if present on disk (played at shadowing.rate).
+        let cached = self.openai_tts_cached_path(&self.shadowing.target_text);
         if cached.is_file() {
             return Some(cached);
         }
@@ -231,10 +231,7 @@ impl AppState {
         if target.trim().is_empty() {
             return;
         }
-        let prev_rate = self.listening_rate;
-        self.listening_rate = self.shadowing.rate as f32;
         self.play_shadowing_reference_audio_only(&target);
-        self.listening_rate = prev_rate;
 
         if self.shadowing.shadow_mode_enabled {
             let now_ms = now_utc_ms();
@@ -249,23 +246,23 @@ impl AppState {
     }
 
     fn play_shadowing_reference_audio_only(&mut self, target: &str) {
-        if let Some(ref_path) = self.resolve_effective_ref_audio_path() {
-            if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-                hybrid.tts_mut().stop();
-                let audio = hybrid.audio_mut();
-                if audio.load_audio(&ref_path).is_ok() {
-                    audio.set_rate(self.shadowing.rate);
-                    if let Some((lo, hi)) = self.shadowing.ref_bounds_ms {
-                        audio.play_segment(lo, hi, false);
-                    } else {
-                        audio.play();
-                    }
-                    self.listening_is_playing = true;
-                    return;
+        if let Some(ref_path) = self.resolve_effective_ref_audio_path()
+            && let Ok(mut hybrid) = self.hybrid_audio.lock()
+        {
+            hybrid.tts_mut().stop();
+            let audio = hybrid.audio_mut();
+            if audio.load_audio(&ref_path).is_ok() {
+                audio.set_rate(self.shadowing.rate);
+                if let Some((lo, hi)) = self.shadowing.ref_bounds_ms {
+                    audio.play_segment(lo, hi, false);
+                } else {
+                    audio.play();
                 }
+                self.listening_is_playing = true;
+                return;
             }
         }
-        self.speak_english(target);
+        self.speak_english_at_rate(target, self.shadowing.rate);
     }
 
     pub fn shadowing_start_recording(&mut self) -> Result<PathBuf, String> {
@@ -362,14 +359,15 @@ impl AppState {
 
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
-                let user_analysis = analyze_audio_file(&user_wav_for_analysis, None)
-                    .map_err(|e| e.to_string())?;
+                let user_analysis =
+                    analyze_audio_file(&user_wav_for_analysis, None).map_err(|e| e.to_string())?;
                 let mut ref_notice = None;
                 let ref_analysis = match ref_path {
                     Some(rp) => match analyze_audio_file(&rp, ref_bounds) {
                         Ok(a) => Some(a),
                         Err(e) => {
-                            ref_notice = Some(format!("参考音频未能解析：{e}（已展示你的真实声学曲线）"));
+                            ref_notice =
+                                Some(format!("参考音频未能解析：{e}（已展示你的真实声学曲线）"));
                             None
                         }
                     },
@@ -434,22 +432,40 @@ impl AppState {
 
         if has_asr {
             self.shadowing.asr_status = ShadowingAsrStatus::Loading;
+            let (asr_seq, asr_flag) = self.asr_shadowing.begin();
             let ai = Arc::clone(&self.ai);
             let tx2 = self.event_tx.clone();
             let waker2 = self.waker.clone();
             self.runtime.spawn(async move {
-                match ai.transcribe(&user_wav).await {
-                    Ok(transcript) => {
+                match ai
+                    .transcribe_with_cancel(&user_wav, Some(Arc::clone(&asr_flag)))
+                    .await
+                {
+                    Ok(transcript) if !asr_flag.load(Ordering::SeqCst) => {
                         let _ = tx2.send(AppEvent::ShadowingTranscribed {
                             attempt_id,
                             transcript,
                         });
                     }
+                    Ok(_) | Err(english_ai::AiError::Cancelled) => {
+                        let _ = tx2.send(AppEvent::ShadowingAsrSoftFallback {
+                            attempt_id,
+                            seq: asr_seq,
+                            message: None,
+                        });
+                    }
+                    Err(e @ english_ai::AiError::Timeout { .. }) => {
+                        let _ = tx2.send(AppEvent::ShadowingAsrSoftFallback {
+                            attempt_id,
+                            seq: asr_seq,
+                            message: Some(format!("本地转写超时（{e}），已切换离线波形与语调自评")),
+                        });
+                    }
                     Err(e) => {
-                        let _ = tx2.send(AppEvent::Error {
-                            scope: crate::events::ErrorScope::Speaking,
-                            message: e.to_string(),
-                            retryable: e.is_retryable(),
+                        let _ = tx2.send(AppEvent::ShadowingAsrFailed {
+                            attempt_id,
+                            seq: asr_seq,
+                            message: format!("转写未完成：{e}"),
                         });
                     }
                 }
@@ -458,6 +474,7 @@ impl AppState {
                 }
             });
         } else {
+            self.asr_shadowing.cancel();
             self.shadowing.asr_status = ShadowingAsrStatus::OfflineSelfCheck;
         }
     }
@@ -580,6 +597,46 @@ impl AppState {
         }
     }
 
+    pub fn cancel_shadowing_transcription(&mut self) {
+        self.asr_shadowing.cancel();
+        if matches!(self.shadowing.asr_status, ShadowingAsrStatus::Loading) {
+            self.shadowing.asr_status = ShadowingAsrStatus::OfflineSelfCheck;
+            self.messages
+                .info("已取消本次转写，可对照波形与语调引导自评");
+        }
+    }
+
+    pub(crate) fn apply_shadowing_asr_soft_fallback(
+        &mut self,
+        attempt_id: Uuid,
+        seq: u64,
+        message: Option<String>,
+    ) {
+        if !self.asr_shadowing.is_current(seq)
+            || self.shadowing.active_attempt_id != Some(attempt_id)
+        {
+            return;
+        }
+        self.shadowing.asr_status = ShadowingAsrStatus::OfflineSelfCheck;
+        if let Some(msg) = message {
+            self.messages.info(msg);
+        }
+    }
+
+    pub(crate) fn apply_shadowing_asr_failed(
+        &mut self,
+        attempt_id: Uuid,
+        seq: u64,
+        message: String,
+    ) {
+        if self.asr_shadowing.is_current(seq)
+            && self.shadowing.active_attempt_id == Some(attempt_id)
+            && matches!(self.shadowing.asr_status, ShadowingAsrStatus::Loading)
+        {
+            self.shadowing.asr_status = ShadowingAsrStatus::Error(message);
+        }
+    }
+
     pub fn apply_shadowing_transcript(&mut self, attempt_id: Uuid, transcript: String) {
         if self.shadowing.active_attempt_id != Some(attempt_id) {
             return;
@@ -640,7 +697,8 @@ impl AppState {
             added += 1;
         }
         if added > 0 {
-            self.messages.success(format!("已将 {added} 个漏读/误读词加入错题本"));
+            self.messages
+                .success(format!("已将 {added} 个漏读/误读词加入错题本"));
         }
     }
 

@@ -11,7 +11,11 @@ const VT_H: f32 = 190.0;
 /// airflow cues, diphthong glide, and vocal-cord vibration indicator).
 pub fn vocal_tract_diagram(phoneme: &PhonemeEntry, compact: bool, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let (w, h) = if compact { (180.0, 132.0) } else { (216.0, 158.0) };
+    let (w, h) = if compact {
+        (180.0, 132.0)
+    } else {
+        (216.0, 158.0)
+    };
     let art = phoneme.articulation.clone();
     let voiced = phoneme.voiced;
     let is_diphthong = phoneme.category == english_core::PhonemeCategory::Diphthong;
@@ -26,7 +30,7 @@ pub fn vocal_tract_diagram(phoneme: &PhonemeEntry, compact: bool, ui: &UiCtx) ->
     let accent = if voiced { theme.error.base } else { outline };
     let teal = theme.info.base;
 
-    let shape = canvas_with(move |size, _scale| {
+    canvas_with(move |size, _scale| {
         let sx = size[0] / VT_W;
         let sy = size[1] / VT_H;
         let pt = |x: f32, y: f32| -> [f32; 2] { [x * sx, y * sy] };
@@ -69,15 +73,19 @@ pub fn vocal_tract_diagram(phoneme: &PhonemeEntry, compact: bool, ui: &UiCtx) ->
             .line_to(pt(76.0, 64.0));
         s = s.stroke_path(&head_roof, lw(1.8), LineCap::Round, outline);
 
-        let pharynx = Path::new()
-            .move_to(pt(212.0, 74.0))
-            .cubic_to(pt(218.0, 108.0), pt(218.0, 144.0), pt(210.0, 178.0));
+        let pharynx = Path::new().move_to(pt(212.0, 74.0)).cubic_to(
+            pt(218.0, 108.0),
+            pt(218.0, 144.0),
+            pt(210.0, 178.0),
+        );
         s = s.stroke_path(&pharynx, lw(2.0), LineCap::Round, outline);
 
         // Front throat wall.
-        let throat_front = Path::new()
-            .move_to(pt(164.0, 178.0))
-            .cubic_to(pt(162.0, 160.0), pt(154.0, 148.0), pt(136.0, 146.0));
+        let throat_front = Path::new().move_to(pt(164.0, 178.0)).cubic_to(
+            pt(162.0, 160.0),
+            pt(154.0, 148.0),
+            pt(136.0, 146.0),
+        );
         s = s.stroke_path(&throat_front, lw(1.8), LineCap::Round, outline);
 
         // 3. Hard palate, alveolar ridge, and dynamic velum (soft palate).
@@ -90,7 +98,12 @@ pub fn vocal_tract_diagram(phoneme: &PhonemeEntry, compact: bool, ui: &UiCtx) ->
             .move_to(pt(80.0, 84.0)) // alveolar ridge front
             .cubic_to(pt(92.0, 70.0), pt(124.0, 62.0), pt(164.0, 66.0))
             .quad_to(pt(178.0, 68.0), velum_end);
-        s = s.stroke_path(&palate, lw(2.4), LineCap::Round, if art.nasal { teal } else { outline });
+        s = s.stroke_path(
+            &palate,
+            lw(2.4),
+            LineCap::Round,
+            if art.nasal { teal } else { outline },
+        );
 
         // 4. Lips (dynamic by LipShape) + Upper & Lower teeth.
         let (lip_upper_x, lip_upper_y, lip_lower_x, lip_lower_y, jaw_drop) = match art.lip_shape {
@@ -105,7 +118,11 @@ pub fn vocal_tract_diagram(phoneme: &PhonemeEntry, compact: bool, ui: &UiCtx) ->
 
         let upper_lip = Path::new()
             .move_to(pt(76.0, 64.0))
-            .cubic_to(pt(64.0, 68.0), pt(lip_upper_x, 78.0), pt(lip_upper_x + 8.0, lip_upper_y))
+            .cubic_to(
+                pt(64.0, 68.0),
+                pt(lip_upper_x, 78.0),
+                pt(lip_upper_x + 8.0, lip_upper_y),
+            )
             .line_to(pt(76.0, 86.0));
         s = s.fill_path(&upper_lip, skin_soft);
         s = s.stroke_path(&upper_lip, lw(2.0), LineCap::Round, outline);
@@ -143,9 +160,10 @@ pub fn vocal_tract_diagram(phoneme: &PhonemeEntry, compact: bool, ui: &UiCtx) ->
             TongueTipTarget::Retroflex => (108.0, 81.0),
             TongueTipTarget::Palatal => (116.0, 72.0),
             TongueTipTarget::Velar => (154.0, 70.0),
-            TongueTipTarget::Neutral => {
-                (86.0 + (1.0 - art.tongue_front) * 16.0, (jaw_y + 2.0).min(126.0))
-            }
+            TongueTipTarget::Neutral => (
+                86.0 + (1.0 - art.tongue_front) * 16.0,
+                (jaw_y + 2.0).min(126.0),
+            ),
         };
 
         let tongue = Path::new()
@@ -195,8 +213,20 @@ pub fn vocal_tract_diagram(phoneme: &PhonemeEntry, compact: bool, ui: &UiCtx) ->
                 s = s.segment(seg.0, seg.1, lw(2.2), LineCap::Round, teal);
             }
             // Nasal exit arrowhead
-            s = s.segment(pt(56.0, 66.0), pt(66.0, 58.0), lw(2.0), LineCap::Round, teal);
-            s = s.segment(pt(56.0, 66.0), pt(68.0, 68.0), lw(2.0), LineCap::Round, teal);
+            s = s.segment(
+                pt(56.0, 66.0),
+                pt(66.0, 58.0),
+                lw(2.0),
+                LineCap::Round,
+                teal,
+            );
+            s = s.segment(
+                pt(56.0, 66.0),
+                pt(68.0, 68.0),
+                lw(2.0),
+                LineCap::Round,
+                teal,
+            );
         } else if is_diphthong && let Some(dest) = art.glide_to {
             // Diphthong tongue glide vector inside oral cavity.
             let x0 = 96.0 + (1.0 - art.vowel_frontness.unwrap_or(0.5)) * 68.0;
@@ -234,9 +264,27 @@ pub fn vocal_tract_diagram(phoneme: &PhonemeEntry, compact: bool, ui: &UiCtx) ->
                     .quad_to(pt(22.0, af_y + 4.0), pt(14.0, af_y));
                 s = s.stroke_path(&wave, lw(2.0), LineCap::Round, warn);
             } else {
-                s = s.segment(pt(46.0, af_y), pt(18.0, af_y), lw(1.8), LineCap::Round, teal);
-                s = s.segment(pt(18.0, af_y), pt(25.0, af_y - 4.0), lw(1.8), LineCap::Round, teal);
-                s = s.segment(pt(18.0, af_y), pt(25.0, af_y + 4.0), lw(1.8), LineCap::Round, teal);
+                s = s.segment(
+                    pt(46.0, af_y),
+                    pt(18.0, af_y),
+                    lw(1.8),
+                    LineCap::Round,
+                    teal,
+                );
+                s = s.segment(
+                    pt(18.0, af_y),
+                    pt(25.0, af_y - 4.0),
+                    lw(1.8),
+                    LineCap::Round,
+                    teal,
+                );
+                s = s.segment(
+                    pt(18.0, af_y),
+                    pt(25.0, af_y + 4.0),
+                    lw(1.8),
+                    LineCap::Round,
+                    teal,
+                );
             }
         }
 
@@ -252,16 +300,20 @@ pub fn vocal_tract_diagram(phoneme: &PhonemeEntry, compact: bool, ui: &UiCtx) ->
         } else {
             for i in 0..3 {
                 let x0 = 172.0 + i as f32 * 12.0;
-                s = s.segment(pt(x0, 163.0), pt(x0 + 7.0, 163.0), lw(2.0), LineCap::Round, outline);
+                s = s.segment(
+                    pt(x0, 163.0),
+                    pt(x0 + 7.0, 163.0),
+                    lw(2.0),
+                    LineCap::Round,
+                    outline,
+                );
             }
         }
 
         s
     })
     .w(w)
-    .h(h);
-
-    shape
+    .h(h)
 }
 
 /// Logical dimensions for the IPA vowel trapezoid canvas.

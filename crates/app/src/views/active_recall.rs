@@ -232,7 +232,12 @@ fn render_inner(
                     lbl,
                 )
             } else {
-                ("请选择正确答案", meta.english_target.as_str(), true, "朗读发音")
+                (
+                    "请选择正确答案",
+                    meta.english_target.as_str(),
+                    true,
+                    "朗读发音",
+                )
             }
         }
         WarmupDrillKind::Typing => {
@@ -276,26 +281,27 @@ fn render_inner(
         WarmupDrillKind::Choice | WarmupDrillKind::Voice
     ) && card.card_type == CardType::Word;
 
-    let prompt_meta_row = (meta.pos.is_some()
-        || (show_phonetic_on_prompt && meta.phonetic.is_some()))
-    .then(|| {
-        row()
-            .gap(8.0)
-            .center_y()
-            .children(meta.pos.as_deref().map(|p| {
-                Tag::new(p).color(TagColor::Default).build(ui)
-            }))
-            .children(
-                show_phonetic_on_prompt
-                    .then(|| meta.phonetic.as_deref())
-                    .flatten()
-                    .map(|ph| {
-                        text(ph)
-                            .font(theme.font_base())
-                            .color(theme.color_text_secondary)
-                    }),
-            )
-    });
+    let prompt_meta_row =
+        (meta.pos.is_some() || (show_phonetic_on_prompt && meta.phonetic.is_some())).then(|| {
+            row()
+                .gap(8.0)
+                .center_y()
+                .children(
+                    meta.pos
+                        .as_deref()
+                        .map(|p| Tag::new(p).color(TagColor::Default).build(ui)),
+                )
+                .children(
+                    show_phonetic_on_prompt
+                        .then_some(meta.phonetic.as_deref())
+                        .flatten()
+                        .map(|ph| {
+                            text(ph)
+                                .font(theme.font_base())
+                                .color(theme.color_text_secondary)
+                        }),
+                )
+        });
 
     let show_cloze = matches!(
         challenge.drill_kind,
@@ -436,31 +442,25 @@ fn render_inner(
                                     .radius(6.0)
                                     .fill(badge_bg)
                                     .center()
-                                    .child(
-                                        text(badge)
-                                            .font(theme.font_strong())
-                                            .color(badge_fg),
-                                    ),
+                                    .child(text(badge).font(theme.font_strong()).color(badge_fg)),
                             )
                             .child(
                                 el().grow(1.0).min_w(0.0).child(
-                                    text(opt)
-                                        .font(theme.font_base())
-                                        .color(text_color)
-                                        .wrap(),
+                                    text(opt).font(theme.font_base()).color(text_color).wrap(),
                                 ),
                             ),
                     );
                 if !evaluated {
-                    opt_card = opt_card
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |st: &mut AppState| {
-                            if is_guided {
-                                st.guided_warmup_choose_option(oi);
-                            } else {
-                                st.review_choose_option(oi);
-                            }
-                        });
+                    opt_card =
+                        opt_card
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |st: &mut AppState| {
+                                if is_guided {
+                                    st.guided_warmup_choose_option(oi);
+                                } else {
+                                    st.review_choose_option(oi);
+                                }
+                            });
                 }
                 Col::new(12, soft_shadow(opt_card, theme))
             });
@@ -488,15 +488,14 @@ fn render_inner(
         }
         WarmupDrillKind::Typing => {
             let hint_text = build_typing_hint(&meta.english_target, hint_level);
-            let live_error_ranges = if matches!(
-                attempt_opt,
-                Some(WarmupEvalOutcome::Incorrect { .. })
-            ) && !input_edit.text.trim().is_empty()
-            {
-                compare_dictation(&meta.english_target, &input_edit.text).wrong_actual_ranges
-            } else {
-                Vec::new()
-            };
+            let live_error_ranges =
+                if matches!(attempt_opt, Some(WarmupEvalOutcome::Incorrect { .. }))
+                    && !input_edit.text.trim().is_empty()
+                {
+                    compare_dictation(&meta.english_target, &input_edit.text).wrong_actual_ranges
+                } else {
+                    Vec::new()
+                };
             let is_typing_ok = matches!(attempt_opt, Some(WarmupEvalOutcome::Correct { .. }));
             col()
                 .w_full()
@@ -506,38 +505,36 @@ fn render_inner(
                         .w_full()
                         .gap(10.0)
                         .center_y()
-                        .child(
-                            el().grow(1.0).min_w(0.0).child(wavy_error_input(
-                                ui,
-                                format!("{key_prefix}-input-{}", card.id),
-                                input_edit,
-                                if card.card_type == CardType::Word {
-                                    "输入对应的英文单词，回车提交核对..."
+                        .child(el().grow(1.0).min_w(0.0).child(wavy_error_input(
+                            ui,
+                            format!("{key_prefix}-input-{}", card.id),
+                            input_edit,
+                            if card.card_type == CardType::Word {
+                                "输入对应的英文单词，回车提交核对..."
+                            } else {
+                                "输入对应的英文句子，回车提交核对..."
+                            },
+                            &live_error_ranges,
+                            is_typing_ok,
+                            move |st: &mut AppState| {
+                                if is_guided {
+                                    &mut st
+                                        .guided
+                                        .as_mut()
+                                        .expect("guided active")
+                                        .warmup_input_edit
                                 } else {
-                                    "输入对应的英文句子，回车提交核对..."
-                                },
-                                &live_error_ranges,
-                                is_typing_ok,
-                                move |st: &mut AppState| {
-                                    if is_guided {
-                                        &mut st
-                                            .guided
-                                            .as_mut()
-                                            .expect("guided active")
-                                            .warmup_input_edit
-                                    } else {
-                                        &mut st.review_recall.input_edit
-                                    }
-                                },
-                                move |st: &mut AppState, _| {
-                                    if is_guided {
-                                        st.guided_warmup_submit_typing();
-                                    } else {
-                                        st.review_submit_typing();
-                                    }
-                                },
-                            )),
-                        )
+                                    &mut st.review_recall.input_edit
+                                }
+                            },
+                            move |st: &mut AppState, _| {
+                                if is_guided {
+                                    st.guided_warmup_submit_typing();
+                                } else {
+                                    st.review_submit_typing();
+                                }
+                            },
+                        )))
                         .child(
                             Button::new("提交核对")
                                 .key(format!("{key_prefix}-submit"))
@@ -701,19 +698,21 @@ fn render_inner(
                                         })
                                         .build(ui),
                                 )
-                                .children((voice_audio_path.is_some() && !is_recording).then(|| {
-                                    Button::new("回放我的录音")
-                                        .key(format!("{key_prefix}-voice-replay"))
-                                        .size(ComponentSize::Large)
-                                        .on_press(move |st: &mut AppState| {
-                                            if is_guided {
-                                                st.guided_warmup_replay_recording();
-                                            } else {
-                                                st.review_voice_replay_recording();
-                                            }
-                                        })
-                                        .build(ui)
-                                })),
+                                .children((voice_audio_path.is_some() && !is_recording).then(
+                                    || {
+                                        Button::new("回放我的录音")
+                                            .key(format!("{key_prefix}-voice-replay"))
+                                            .size(ComponentSize::Large)
+                                            .on_press(move |st: &mut AppState| {
+                                                if is_guided {
+                                                    st.guided_warmup_replay_recording();
+                                                } else {
+                                                    st.review_voice_replay_recording();
+                                                }
+                                            })
+                                            .build(ui)
+                                    },
+                                )),
                         )
                         .children((!evaluated && !is_recording).then(|| {
                             Button::new("不会，直接看答案")
@@ -730,9 +729,11 @@ fn render_inner(
                                 .build(ui)
                         })),
                 )
-                .children(is_recording.then(|| {
-                    render_recording_level_meter(ui, s.recording_level, rec_elapsed_ms)
-                }))
+                .children(
+                    is_recording.then(|| {
+                        render_recording_level_meter(ui, s.recording_level, rec_elapsed_ms)
+                    }),
+                )
                 .children(voice_status_view)
                 .children(offline_note)
         }
@@ -761,7 +762,10 @@ fn render_inner(
         });
 
         let typing_diff_panel = (challenge.drill_kind == WarmupDrillKind::Typing
-            && matches!(attempt_opt, Some(WarmupEvalOutcome::Incorrect { diff: Some(_), .. }))
+            && matches!(
+                attempt_opt,
+                Some(WarmupEvalOutcome::Incorrect { diff: Some(_), .. })
+            )
             && !input_edit.text.trim().is_empty())
         .then(|| {
             let live_diff = compare_dictation(&meta.english_target, &input_edit.text);
@@ -869,13 +873,15 @@ fn render_inner(
             } else {
                 base_label.to_owned()
             };
-            let mut btn = Button::new(label).key(key).on_press(move |st: &mut AppState| {
-                if is_guided {
-                    st.guided_rate_warmup_card(rating);
-                } else {
-                    st.rate_current_card(rating);
-                }
-            });
+            let mut btn = Button::new(label)
+                .key(key)
+                .on_press(move |st: &mut AppState| {
+                    if is_guided {
+                        st.guided_rate_warmup_card(rating);
+                    } else {
+                        st.rate_current_card(rating);
+                    }
+                });
             if is_danger {
                 btn = btn.danger(true);
             }

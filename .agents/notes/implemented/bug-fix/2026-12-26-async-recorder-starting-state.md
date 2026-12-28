@@ -16,7 +16,7 @@ Status: implemented
 
 ## 关键不变量与边界
 
-- **本地设备配置与个人学习数据严格分离**：`input_device_id` 属于机器硬件绑定标识，只能（must）存放在本机 `config.toml` 的 `[audio]` 节，严禁（never）进入 SQLite `user-data.db` 或备份 JSON。
+- **本地设备配置与个人学习数据严格分离**：`input_device_id` 属于机器硬件绑定标识，只能（must）存放在本机 `config.toml` 的 `[audio]` 节，严禁（never）进入 SQLite `user-data.db` 或备份 JSON。`[ai]` 节写入（含 `whisper_timeout_secs`）必须保留 `[audio]` 节不变（见 [本地 whisper.cpp 有界可取消执行与多流程转写序号槽](../../implemented/bug-fix/2026-12-28-bounded-cancellable-whisper-and-asr-slots.md)）。
 - **异步录音启动语义对齐**：只要底层 `Recorder` 处于 `Starting` 或 `Recording`，`AudioController::is_recording()` 必须（must）返回 `true`，且在 `finalize_shadowing_recording` 之前绝不（never）发布 `last_user_audio_path`。
 - **保持纯 Rust 与 UI 非阻塞**：设备枚举、配置写入、音频解码与 YIN 分析必须（must）运行在 `spawn_blocking` 后台线程，相关实现延续 [多源错题自动归因、跨天回炉与离线影子跟读](../../implemented/feature/2026-12-26-mistake-attribution-and-shadowing.md) 的 `#![forbid(unsafe_code)]` 边界。
 

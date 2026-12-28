@@ -17,6 +17,8 @@ config.toml
 .env.*
 
 # OS metadata
+__pycache__/
+*.pyc
 .DS_Store
 Thumbs.db
 desktop.ini
@@ -34,9 +36,14 @@ desktop.ini
 /user/
 /cache/
 /my-engez-data/
+/assets/asr/
 *-backup.json
 *-user-data.json
 *.backup.json
+*.bak
+*-backup.zip
+*.backup.zip
+*-full-backup.zip
 
 # Generated Agent Notes boards
 board.html

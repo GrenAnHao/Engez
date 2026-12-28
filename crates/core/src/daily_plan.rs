@@ -181,7 +181,11 @@ mod tests {
 
         assert_eq!(plan.new_cards.len(), 20);
         assert!(plan.new_cards.iter().all(|c| c.reps == 0));
-        assert!(plan.new_cards.windows(2).all(|w| w[0].created_at <= w[1].created_at));
+        assert!(
+            plan.new_cards
+                .windows(2)
+                .all(|w| w[0].created_at <= w[1].created_at)
+        );
 
         assert_eq!(plan.listening_segments.len(), 10);
         assert_eq!(

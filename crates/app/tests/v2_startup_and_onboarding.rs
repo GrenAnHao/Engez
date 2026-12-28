@@ -26,7 +26,7 @@ fn clean_startup_seeds_assets_and_routes_to_onboarding() {
     assert_eq!(state.route, NavRoute::Onboarding);
     assert!(!state.v1_upgrade_banner);
     assert!(state.lexicon_count >= 350);
-    assert_eq!(state.wordbooks.len(), 6);
+    assert_eq!(state.wordbooks.len(), 9);
     assert!(state.curriculum_units.len() >= 15);
     assert!(state.roleplay_scenarios.len() >= 30);
     assert!(state.paths.tts_cache_dir.is_dir());

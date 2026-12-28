@@ -1,7 +1,7 @@
 mod common;
 
-use std::sync::{Arc, Mutex};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use antd_rune::prelude::*;
@@ -13,8 +13,8 @@ use english_app::views::build_shell;
 use english_app::{AppState, GrowthTab, NavRoute};
 use english_core::CefrLevel;
 use english_storage::DatabaseExport;
-use rusqlite::Connection;
 use rune::TextEdit;
+use rusqlite::Connection;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -68,12 +68,7 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
     assert_eq!(sources.api_key, ConfigValueSource::Env);
 
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
-    let mut state = AppState::new_with_paths_and_sources(
-        paths,
-        AiConfig::default(),
-        sources,
-        host,
-    );
+    let mut state = AppState::new_with_paths_and_sources(paths, AiConfig::default(), sources, host);
     state.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
 
@@ -88,10 +83,19 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
     assert_eq!(state.settings_draft.base_url_edit.text, ollama.base_url);
     assert_eq!(state.settings_draft.model_edit.text, ollama.model);
     assert_eq!(state.settings_draft.api_key_edit.text, "ollama");
-    let ds = PROVIDER_PRESETS.iter().find(|p| p.id == "deepseek-chat").unwrap();
+    let ds = PROVIDER_PRESETS
+        .iter()
+        .find(|p| p.id == "deepseek-chat")
+        .unwrap();
     state.apply_ai_preset(ds);
-    assert_eq!(state.settings_draft.base_url_edit.text, "https://api.deepseek.com/v1");
-    assert_eq!(state.settings_draft.chat_path_edit.text, "/chat/completions");
+    assert_eq!(
+        state.settings_draft.base_url_edit.text,
+        "https://api.deepseek.com/v1"
+    );
+    assert_eq!(
+        state.settings_draft.chat_path_edit.text,
+        "/chat/completions"
+    );
     assert_eq!(state.settings_draft.model_edit.text, "deepseek-chat");
 
     // 1. CEFR switch persists and updates StageProfile defaults.
@@ -101,7 +105,8 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
         s.snapshot_seq > before_seq && s.profile.cefr_level == CefrLevel::C1
     });
     assert_eq!(state.profile.cefr_level, CefrLevel::C1);
-    assert!(state.listening_rate >= 1.1);
+    assert!(state.listening_material_rate >= 1.1);
+    assert!(state.profile.tts_rate >= 1.1);
 
     // 2. Save config.toml with custom chat_path & test connection.
     let secret = "sk-settings-test-secret";
@@ -177,7 +182,10 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
             && export_path.is_file()
     });
     let raw = std::fs::read_to_string(&export_path).unwrap();
-    assert!(!raw.contains(secret), "secret key must never appear in export");
+    assert!(
+        !raw.contains(secret),
+        "secret key must never appear in export"
+    );
     let decoded: DatabaseExport = serde_json::from_str(&raw).unwrap();
     assert_eq!(decoded.schema_version, english_storage::SCHEMA_VERSION);
     assert!(decoded.lexicon_entries.len() >= 350);
@@ -201,18 +209,17 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
 fn tts_slider_drag_does_not_spam_toasts_and_profile_toasts_deduplicate() {
     let dir = tempdir().unwrap();
     let paths = AppPaths::from_root(dir.path().to_path_buf());
-    let mut state = AppState::new_with_paths(
-        paths,
-        AiConfig::default(),
-        Rc::new(antd_rune::NoopHost),
-    );
+    let mut state =
+        AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
     state.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
 
     // Simulating rapid slider drag (on_change) must produce zero toasts and zero DB spam.
+    let material_before = state.listening_material_rate;
     for i in 0..10 {
-        state.set_listening_rate(0.5 + i as f32 * 0.05);
+        state.set_tts_rate(0.5 + i as f32 * 0.05);
     }
+    assert!((state.listening_material_rate - material_before).abs() < 1e-6);
     assert!(
         state.messages.items.is_empty(),
         "live slider drag must not emit toast messages"
@@ -221,22 +228,32 @@ fn tts_slider_drag_does_not_spam_toasts_and_profile_toasts_deduplicate() {
     // Commit on release persists once and shows a single keyed toast.
     state.commit_tts_rate_preference(0.80);
     common::wait_until(&mut state, "tts rate 0.80 committed", |s| {
-        s.messages.items.iter().any(|m| {
-            m.key.as_deref() == Some("profile-saved") && m.content.contains("0.80×")
-        }) && s
-            .storage
-            .lock()
-            .unwrap()
-            .get_learner_profile()
-            .ok()
-            .flatten()
-            .is_some_and(|p| (p.tts_rate - 0.80).abs() < 1e-4)
+        s.messages
+            .items
+            .iter()
+            .any(|m| m.key.as_deref() == Some("profile-saved") && m.content.contains("0.80×"))
+            && s.storage
+                .lock()
+                .unwrap()
+                .get_learner_profile()
+                .ok()
+                .flatten()
+                .is_some_and(|p| (p.tts_rate - 0.80).abs() < 1e-4)
     });
     assert!((state.profile.tts_rate - 0.80).abs() < 1e-4);
-    let stored = state.storage.lock().unwrap().get_learner_profile().unwrap().unwrap();
+    let stored = state
+        .storage
+        .lock()
+        .unwrap()
+        .get_learner_profile()
+        .unwrap()
+        .unwrap();
     assert!((stored.tts_rate - 0.80).abs() < 1e-4);
     assert_eq!(state.messages.items.len(), 1);
-    assert_eq!(state.messages.items[0].key.as_deref(), Some("profile-saved"));
+    assert_eq!(
+        state.messages.items[0].key.as_deref(),
+        Some("profile-saved")
+    );
 
     // Subsequent commits update the same keyed toast in-place instead of stacking.
     for rate in [0.85f32, 0.90, 0.95] {
@@ -331,11 +348,8 @@ fn ecdict_one_click_download_extracts_validates_and_attaches() {
 
     let app_dir = tempdir().unwrap();
     let paths = AppPaths::from_root(app_dir.path().to_path_buf());
-    let mut state = AppState::new_with_paths(
-        paths,
-        AiConfig::default(),
-        Rc::new(antd_rune::NoopHost),
-    );
+    let mut state =
+        AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
     state.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
     assert!(state.lexicon_count >= 25_000);
@@ -349,7 +363,13 @@ fn ecdict_one_click_download_extracts_validates_and_attaches() {
             .is_none()
     );
 
-    state.download_and_attach_ecdict_from_url(url);
+    state.download_and_attach_ecdict_with_options(
+        url,
+        english_storage::EcdictInstallOptions {
+            min_entries: 1,
+            ..english_storage::EcdictInstallOptions::default()
+        },
+    );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while state.settings_draft.ecdict_downloading && std::time::Instant::now() < deadline {
         state.drain_events();
@@ -435,11 +455,8 @@ fn deepseek_reports_no_remote_asr_and_settings_saves_whisper_cpp_model() {
 fn daily_goals_persist_and_ecdict_download_cancels_cleanly() {
     let dir = tempdir().unwrap();
     let paths = AppPaths::from_root(dir.path().to_path_buf());
-    let mut state = AppState::new_with_paths(
-        paths,
-        AiConfig::default(),
-        Rc::new(antd_rune::NoopHost),
-    );
+    let mut state =
+        AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
     state.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
 
@@ -456,7 +473,13 @@ fn daily_goals_persist_and_ecdict_download_cancels_cleanly() {
     });
     assert_eq!(state.profile.daily_minutes, 30);
     assert_eq!(state.profile.daily_new_words, 25);
-    let stored = state.storage.lock().unwrap().get_learner_profile().unwrap().unwrap();
+    let stored = state
+        .storage
+        .lock()
+        .unwrap()
+        .get_learner_profile()
+        .unwrap()
+        .unwrap();
     assert_eq!(stored.daily_minutes, 30);
     assert_eq!(stored.daily_new_words, 25);
 
@@ -529,11 +552,8 @@ fn daily_goals_persist_and_ecdict_download_cancels_cleanly() {
 fn backup_import_restores_exported_json_into_fresh_app_state() {
     let src_dir = tempdir().unwrap();
     let src_paths = AppPaths::from_root(src_dir.path().to_path_buf());
-    let mut src = AppState::new_with_paths(
-        src_paths,
-        AiConfig::default(),
-        Rc::new(antd_rune::NoopHost),
-    );
+    let mut src =
+        AppState::new_with_paths(src_paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
     src.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut src);
     let before_seq = src.snapshot_seq;
@@ -570,11 +590,8 @@ fn backup_import_restores_exported_json_into_fresh_app_state() {
 
     let dst_dir = tempdir().unwrap();
     let dst_paths = AppPaths::from_root(dst_dir.path().to_path_buf());
-    let mut dst = AppState::new_with_paths(
-        dst_paths,
-        AiConfig::default(),
-        Rc::new(antd_rune::NoopHost),
-    );
+    let mut dst =
+        AppState::new_with_paths(dst_paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
     dst.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut dst);
     assert_eq!(dst.cards.len(), 0);
@@ -586,7 +603,11 @@ fn backup_import_restores_exported_json_into_fresh_app_state() {
     });
     assert!(matches!(dst.import_status, AsyncStatus::Ready(_)));
     assert_eq!(dst.profile.cefr_level, CefrLevel::B1);
-    assert!(dst.cards.iter().any(|c| c.front.eq_ignore_ascii_case("resilient")));
+    assert!(
+        dst.cards
+            .iter()
+            .any(|c| c.front.eq_ignore_ascii_case("resilient"))
+    );
 
     let theme = dst.theme();
     let ui = UiCtx::new(
@@ -618,8 +639,16 @@ fn user_data_paths_are_separated_legacy_migrates_and_tts_cache_clears_safely() {
     std::fs::create_dir_all(root.join("audio").join("tts_cache")).unwrap();
     std::fs::create_dir_all(root.join("dict")).unwrap();
     std::fs::write(root.join("english-studio.db"), b"legacy-db-placeholder").unwrap();
-    std::fs::write(root.join("audio").join("tts_cache").join("sample.mp3"), b"mp3-bytes").unwrap();
-    std::fs::write(root.join("audio").join("legacy_recording.wav"), b"wav-bytes").unwrap();
+    std::fs::write(
+        root.join("audio").join("tts_cache").join("sample.mp3"),
+        b"mp3-bytes",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("audio").join("legacy_recording.wav"),
+        b"wav-bytes",
+    )
+    .unwrap();
     std::fs::write(root.join("dict").join("ecdict.sqlite"), b"dict-bytes").unwrap();
 
     paths.migrate_legacy_layout_if_needed().unwrap();

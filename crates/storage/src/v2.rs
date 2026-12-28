@@ -190,8 +190,11 @@ impl Storage {
                 report.wordbooks_inserted += inserted;
 
                 for (idx, lemma) in expanded_lemmas.iter().enumerate() {
-                    let link_inserted =
-                        link_stmt.execute(params![wb_id, lemma.to_ascii_lowercase(), idx as i32])?;
+                    let link_inserted = link_stmt.execute(params![
+                        wb_id,
+                        lemma.to_ascii_lowercase(),
+                        idx as i32
+                    ])?;
                     report.wordbook_words_inserted += link_inserted;
                 }
                 let actual_count: i64 = tx.query_row(
@@ -248,9 +251,9 @@ impl Storage {
     }
 
     pub fn count_lexicon_entries(&self) -> Result<usize> {
-        let count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM lexicon_entries", [], |row| row.get(0))?;
+        let count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM lexicon_entries", [], |row| row.get(0))?;
         Ok(count.max(0) as usize)
     }
 
@@ -273,7 +276,8 @@ impl Storage {
         let mut stmt = self.conn.prepare(
             "SELECT goals_json, cefr_level, daily_minutes, active_wordbook_id, daily_new_words,
                     placement_vocab_est, onboarding_completed, tts_mode, tts_voice, tts_rate,
-                    external_ecdict_path, phonetics_onboarding_done, updated_at
+                    external_ecdict_path, phonetics_onboarding_done, openai_tts_voice,
+                    openai_tts_model, desired_retention, day_rollover_hour, listening_material_rate, updated_at
              FROM learner_profile WHERE id = 1",
         )?;
         stmt.query_row([], |row| Ok(map_learner_profile_raw(row)))
@@ -288,8 +292,9 @@ impl Storage {
             "INSERT INTO learner_profile (
                 id, goals_json, cefr_level, daily_minutes, active_wordbook_id, daily_new_words,
                 placement_vocab_est, onboarding_completed, tts_mode, tts_voice, tts_rate,
-                external_ecdict_path, phonetics_onboarding_done, updated_at
-             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                external_ecdict_path, phonetics_onboarding_done, openai_tts_voice,
+                openai_tts_model, desired_retention, day_rollover_hour, listening_material_rate, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                 goals_json = excluded.goals_json,
                 cefr_level = excluded.cefr_level,
@@ -303,7 +308,13 @@ impl Storage {
                 tts_rate = excluded.tts_rate,
                 external_ecdict_path = excluded.external_ecdict_path,
                 phonetics_onboarding_done = excluded.phonetics_onboarding_done,
-                updated_at = excluded.updated_at",
+                openai_tts_voice = excluded.openai_tts_voice,
+                openai_tts_model = excluded.openai_tts_model,
+                desired_retention = excluded.desired_retention,
+                day_rollover_hour = excluded.day_rollover_hour,
+                listening_material_rate = excluded.listening_material_rate,
+                updated_at = excluded.updated_at
+             WHERE learner_profile.updated_at <= excluded.updated_at",
             params![
                 goals_json,
                 profile.cefr_level.as_str(),
@@ -313,10 +324,15 @@ impl Storage {
                 profile.placement_vocab_est,
                 i32::from(profile.onboarding_completed),
                 profile.tts_mode.as_str(),
-                profile.tts_voice,
+                profile.local_tts_voice,
                 profile.tts_rate,
                 profile.external_ecdict_path,
                 i32::from(profile.phonetics_onboarding_done),
+                profile.openai_tts_voice,
+                profile.openai_tts_model,
+                profile.desired_retention,
+                profile.day_rollover_hour,
+                profile.listening_material_rate,
                 profile.updated_at,
             ],
         )?;
@@ -337,7 +353,7 @@ impl Storage {
             StorageError::InvalidExternalDict(format!("failed to open sqlite file: {e}"))
         })?;
         conn.query_row(
-            "SELECT word, phonetic, translation FROM stardict LIMIT 1",
+            "SELECT word, phonetic, translation, definition, pos, frq FROM stardict LIMIT 1",
             [],
             |_| Ok(()),
         )
@@ -423,12 +439,17 @@ impl Storage {
             "SELECT lemma, phonetic, pos, zh_meaning, en_brief, cefr, freq_rank, example_en, example_zh
              FROM lexicon_entries WHERE lemma = ?1 LIMIT 1",
         )?;
-        stmt.query_row(params![lemma.trim().to_ascii_lowercase()], |row| {
-            Ok(map_lexicon_entry_raw(row))
-        })
-        .optional()?
-        .map(parse_lexicon_entry)
-        .transpose()
+        let mut entry_opt: Option<LexiconEntry> = stmt
+            .query_row(params![lemma.trim().to_ascii_lowercase()], |row| {
+                Ok(map_lexicon_entry_raw(row))
+            })
+            .optional()?
+            .map(parse_lexicon_entry)
+            .transpose()?;
+        if let Some(ref mut e) = entry_opt {
+            seeds::enrich_lexicon_entry_meta(e);
+        }
+        Ok(entry_opt)
     }
 
     pub fn upsert_word_state(&self, state: &UserWordState) -> Result<()> {
@@ -468,9 +489,7 @@ impl Storage {
         let next = match existing {
             Some(prev) => UserWordState {
                 lemma: key,
-                surface_sample: surface_sample
-                    .map(str::to_owned)
-                    .or(prev.surface_sample),
+                surface_sample: surface_sample.map(str::to_owned).or(prev.surface_sample),
                 state: familiarity,
                 seen_count: prev.seen_count + i32::from(inc_seen),
                 lookup_count: prev.lookup_count + i32::from(inc_lookup),
@@ -625,8 +644,10 @@ impl Storage {
             rows
         {
             if let Some(zh_meaning) = zh_opt {
-                let cefr = cefr_opt.as_deref().and_then(|c| CefrLevel::from_str(c).ok());
-                out.push(LexiconEntry {
+                let cefr = cefr_opt
+                    .as_deref()
+                    .and_then(|c| CefrLevel::from_str(c).ok());
+                let mut db_entry = LexiconEntry {
                     lemma,
                     phonetic,
                     pos,
@@ -636,7 +657,11 @@ impl Storage {
                     freq_rank,
                     example_en,
                     example_zh,
-                });
+                    tag: None,
+                    exchange: None,
+                };
+                seeds::enrich_lexicon_entry_meta(&mut db_entry);
+                out.push(db_entry);
             } else if let Some(ext) = seeds::lookup_extended_lexicon_exact(&lemma) {
                 out.push(ext);
             }
@@ -840,7 +865,7 @@ impl Storage {
                 t.natural_rewrite,
                 t.issues_json,
                 t.hints_json,
-                t.audio_path,
+                t.audio_path.as_deref().map(|p| self.to_stored_audio(p)),
                 t.created_at,
             ],
         )?;
@@ -862,7 +887,10 @@ impl Storage {
                 Ok(map_dialogue_turn_raw(row))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.into_iter().map(parse_dialogue_turn).collect()
+        rows.into_iter()
+            .map(parse_dialogue_turn)
+            .map(|r| r.map(|t| self.display_dialogue_turn(t)))
+            .collect()
     }
 
     /// Ensures a deduplicated `word` item and FSRS `word` card exist for `lemma`.
@@ -938,27 +966,32 @@ fn lookup_stardict_exact(conn: &Connection, word: &str) -> Result<Option<Lexicon
             Ok((w, phonetic, translation, definition, pos, frq))
         })
         .optional()?;
-    Ok(row.map(|(w, phonetic, translation, definition, pos, frq)| LexiconEntry {
-        lemma: w.to_ascii_lowercase(),
-        phonetic: phonetic.filter(|s| !s.trim().is_empty()),
-        pos: pos.filter(|s| !s.trim().is_empty()),
-        zh_meaning: translation
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| definition.clone())
-            .unwrap_or_default(),
-        en_brief: definition.filter(|s| !s.trim().is_empty()),
-        cefr: None,
-        freq_rank: frq.filter(|&r| r > 0),
-        example_en: None,
-        example_zh: None,
-    }))
+    Ok(row.map(
+        |(w, phonetic, translation, definition, pos, frq)| LexiconEntry {
+            lemma: w.to_ascii_lowercase(),
+            phonetic: phonetic.filter(|s| !s.trim().is_empty()),
+            pos: pos.filter(|s| !s.trim().is_empty()),
+            zh_meaning: translation
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| definition.clone())
+                .unwrap_or_default(),
+            en_brief: definition.filter(|s| !s.trim().is_empty()),
+            cefr: None,
+            freq_rank: frq.filter(|&r| r > 0),
+            example_en: None,
+            example_zh: None,
+            tag: None,
+            exchange: None,
+        },
+    ))
 }
 
 pub(crate) fn query_learner_profile(conn: &Connection) -> Result<Option<LearnerProfile>> {
     let mut stmt = conn.prepare(
         "SELECT goals_json, cefr_level, daily_minutes, active_wordbook_id, daily_new_words,
                 placement_vocab_est, onboarding_completed, tts_mode, tts_voice, tts_rate,
-                external_ecdict_path, phonetics_onboarding_done, updated_at
+                external_ecdict_path, phonetics_onboarding_done, openai_tts_voice,
+                openai_tts_model, desired_retention, day_rollover_hour, listening_material_rate, updated_at
          FROM learner_profile WHERE id = 1",
     )?;
     stmt.query_row([], |row| Ok(map_learner_profile_raw(row)))
@@ -1074,6 +1107,11 @@ type LearnerProfileRaw = (
     f64,
     Option<String>,
     i32,
+    String,
+    String,
+    f64,
+    i32,
+    f64,
     i64,
 );
 type LexiconEntryRaw = (
@@ -1132,7 +1170,12 @@ fn map_learner_profile_raw(row: &Row<'_>) -> LearnerProfileRaw {
         row.get(9).unwrap_or(1.0),
         row.get(10).unwrap_or(None),
         row.get(11).unwrap_or(0),
-        row.get(12).unwrap_or_default(),
+        row.get(12).unwrap_or_else(|_| "alloy".to_owned()),
+        row.get(13).unwrap_or_else(|_| "tts-1".to_owned()),
+        row.get(14).unwrap_or(0.90),
+        row.get(15).unwrap_or(4),
+        row.get(16).unwrap_or(1.0),
+        row.get(17).unwrap_or_default(),
     )
 }
 
@@ -1147,11 +1190,24 @@ fn parse_learner_profile(r: LearnerProfileRaw) -> Result<LearnerProfile> {
         placement_vocab_est: r.5,
         onboarding_completed: r.6 != 0,
         tts_mode: TtsMode::from_str(&r.7)?,
-        tts_voice: r.8,
+        local_tts_voice: r.8,
+        openai_tts_voice: if r.12.trim().is_empty() {
+            "alloy".to_owned()
+        } else {
+            r.12
+        },
+        openai_tts_model: if r.13.trim().is_empty() {
+            "tts-1".to_owned()
+        } else {
+            r.13
+        },
         tts_rate: r.9,
         external_ecdict_path: r.10,
         phonetics_onboarding_done: r.11 != 0,
-        updated_at: r.12,
+        desired_retention: r.14,
+        day_rollover_hour: r.15,
+        listening_material_rate: r.16,
+        updated_at: r.17,
     })
 }
 
@@ -1180,6 +1236,8 @@ fn parse_lexicon_entry(r: LexiconEntryRaw) -> Result<LexiconEntry> {
         freq_rank: r.6,
         example_en: r.7,
         example_zh: r.8,
+        tag: None,
+        exchange: None,
     })
 }
 
@@ -1340,8 +1398,10 @@ fn parse_dialogue_turn(r: DialogueTurnRaw) -> Result<DialogueTurn> {
     })
 }
 
+#[allow(clippy::too_many_arguments)] // One parameter slice per backup table merged in a single transaction.
 pub(crate) fn upsert_v2_backup_rows(
     conn: &Connection,
+    user_dir: &std::path::Path,
     profile: Option<&LearnerProfile>,
     lexicon_entries: &[LexiconEntry],
     user_word_states: &[UserWordState],
@@ -1355,12 +1415,13 @@ pub(crate) fn upsert_v2_backup_rows(
 ) -> Result<()> {
     if let Some(p) = profile {
         let goals_json = serde_json::to_string(&p.goals)?;
-        conn.execute(
+        let changed = conn.execute(
             "INSERT INTO learner_profile (
                 id, goals_json, cefr_level, daily_minutes, active_wordbook_id, daily_new_words,
                 placement_vocab_est, onboarding_completed, tts_mode, tts_voice, tts_rate,
-                external_ecdict_path, phonetics_onboarding_done, updated_at
-             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                external_ecdict_path, phonetics_onboarding_done, openai_tts_voice,
+                openai_tts_model, desired_retention, day_rollover_hour, listening_material_rate, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                 goals_json = excluded.goals_json,
                 cefr_level = excluded.cefr_level,
@@ -1374,7 +1435,13 @@ pub(crate) fn upsert_v2_backup_rows(
                 tts_rate = excluded.tts_rate,
                 external_ecdict_path = COALESCE(excluded.external_ecdict_path, learner_profile.external_ecdict_path),
                 phonetics_onboarding_done = excluded.phonetics_onboarding_done,
-                updated_at = excluded.updated_at",
+                openai_tts_voice = excluded.openai_tts_voice,
+                openai_tts_model = excluded.openai_tts_model,
+                desired_retention = excluded.desired_retention,
+                day_rollover_hour = excluded.day_rollover_hour,
+                listening_material_rate = excluded.listening_material_rate,
+                updated_at = excluded.updated_at
+             WHERE learner_profile.updated_at <= excluded.updated_at",
             params![
                 goals_json,
                 p.cefr_level.as_str(),
@@ -1384,14 +1451,19 @@ pub(crate) fn upsert_v2_backup_rows(
                 p.placement_vocab_est,
                 i32::from(p.onboarding_completed),
                 p.tts_mode.as_str(),
-                p.tts_voice,
+                p.local_tts_voice,
                 p.tts_rate,
                 p.external_ecdict_path,
                 i32::from(p.phonetics_onboarding_done),
+                p.openai_tts_voice,
+                p.openai_tts_model,
+                p.desired_retention,
+                p.day_rollover_hour,
+                p.listening_material_rate,
                 p.updated_at,
             ],
         )?;
-        report.profile_restored = true;
+        report.profile_restored = changed > 0;
     }
 
     {
@@ -1422,7 +1494,7 @@ pub(crate) fn upsert_v2_backup_rows(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(lemma) DO UPDATE SET
                 surface_sample = COALESCE(excluded.surface_sample, user_word_states.surface_sample),
-                state = excluded.state,
+                state = CASE WHEN excluded.updated_at >= user_word_states.updated_at THEN excluded.state ELSE user_word_states.state END,
                 seen_count = MAX(user_word_states.seen_count, excluded.seen_count),
                 lookup_count = MAX(user_word_states.lookup_count, excluded.lookup_count),
                 updated_at = MAX(user_word_states.updated_at, excluded.updated_at)",
@@ -1550,7 +1622,8 @@ pub(crate) fn upsert_v2_backup_rows(
                 best_score = excluded.best_score,
                 last_step_idx = excluded.last_step_idx,
                 completed_at = excluded.completed_at,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at
+             WHERE unit_progress.updated_at <= excluded.updated_at",
         )?;
         for p in unit_progress {
             let unit_ok: bool = exists_unit.query_row(params![p.unit_id], |r| r.get(0))?;
@@ -1597,9 +1670,8 @@ pub(crate) fn upsert_v2_backup_rows(
     {
         let mut exists_session =
             conn.prepare("SELECT EXISTS(SELECT 1 FROM dialogue_sessions WHERE id = ?1)")?;
-        let mut idx_owner = conn.prepare(
-            "SELECT id FROM dialogue_turns WHERE session_id = ?1 AND turn_idx = ?2",
-        )?;
+        let mut idx_owner =
+            conn.prepare("SELECT id FROM dialogue_turns WHERE session_id = ?1 AND turn_idx = ?2")?;
         let mut stmt = conn.prepare(
             "INSERT INTO dialogue_turns
              (id, session_id, turn_idx, role, text, translation, natural_rewrite, issues_json, hints_json, audio_path, created_at)
@@ -1613,6 +1685,8 @@ pub(crate) fn upsert_v2_backup_rows(
                 hints_json = excluded.hints_json,
                 audio_path = excluded.audio_path",
         )?;
+        let mut existing_dt_audio =
+            conn.prepare("SELECT audio_path FROM dialogue_turns WHERE id = ?1")?;
         for t in dialogue_turns {
             let sid = t.session_id.to_string();
             let tid = t.id.to_string();
@@ -1626,6 +1700,13 @@ pub(crate) fn upsert_v2_backup_rows(
             if existing_id.as_deref().is_some_and(|id| id != tid) {
                 continue;
             }
+            let local_dt: Option<String> = existing_dt_audio
+                .query_row(params![&tid], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let cand_dt = crate::backup::normalize_incoming_opt(user_dir, t.audio_path.as_deref());
+            let merged_dt =
+                crate::backup::merge_audio_path(user_dir, local_dt.as_deref(), cand_dt.as_deref());
             stmt.execute(params![
                 tid,
                 sid,
@@ -1636,7 +1717,7 @@ pub(crate) fn upsert_v2_backup_rows(
                 t.natural_rewrite,
                 t.issues_json,
                 t.hints_json,
-                t.audio_path,
+                merged_dt,
                 t.created_at,
             ])?;
             report.dialogue_turns += 1;

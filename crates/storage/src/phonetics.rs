@@ -20,11 +20,7 @@ impl Storage {
     }
 
     /// Increments play count for `phoneme_id`, promoting `Unseen` -> `Learning` when applicable.
-    pub fn record_phoneme_play(
-        &self,
-        phoneme_id: &str,
-        now_ms: i64,
-    ) -> Result<PhonemeProgress> {
+    pub fn record_phoneme_play(&self, phoneme_id: &str, now_ms: i64) -> Result<PhonemeProgress> {
         let id = phoneme_id.trim().to_ascii_lowercase();
         let mut prog = query_phoneme_progress(&self.conn, &id)?
             .unwrap_or_else(|| PhonemeProgress::new(id.clone()));
@@ -48,10 +44,10 @@ impl Storage {
         let id_b = phoneme_b.trim().to_ascii_lowercase();
         let tx = self.conn.unchecked_transaction()?;
 
-        let mut pa =
-            query_phoneme_progress(&tx, &id_a)?.unwrap_or_else(|| PhonemeProgress::new(id_a.clone()));
-        let mut pb =
-            query_phoneme_progress(&tx, &id_b)?.unwrap_or_else(|| PhonemeProgress::new(id_b.clone()));
+        let mut pa = query_phoneme_progress(&tx, &id_a)?
+            .unwrap_or_else(|| PhonemeProgress::new(id_a.clone()));
+        let mut pb = query_phoneme_progress(&tx, &id_b)?
+            .unwrap_or_else(|| PhonemeProgress::new(id_b.clone()));
         for p in [&mut pa, &mut pb] {
             if correct {
                 p.correct_count += 1;
@@ -115,7 +111,10 @@ impl Storage {
         upsert_phonetics_diagnostic(&self.conn, rec)
     }
 
-    pub fn list_phonetics_diagnostics(&self, limit: usize) -> Result<Vec<PhoneticsDiagnosticRecord>> {
+    pub fn list_phonetics_diagnostics(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PhoneticsDiagnosticRecord>> {
         let lim = limit.max(1) as i64;
         let mut stmt = self.conn.prepare(
             "SELECT id, total_questions, correct_count, weak_packs_json, answers_json, created_at

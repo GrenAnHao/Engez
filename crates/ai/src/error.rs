@@ -30,6 +30,9 @@ pub enum AiError {
 
     #[error("optional feature disabled: {0}")]
     FeatureDisabled(String),
+
+    #[error("transcription cancelled")]
+    Cancelled,
 }
 
 impl AiError {
@@ -43,7 +46,8 @@ impl AiError {
             | Self::JsonParse { .. }
             | Self::Io(_)
             | Self::ProcessFailed { .. }
-            | Self::FeatureDisabled(_) => false,
+            | Self::FeatureDisabled(_)
+            | Self::Cancelled => false,
         }
     }
 }

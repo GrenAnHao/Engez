@@ -97,8 +97,7 @@ pub fn render_drawer(s: &AppState, ui: &UiCtx) -> El {
         .child(Divider::new().build(ui))
         .child(result_slot);
 
-    let top_offset =
-        crate::TITLEBAR_H + ui.window_chrome().map(|w| w.insets.top).unwrap_or(0.0);
+    let top_offset = crate::TITLEBAR_H + ui.window_chrome().map(|w| w.insets.top).unwrap_or(0.0);
 
     Drawer::new("quick-dict-drawer", qd.open, "全局离线快速查词", body)
         .placement(DrawerPlacement::Right)
@@ -128,19 +127,30 @@ fn render_initial_hints(s: &AppState, ui: &UiCtx) -> El {
     });
 
     let recent_block = (!s.quick_dict.recent_queries.is_empty()).then(|| {
-        let chips = s.quick_dict.recent_queries.iter().enumerate().map(|(i, q)| {
-            let term = q.clone();
-            Button::new(q)
-                .key(format!("quick-dict-recent-{i}"))
-                .size(ComponentSize::Small)
-                .on_press(move |st: &mut AppState| st.quick_dict_search_term(&term))
-                .build(ui)
-        });
+        let chips = s
+            .quick_dict
+            .recent_queries
+            .iter()
+            .enumerate()
+            .map(|(i, q)| {
+                let term = q.clone();
+                Button::new(q)
+                    .key(format!("quick-dict-recent-{i}"))
+                    .size(ComponentSize::Small)
+                    .on_press(move |st: &mut AppState| st.quick_dict_search_term(&term))
+                    .build(ui)
+            });
         col()
             .w_full()
             .gap(8.0)
             .child(Text::new("最近查询").secondary().build(ui))
-            .child(Flex::new().wrap(true).gap(FlexGap::Px(6.0)).children(chips).build(ui))
+            .child(
+                Flex::new()
+                    .wrap(true)
+                    .gap(FlexGap::Px(6.0))
+                    .children(chips)
+                    .build(ui),
+            )
     });
 
     col()
@@ -175,10 +185,7 @@ fn render_result(s: &AppState, ui: &UiCtx, res: &QuickDictResult) -> El {
     if nothing_found {
         let speak_q = res.query.clone();
         let shadow_q = res.query.clone();
-        let is_ascii_query = res
-            .query
-            .chars()
-            .any(|c| c.is_ascii_alphabetic());
+        let is_ascii_query = res.query.chars().any(|c| c.is_ascii_alphabetic());
 
         let actions = Flex::new()
             .wrap(true)
@@ -236,10 +243,9 @@ fn render_result(s: &AppState, ui: &UiCtx, res: &QuickDictResult) -> El {
     }
 
     let query_norm = english_core::normalize_tokens(&res.query);
-    let primary_phrase = (res.entry.is_none()
-        && res.query.contains(' ')
-        && !res.phrases.is_empty())
-    .then(|| &res.phrases[0]);
+    let primary_phrase =
+        (res.entry.is_none() && res.query.contains(' ') && !res.phrases.is_empty())
+            .then(|| &res.phrases[0]);
 
     let lemma = res
         .entry
@@ -276,20 +282,32 @@ fn render_result(s: &AppState, ui: &UiCtx, res: &QuickDictResult) -> El {
             meta_tags.push(Tag::new(pos).color(TagColor::Default).build(ui));
         }
         if let Some(cefr) = entry.cefr {
-            meta_tags.push(Tag::new(cefr.as_str()).color(cefr_tag_color(cefr)).build(ui));
+            meta_tags.push(
+                Tag::new(cefr.as_str())
+                    .color(cefr_tag_color(cefr))
+                    .build(ui),
+            );
         }
         if let Some(rank) = entry.freq_rank {
-            meta_tags.push(Tag::new(format!("词频 #{rank}")).color(TagColor::Default).build(ui));
+            meta_tags.push(
+                Tag::new(format!("词频 #{rank}"))
+                    .color(TagColor::Default)
+                    .build(ui),
+            );
         }
     } else if let Some(pp) = primary_phrase {
         meta_tags.push(
-            Tag::new(if pp.from_unit { "本课词组" } else { "高频搭配" })
-                .color(if pp.from_unit {
-                    TagColor::Processing
-                } else {
-                    TagColor::Success
-                })
-                .build(ui),
+            Tag::new(if pp.from_unit {
+                "本课词组"
+            } else {
+                "高频搭配"
+            })
+            .color(if pp.from_unit {
+                TagColor::Processing
+            } else {
+                TagColor::Success
+            })
+            .build(ui),
         );
     }
     meta_tags.push(
@@ -688,13 +706,17 @@ fn render_result(s: &AppState, ui: &UiCtx, res: &QuickDictResult) -> El {
                                     ),
                                 )
                                 .child(
-                                    Tag::new(if dp.from_unit { "本课词组" } else { "高频搭配" })
-                                        .color(if dp.from_unit {
-                                            TagColor::Processing
-                                        } else {
-                                            TagColor::Success
-                                        })
-                                        .build(ui),
+                                    Tag::new(if dp.from_unit {
+                                        "本课词组"
+                                    } else {
+                                        "高频搭配"
+                                    })
+                                    .color(if dp.from_unit {
+                                        TagColor::Processing
+                                    } else {
+                                        TagColor::Success
+                                    })
+                                    .build(ui),
                                 ),
                         )
                         .child(

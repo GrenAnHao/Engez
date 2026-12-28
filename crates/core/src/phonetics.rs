@@ -403,7 +403,7 @@ pub fn parse_canonical_pair_key(key: &str) -> Option<(&str, &str)> {
 
 /// Strips trailing CMUdict lexical stress digits (`0`, `1`, `2`).
 pub fn strip_stress(arpabet: &str) -> &str {
-    arpabet.trim_end_matches(|c| matches!(c, '0' | '1' | '2'))
+    arpabet.trim_end_matches(|c| matches!(c, '0'..='2'))
 }
 
 /// Maps any of the 48 internal phoneme IDs to its canonical ARPABET sequence (stress-free).
@@ -554,7 +554,8 @@ pub fn generate_minimal_pairs(
     }
 
     let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
-    let mut ranked: Vec<((i32, i32, i32, usize, String, String), MinimalPairItem)> = Vec::new();
+    type PairRankKey = (i32, i32, i32, usize, String, String);
+    let mut ranked: Vec<(PairRankKey, MinimalPairItem)> = Vec::new();
     let mut probe: Vec<&str> = Vec::with_capacity(16);
 
     for (word_a, phones_a, lex_a) in &candidates {
@@ -619,7 +620,11 @@ pub fn generate_minimal_pairs(
     }
 
     ranked.sort_by(|a, b| a.0.cmp(&b.0));
-    ranked.into_iter().take(limit).map(|(_, item)| item).collect()
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, item)| item)
+        .collect()
 }
 
 /// Applies mastery promotion rules:
@@ -778,7 +783,10 @@ impl PhoneticsDiagnosticEngine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MinimalPairQueueMode {
     CuratedPack(String),
-    CustomPair { phoneme_a: String, phoneme_b: String },
+    CustomPair {
+        phoneme_a: String,
+        phoneme_b: String,
+    },
     WeakConfusionReview,
 }
 
@@ -913,6 +921,7 @@ impl MinimalPairSession {
         Some((&q.pair, correct))
     }
 
+    #[allow(clippy::should_implement_trait)] // Session cursor advance returning whether a question exists (not Iterator::next).
     pub fn next(&mut self) -> bool {
         if self.index < self.questions.len() {
             self.index += 1;
@@ -1129,8 +1138,8 @@ pub fn extract_weak_phonemes_for_words(
         }
     }
 
-    let mut agg: HashMap<String, (bool, usize, String, Option<String>, Vec<String>)> =
-        HashMap::new();
+    type MissedAgg = (bool, usize, String, Option<String>, Vec<String>);
+    let mut agg: HashMap<String, MissedAgg> = HashMap::new();
 
     for raw_word in missed_words {
         let word = raw_word
@@ -1145,8 +1154,7 @@ pub fn extract_weak_phonemes_for_words(
         let mut seen_in_word: HashSet<String> = HashSet::new();
         for (idx, p) in phones.iter().enumerate() {
             let base = strip_stress(p);
-            let is_final_voiced_stop =
-                idx + 1 == phones.len() && matches!(base, "B" | "D" | "G");
+            let is_final_voiced_stop = idx + 1 == phones.len() && matches!(base, "B" | "D" | "G");
             let Some(entries) = arpabet_to_entries.get(base) else {
                 continue;
             };
@@ -1190,17 +1198,19 @@ pub fn extract_weak_phonemes_for_words(
 
     let mut ranked: Vec<((bool, usize), WeakPhonemeHint)> = agg
         .into_iter()
-        .map(|(phoneme_id, (priority, freq, ipa, pack_id, example_words))| {
-            (
-                (priority, freq),
-                WeakPhonemeHint {
-                    phoneme_id,
-                    ipa,
-                    pack_id,
-                    example_words,
-                },
-            )
-        })
+        .map(
+            |(phoneme_id, (priority, freq, ipa, pack_id, example_words))| {
+                (
+                    (priority, freq),
+                    WeakPhonemeHint {
+                        phoneme_id,
+                        ipa,
+                        pack_id,
+                        example_words,
+                    },
+                )
+            },
+        )
         .collect();
     ranked.sort_by(|a, b| {
         b.0.0
@@ -1282,7 +1292,7 @@ fn phone_stress(phone: &str) -> Option<char> {
     phone
         .bytes()
         .last()
-        .filter(|b| matches!(b, b'0' | b'1' | b'2'))
+        .filter(|b| matches!(b, b'0'..=b'2'))
         .map(char::from)
 }
 
@@ -1422,6 +1432,8 @@ mod tests {
             freq_rank: Some(freq),
             example_en: None,
             example_zh: None,
+            tag: None,
+            exchange: None,
         }
     }
 
@@ -1445,10 +1457,22 @@ mod tests {
     fn minimal_pair_generator_finds_ship_sheep_and_think_sink() {
         let mut lex = HashMap::new();
         lex.insert("ship".to_owned(), mk_lex("ship", "船", CefrLevel::A1, 400));
-        lex.insert("sheep".to_owned(), mk_lex("sheep", "绵羊", CefrLevel::A1, 900));
-        lex.insert("think".to_owned(), mk_lex("think", "思考", CefrLevel::A1, 100));
-        lex.insert("sink".to_owned(), mk_lex("sink", "下沉", CefrLevel::A2, 1800));
-        lex.insert("aaron".to_owned(), mk_lex("aaron", "n. (Aaron)人名", CefrLevel::C1, 20000));
+        lex.insert(
+            "sheep".to_owned(),
+            mk_lex("sheep", "绵羊", CefrLevel::A1, 900),
+        );
+        lex.insert(
+            "think".to_owned(),
+            mk_lex("think", "思考", CefrLevel::A1, 100),
+        );
+        lex.insert(
+            "sink".to_owned(),
+            mk_lex("sink", "下沉", CefrLevel::A2, 1800),
+        );
+        lex.insert(
+            "aaron".to_owned(),
+            mk_lex("aaron", "n. (Aaron)人名", CefrLevel::C1, 20000),
+        );
 
         let cmu = vec![
             mk_cmu("ship", &["SH", "IH1", "P"]),
@@ -1569,12 +1593,31 @@ mod tests {
         let mut cmu = HashMap::new();
         cmu.insert("do".to_owned(), vec!["D".into(), "UW1".into()]);
         cmu.insert("you".to_owned(), vec!["Y".into(), "UW1".into()]);
-        cmu.insert("like".to_owned(), vec!["L".into(), "AY1".into(), "K".into()]);
-        cmu.insert("coffee".to_owned(), vec!["K".into(), "AO1".into(), "F".into(), "IY0".into()]);
-        cmu.insert("where".to_owned(), vec!["W".into(), "EH1".into(), "R".into()]);
+        cmu.insert(
+            "like".to_owned(),
+            vec!["L".into(), "AY1".into(), "K".into()],
+        );
+        cmu.insert(
+            "coffee".to_owned(),
+            vec!["K".into(), "AO1".into(), "F".into(), "IY0".into()],
+        );
+        cmu.insert(
+            "where".to_owned(),
+            vec!["W".into(), "EH1".into(), "R".into()],
+        );
         cmu.insert("is".to_owned(), vec!["IH1".into(), "Z".into()]);
         cmu.insert("the".to_owned(), vec!["DH".into(), "AH0".into()]);
-        cmu.insert("station".to_owned(), vec!["S".into(), "T".into(), "EY1".into(), "SH".into(), "AH0".into(), "N".into()]);
+        cmu.insert(
+            "station".to_owned(),
+            vec![
+                "S".into(),
+                "T".into(),
+                "EY1".into(),
+                "SH".into(),
+                "AH0".into(),
+                "N".into(),
+            ],
+        );
 
         let yes_no = build_intonation_guide("Do you like coffee?", &cmu);
         assert_eq!(yes_no.trailing_direction, IntonationDirection::Rising);
@@ -1592,8 +1635,14 @@ mod tests {
     #[test]
     fn extracts_weak_phonemes_for_missed_words() {
         let mut cmu = HashMap::new();
-        cmu.insert("think".to_owned(), vec!["TH".into(), "IH1".into(), "NG".into(), "K".into()]);
-        cmu.insert("sheep".to_owned(), vec!["SH".into(), "IY1".into(), "P".into()]);
+        cmu.insert(
+            "think".to_owned(),
+            vec!["TH".into(), "IH1".into(), "NG".into(), "K".into()],
+        );
+        cmu.insert(
+            "sheep".to_owned(),
+            vec!["SH".into(), "IY1".into(), "P".into()],
+        );
         let mk_entry = |id: &str, ipa: &str, arpa: &str, priority: bool| PhonemeEntry {
             id: id.to_owned(),
             ipa_us: ipa.to_owned(),
@@ -1654,8 +1703,16 @@ mod tests {
             &catalog,
             &packs,
         );
-        assert!(hints.iter().any(|h| h.phoneme_id == "th" && h.pack_id.as_deref() == Some("cn-dental-fricative")));
-        assert!(hints.iter().any(|h| h.phoneme_id == "iy" && h.pack_id.as_deref() == Some("cn-vowel-ih-iy")));
+        assert!(
+            hints.iter().any(
+                |h| h.phoneme_id == "th" && h.pack_id.as_deref() == Some("cn-dental-fricative")
+            )
+        );
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.phoneme_id == "iy" && h.pack_id.as_deref() == Some("cn-vowel-ih-iy"))
+        );
         assert!(!hints.iter().any(|h| h.phoneme_id == "k"));
     }
 

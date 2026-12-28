@@ -195,7 +195,9 @@ impl AppState {
         let waker = self.waker.clone();
 
         self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || PhonemeAudioStore::ensure_extracted(&target)).await;
+            let res =
+                tokio::task::spawn_blocking(move || PhonemeAudioStore::ensure_extracted(&target))
+                    .await;
             match res {
                 Ok(Ok(_report)) => {
                     let _ = tx.send(AppEvent::PhoneticsAudioReady {
@@ -393,9 +395,9 @@ impl AppState {
                 .minimal_pair_packs()
                 .iter()
                 .find(|pk| {
-                    pk.phoneme_pairs
-                        .iter()
-                        .any(|pair| pair[0] == pa || pair[1] == pa || pair[0] == pb || pair[1] == pb)
+                    pk.phoneme_pairs.iter().any(|pair| {
+                        pair[0] == pa || pair[1] == pa || pair[0] == pb || pair[1] == pb
+                    })
                 })
                 .map(|pk| format!("，推荐改练「{}」", pk.title))
                 .unwrap_or_default();
@@ -454,8 +456,10 @@ impl AppState {
             .collect();
         if wrong_confs.is_empty() {
             self.phonetics.session = None;
-            self.phonetics.custom_empty_notice =
-                Some("当前还没有混淆错题记录，建议先做一次「5 题难点快速诊断」或选择一个难点包。".to_owned());
+            self.phonetics.custom_empty_notice = Some(
+                "当前还没有混淆错题记录，建议先做一次「5 题难点快速诊断」或选择一个难点包。"
+                    .to_owned(),
+            );
             return;
         }
         let lex_map = self.build_lexicon_map();
@@ -489,7 +493,8 @@ impl AppState {
         }
         if items.is_empty() {
             self.phonetics.session = None;
-            self.phonetics.custom_empty_notice = Some("暂未生成混淆对题组，请尝试任一难点包。".to_owned());
+            self.phonetics.custom_empty_notice =
+                Some("暂未生成混淆对题组，请尝试任一难点包。".to_owned());
             return;
         }
         self.phonetics.custom_empty_notice = None;
@@ -515,7 +520,9 @@ impl AppState {
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             hybrid.set_rate(self.phonetics.drill_rate);
             let res = match q.drill_kind {
-                MinimalPairDrillKind::AbChoice => hybrid.tts_mut().speak(&q.spoken_pair.0).map(|_| ()),
+                MinimalPairDrillKind::AbChoice => {
+                    hybrid.tts_mut().speak(&q.spoken_pair.0).map(|_| ())
+                }
                 MinimalPairDrillKind::SameDifferent => {
                     hybrid.play_word_pair_sequence(&q.spoken_pair.0, &q.spoken_pair.1)
                 }

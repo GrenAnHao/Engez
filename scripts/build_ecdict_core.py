@@ -9,8 +9,10 @@ and writes a gzip-9 compressed 7-column TSV to assets/lexicon/ecdict_core.tsv.gz
 
 from __future__ import annotations
 
+import argparse
 import csv
 import gzip
+import sqlite3
 import os
 import re
 import sys
@@ -36,8 +38,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 OUT_PATH = REPO_ROOT / "assets" / "lexicon" / "ecdict_core.tsv.gz"
 
 
-def parse_positive_int(raw: str) -> int:
-    s = (raw or "").strip()
+def parse_positive_int(raw) -> int:
+    s = str(raw if raw is not None else "").strip()
     if not s:
         return 0
     try:
@@ -45,6 +47,46 @@ def parse_positive_int(raw: str) -> int:
         return v if v > 0 else 0
     except ValueError:
         return 0
+
+
+TAG_TOKEN_RE = re.compile(r"^[a-z][a-z0-9]*$")
+EXCHANGE_PART_RE = re.compile(r"^([0-9a-z]{1,2}):([A-Za-z0-9.' -]{1,28})$")
+
+
+def clean_tag(raw_tag: str, max_len: int = 48) -> str:
+    """Keeps clean space-separated lowercase ECDICT tags in appearance order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in (raw_tag or "").lower().split():
+        if TAG_TOKEN_RE.match(tok) and tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    joined = " ".join(out)
+    return joined[:max_len].rsplit(" ", 1)[0] if len(joined) > max_len else joined
+
+
+def clean_exchange(raw_ex: str, max_len: int = 140) -> str:
+    """Keeps valid k:v inflection segments separated by '/', stripping tabs/newlines."""
+    segs: list[str] = []
+    for part in (raw_ex or "").split("/"):
+        part = part.strip().replace("\t", " ").replace("\n", " ")
+        m = EXCHANGE_PART_RE.match(part)
+        if m:
+            key, val = m.group(1), m.group(2).strip()
+            segs.append(f"{key}:{val}")
+    joined = "/".join(segs)
+    if len(joined) <= max_len:
+        return joined
+    # Trim whole segments to fit max_len without cutting a segment in half.
+    acc: list[str] = []
+    cur_len = 0
+    for seg in segs:
+        add = len(seg) if not acc else len(seg) + 1
+        if cur_len + add > max_len:
+            break
+        acc.append(seg)
+        cur_len += add
+    return "/".join(acc)
 
 
 def sanitize_tsv(text: str, max_len: int) -> str:
@@ -183,33 +225,80 @@ def priority_score(
     ) if has_phonetic else (1, 1, 1, 999_999)
 
 
+def iter_sqlite_rows(sqlite_path: str):
+    uri = Path(sqlite_path).resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        cur = conn.execute(
+            "SELECT word, phonetic, pos, definition, translation, oxford, collins, tag, bnc, frq, exchange "
+            "FROM stardict"
+        )
+        for r in cur:
+            yield {
+                "word": r[0],
+                "phonetic": r[1],
+                "pos": r[2],
+                "definition": r[3],
+                "translation": r[4],
+                "oxford": r[5],
+                "collins": r[6],
+                "tag": r[7],
+                "bnc": r[8],
+                "frq": r[9],
+                "exchange": r[10],
+            }
+    finally:
+        conn.close()
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--sqlite",
+        default=None,
+        help="Read from a local official ECDICT stardict.sqlite instead of downloading ecdict.csv",
+    )
+    parser.add_argument(
+        "--out",
+        default=str(OUT_PATH),
+        help="Output gzip TSV path (default: assets/lexicon/ecdict_core.tsv.gz)",
+    )
+    args = parser.parse_args()
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     csv.field_size_limit(min(sys.maxsize, 10_000_000))
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory() as tmp:
-        csv_path = Path(tmp) / "ecdict.csv"
-        print(f"Downloading {ECDICT_CSV_URL} ...")
-        req = urllib.request.Request(
-            ECDICT_CSV_URL,
-            headers={"User-Agent": "Engez-Lexicon-Builder/1.0"},
-        )
-        with urllib.request.urlopen(req, timeout=120) as resp, open(csv_path, "wb") as fh:
-            total = 0
-            while True:
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                fh.write(chunk)
-                total += len(chunk)
-        print(f"Downloaded {total:,} bytes to temp file.")
+        if args.sqlite:
+            print(f"Reading official ECDICT SQLite database from {args.sqlite} ...")
+            rows_iter = iter_sqlite_rows(args.sqlite)
+            source_label = f"SQLite rows from {args.sqlite}"
+        else:
+            csv_path = Path(tmp) / "ecdict.csv"
+            print(f"Downloading {ECDICT_CSV_URL} ...")
+            req = urllib.request.Request(
+                ECDICT_CSV_URL,
+                headers={"User-Agent": "Engez-Lexicon-Builder/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=120) as resp, open(csv_path, "wb") as fh:
+                total = 0
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    total += len(chunk)
+            print(f"Downloaded {total:,} bytes to temp file.")
+            fh = open(csv_path, "r", encoding="utf-8-sig", newline="")
+            rows_iter = csv.DictReader(fh)
+            source_label = "CSV rows"
 
         best: dict[str, tuple[tuple[int, int, int, int], tuple[str, ...]]] = {}
         seen_rows = 0
+        uncompressed_bytes = 0
 
-        with open(csv_path, "r", encoding="utf-8-sig", newline="") as fh:
-            reader = csv.DictReader(fh)
-            for row in reader:
+        try:
+            for row in rows_iter:
                 seen_rows += 1
                 raw_word = (row.get("word") or "").strip()
                 lemma = raw_word.lower()
@@ -223,11 +312,10 @@ def main() -> int:
                 translation = (row.get("translation") or "").strip()
                 if not translation:
                     continue
-                # Must contain at least one Chinese character to ensure a valid zh definition
                 if not any("\u4e00" <= ch <= "\u9fff" for ch in translation):
                     continue
 
-                oxford = (row.get("oxford") or "").strip() == "1"
+                oxford = str(row.get("oxford") or "").strip() == "1"
                 collins = parse_positive_int(row.get("collins") or "")
                 collins = collins if 1 <= collins <= 5 else 0
                 raw_tag = (row.get("tag") or "").strip().lower()
@@ -258,32 +346,41 @@ def main() -> int:
                 freq_rank = frq if frq > 0 else bnc
                 cefr = infer_cefr(tags, oxford, freq_rank)
                 freq_str = str(freq_rank) if freq_rank > 0 else ""
+                tag_str = clean_tag(raw_tag)
+                exchange_str = clean_exchange(row.get("exchange") or "")
 
                 score = priority_score(oxford, collins, tags, freq_rank, bool(phonetic))
-                rec = (lemma, phonetic, pos, zh_meaning, en_brief, cefr, freq_str)
+                rec = (lemma, phonetic, pos, zh_meaning, en_brief, cefr, freq_str, tag_str, exchange_str)
 
                 prev = best.get(lemma)
                 if prev is None or score < prev[0]:
                     best[lemma] = (score, rec)
+        finally:
+            close_fn = getattr(rows_iter, "close", None)
+            if close_fn is not None and not args.sqlite:
+                close_fn()
+            fh_ref = locals().get("fh")
+            if fh_ref is not None and not args.sqlite:
+                fh_ref.close()
 
     sorted_keys = sorted(best.keys())
-    tmp_out = OUT_PATH.with_suffix(".gz.tmp")
+    tmp_out = out_path.with_suffix(out_path.suffix + ".tmp")
     with open(tmp_out, "wb") as raw_fh:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, compresslevel=9, mtime=0) as gz:
             for k in sorted_keys:
-                rec = best[k][1]
-                line = "\t".join(rec) + "\n"
-                gz.write(line.encode("utf-8"))
-    os.replace(tmp_out, OUT_PATH)
+                line = "\t".join(best[k][1]) + "\n"
+                line_b = line.encode("utf-8")
+                uncompressed_bytes += len(line_b)
+                gz.write(line_b)
+    os.replace(tmp_out, out_path)
 
-    out_size = OUT_PATH.stat().st_size
-    print(f"Processed {seen_rows:,} CSV rows -> {len(sorted_keys):,} curated entries.")
-    print(f"Wrote {OUT_PATH} ({out_size:,} bytes, {out_size / (1024 * 1024):.2f} MiB).")
-    for probe in ("ubiquitous", "algorithm", "ephemeral", "study", "studies"):
+    out_size = out_path.stat().st_size
+    print(f"Processed {seen_rows:,} {source_label} -> {len(sorted_keys):,} curated 9-column entries.")
+    print(f"Wrote {out_path} ({out_size:,} bytes gz, {out_size / (1024 * 1024):.3f} MiB; uncompressed {uncompressed_bytes:,} bytes).")
+    for probe in ("abandon", "ubiquitous", "algorithm", "study"):
         entry = best.get(probe)
         print(f"  probe[{probe}]: {entry[1] if entry else None}")
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

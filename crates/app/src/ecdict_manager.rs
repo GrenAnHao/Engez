@@ -4,14 +4,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use english_ai::{AiClient, AiConfig};
 use rune::TextEdit;
+use uuid::Uuid;
 
 use crate::events::{AppEvent, AsyncStatus, ErrorScope};
 use crate::state::{AppState, now_utc_ms};
 
 pub const DEFAULT_ECDICT_DOWNLOAD_URL: &str =
     "https://github.com/skywind3000/ECDICT/releases/download/1.0.28/ecdict-sqlite-28.zip";
-pub const MIRROR_ECDICT_DOWNLOAD_URL: &str =
-    "https://gh-proxy.com/https://github.com/skywind3000/ECDICT/releases/download/1.0.28/ecdict-sqlite-28.zip";
+pub const MIRROR_ECDICT_DOWNLOAD_URL: &str = "https://gh-proxy.com/https://github.com/skywind3000/ECDICT/releases/download/1.0.28/ecdict-sqlite-28.zip";
+
+/// Built-in official and default mirror URLs share the pinned official SHA-256 and byte size
+/// (verified byte-identical); custom mirror URLs get strict size/schema/row-count limits without
+/// pinning the official hash.
+pub fn ecdict_options_for_url(url: &str) -> english_storage::EcdictInstallOptions {
+    let t = url.trim();
+    if t == DEFAULT_ECDICT_DOWNLOAD_URL || t == MIRROR_ECDICT_DOWNLOAD_URL {
+        english_storage::EcdictInstallOptions::official()
+    } else {
+        english_storage::EcdictInstallOptions::default()
+    }
+}
 
 impl AppState {
     // ─── Backup Export, Restore & Cache Maintenance ───────────────────────
@@ -65,7 +77,32 @@ impl AppState {
     }
 
     pub fn clear_tts_cache(&mut self) {
-        match self.paths.clear_tts_cache() {
+        if self.tts_cache_clearing {
+            return;
+        }
+        self.tts_cache_clearing = true;
+        let paths = self.paths.clone();
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                paths.clear_tts_cache().map_err(|e| e.to_string())
+            })
+            .await;
+            let ev = match res {
+                Ok(inner) => AppEvent::TtsCacheCleared(inner),
+                Err(e) => AppEvent::TtsCacheCleared(Err(format!("后台清理任务异常：{e}"))),
+            };
+            let _ = tx.send(ev);
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub(crate) fn on_tts_cache_cleared(&mut self, res: Result<(usize, u64), String>) {
+        self.tts_cache_clearing = false;
+        match res {
             Ok((0, _)) => {
                 self.toast_keyed(
                     "tts-cache-clear",
@@ -135,6 +172,90 @@ impl AppState {
         });
     }
 
+    pub fn export_user_data_zip_to_path(&mut self, out_path: PathBuf) {
+        self.export_status =
+            AsyncStatus::Loading("正在导出完整 ZIP 备份（含个人音频）...".to_owned());
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let out_for_worker = out_path.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                st.export_user_data_zip(&out_for_worker, now_utc_ms())
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+            match res {
+                Ok(Ok(rep)) => {
+                    let _ = tx.send(AppEvent::ZipBackupExported {
+                        path: out_path,
+                        audio_files: rep.audio_files,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Stats,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Stats,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn import_backup_zip_from_path(&mut self, path: PathBuf) {
+        self.import_status = AsyncStatus::Loading("正在校验并恢复 ZIP 备份...".to_owned());
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                st.import_backup_zip(&path).map_err(|e| e.to_string())
+            })
+            .await;
+            match res {
+                Ok(Ok(rep)) => {
+                    let _ = tx.send(AppEvent::ZipBackupImported {
+                        report: rep.records,
+                        extracted_audio: rep.extracted_audio_files,
+                        skipped_audio: rep.skipped_existing_audio_files,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Settings,
+                        message,
+                        retryable: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Settings,
+                        message: e.to_string(),
+                        retryable: false,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
     // ─── Settings: External ECDICT & AI Config Save + Test ────────────────
 
     pub fn attach_external_ecdict_path(&mut self, path: PathBuf) {
@@ -145,17 +266,18 @@ impl AppState {
 
         self.runtime.spawn(async move {
             let path_str = path.to_string_lossy().into_owned();
-            let res = tokio::task::spawn_blocking(move || -> Result<(String, Option<usize>), String> {
-                let mut st = storage.lock().map_err(|e| e.to_string())?;
-                st.attach_external_ecdict(&path)
-                    .map_err(|e| e.to_string())?;
-                profile.external_ecdict_path = Some(path_str.clone());
-                profile.updated_at = now_utc_ms();
-                st.upsert_learner_profile(&profile)
-                    .map_err(|e| e.to_string())?;
-                Ok((path_str, st.external_ecdict_count()))
-            })
-            .await;
+            let res =
+                tokio::task::spawn_blocking(move || -> Result<(String, Option<usize>), String> {
+                    let mut st = storage.lock().map_err(|e| e.to_string())?;
+                    st.attach_external_ecdict(&path)
+                        .map_err(|e| e.to_string())?;
+                    profile.external_ecdict_path = Some(path_str.clone());
+                    profile.updated_at = now_utc_ms();
+                    st.upsert_learner_profile(&profile)
+                        .map_err(|e| e.to_string())?;
+                    Ok((path_str, st.external_ecdict_count()))
+                })
+                .await;
             match res {
                 Ok(Ok((p, entry_count))) => {
                     let count_suffix = entry_count
@@ -209,13 +331,31 @@ impl AppState {
     }
 
     pub fn download_and_attach_ecdict_from_url(&mut self, url: String) {
+        let trimmed = url.trim().to_owned();
+        let opts = ecdict_options_for_url(&trimmed);
+        self.download_and_attach_ecdict_with_options(trimmed, opts);
+    }
+
+    /// Orchestrates layered download + candidate validation + atomic install.
+    ///
+    /// - HTTP streaming download runs in `english-ai` (writes unique `.download.tmp`, cleans on error/cancel).
+    /// - Extraction + hash/schema/row-count validation runs in `english-storage` WITHOUT `storage.lock()`
+    ///   and WITHOUT detaching or touching the currently attached dictionary.
+    /// - Only after validation succeeds do we briefly lock `storage` to swap and attach (with `.prev` rollback).
+    pub fn download_and_attach_ecdict_with_options(
+        &mut self,
+        url: String,
+        mut opts: english_storage::EcdictInstallOptions,
+    ) {
         if self.settings_draft.ecdict_downloading {
             return;
         }
         let trimmed = url.trim().to_owned();
         if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-            self.settings_draft.ecdict_notice =
-                Some((false, "请输入有效的 http:// 或 https:// 下载地址。".to_owned()));
+            self.settings_draft.ecdict_notice = Some((
+                false,
+                "请输入有效的 http:// 或 https:// 下载地址。".to_owned(),
+            ));
             return;
         }
 
@@ -229,210 +369,142 @@ impl AppState {
         self.settings_draft.ecdict_notice = None;
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.ecdict_cancel_flag = Some(Arc::clone(&cancel_flag));
+        opts.cancel_flag = Some(Arc::clone(&cancel_flag));
 
         let storage = Arc::clone(&self.storage);
-        let mut profile = self.profile.clone();
         let dict_dir = self.paths.dict_dir.clone();
         let dest = self.paths.default_ecdict_path();
+        let zip_tmp = dict_dir.join(format!("ecdict-{}.download.tmp", Uuid::new_v4()));
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
 
         self.runtime.spawn(async move {
-            let zip_tmp = dict_dir.join("ecdict.download.tmp");
-            let sqlite_tmp = dict_dir.join("ecdict.sqlite.tmp");
             const CANCELLED: &str = "__CANCELLED__";
 
-            let run = async {
-                use tokio::io::AsyncWriteExt as _;
-
-                tokio::fs::create_dir_all(&dict_dir)
-                    .await
-                    .map_err(|e| format!("创建词典目录失败：{e}"))?;
-
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(600))
-                    .build()
-                    .map_err(|e| format!("初始化下载客户端失败：{e}"))?;
-
-                let mut resp = client
-                    .get(&trimmed)
-                    .send()
-                    .await
-                    .map_err(|e| format!("请求下载失败：{e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("下载源返回错误状态 HTTP {}", resp.status().as_u16()));
-                }
-
-                let total_bytes = resp.content_length();
-                let mut file = tokio::fs::File::create(&zip_tmp)
-                    .await
-                    .map_err(|e| format!("创建临时下载文件失败：{e}"))?;
-
-                let mut downloaded: u64 = 0;
-                let mut last_notified: u64 = 0;
-                while let Some(chunk) = resp
-                    .chunk()
-                    .await
-                    .map_err(|e| format!("读取下载流失败：{e}"))?
-                {
-                    if cancel_flag.load(Ordering::SeqCst) {
-                        return Err(CANCELLED.to_owned());
-                    }
-                    file.write_all(&chunk)
-                        .await
-                        .map_err(|e| format!("写入下载文件失败：{e}"))?;
-                    downloaded = downloaded.saturating_add(chunk.len() as u64);
-                    if downloaded.saturating_sub(last_notified) >= 512 * 1024
-                        || total_bytes.is_some_and(|t| downloaded >= t)
-                    {
-                        last_notified = downloaded;
-                        let mb_done = downloaded as f64 / (1024.0 * 1024.0);
-                        let stage = match total_bytes {
-                            Some(total) if total > 0 => {
-                                let mb_total = total as f64 / (1024.0 * 1024.0);
-                                format!("正在下载 {mb_done:.1} / {mb_total:.1} MB...")
+            let run: Result<(String, usize), String> = async {
+                // 1. Stream download via english-ai (no direct reqwest/zip in english-app).
+                let tx_prog = tx.clone();
+                let dl_res = english_ai::download_to_file_with_progress(
+                    english_ai::DownloadRequest {
+                        url: trimmed.clone(),
+                        dest_path: zip_tmp.clone(),
+                        max_bytes: opts.max_zip_bytes,
+                        timeout_secs: 900,
+                        cancel_flag: opts.cancel_flag.clone(),
+                    },
+                    move |downloaded, total| {
+                        let dmb = downloaded as f64 / (1024.0 * 1024.0);
+                        let stage = match total {
+                            Some(t) if t > 0 => {
+                                let tmb = t as f64 / (1024.0 * 1024.0);
+                                format!("正在下载 {dmb:.1} / {tmb:.1} MB...")
                             }
-                            _ => format!("正在下载 {mb_done:.1} MB..."),
+                            _ => format!("正在下载 {dmb:.1} MB..."),
                         };
-                        let _ = tx.send(AppEvent::EcdictDownloadProgress {
+                        let _ = tx_prog.send(AppEvent::EcdictDownloadProgress {
                             downloaded_bytes: downloaded,
-                            total_bytes,
+                            total_bytes: total,
                             stage,
                         });
-                        if let Some(w) = &waker {
-                            w();
-                        }
-                    }
-                }
-                file.flush()
-                    .await
-                    .map_err(|e| format!("刷新下载文件失败：{e}"))?;
-                drop(file);
-
-                let _ = tx.send(AppEvent::EcdictDownloadProgress {
-                    downloaded_bytes: 92,
-                    total_bytes: Some(100),
-                    stage: "正在解压 SQLite 词典文件...".to_owned(),
-                });
-                if let Some(w) = &waker {
-                    w();
-                }
-
-                let zip_tmp_c = zip_tmp.clone();
-                let sqlite_tmp_c = sqlite_tmp.clone();
-                let dest_c = dest.clone();
-                let tx_c = tx.clone();
-                let waker_c = waker.clone();
-                let cancel_flag_c = Arc::clone(&cancel_flag);
-                let res = tokio::task::spawn_blocking(
-                    move || -> Result<(String, Option<usize>), String> {
-                        if cancel_flag_c.load(Ordering::SeqCst) {
-                            return Err(CANCELLED.to_owned());
-                        }
-                        let zfile = std::fs::File::open(&zip_tmp_c)
-                            .map_err(|e| format!("打开下载压缩包失败：{e}"))?;
-                        let mut archive = zip::ZipArchive::new(zfile)
-                            .map_err(|e| format!("解析 ZIP 压缩包失败：{e}"))?;
-                        let mut db_idx = None;
-                        for i in 0..archive.len() {
-                            let entry = archive
-                                .by_index(i)
-                                .map_err(|e| format!("读取压缩包条目失败：{e}"))?;
-                            if entry.is_dir() {
-                                continue;
-                            }
-                            let lower = entry.name().to_ascii_lowercase();
-                            if lower.contains("__macosx/") {
-                                continue;
-                            }
-                            if lower.ends_with(".db") || lower.ends_with(".sqlite") {
-                                db_idx = Some(i);
-                                break;
-                            }
-                        }
-                        let Some(idx) = db_idx else {
-                            return Err(
-                                "压缩包中未找到 .db 或 .sqlite 词典文件".to_owned(),
-                            );
-                        };
-                        {
-                            let mut entry = archive
-                                .by_index(idx)
-                                .map_err(|e| format!("读取词典条目失败：{e}"))?;
-                            let mut out = std::fs::File::create(&sqlite_tmp_c)
-                                .map_err(|e| format!("创建临时词典文件失败：{e}"))?;
-                            std::io::copy(&mut entry, &mut out)
-                                .map_err(|e| format!("解压词典文件失败：{e}"))?;
-                        }
-                        drop(archive);
-                        let _ = std::fs::remove_file(&zip_tmp_c);
-
-                        let _ = tx_c.send(AppEvent::EcdictDownloadProgress {
-                            downloaded_bytes: 98,
-                            total_bytes: Some(100),
-                            stage: "正在校验并挂载词典...".to_owned(),
-                        });
-                        if let Some(w) = &waker_c {
-                            w();
-                        }
-
-                        if cancel_flag_c.load(Ordering::SeqCst) {
-                            return Err(CANCELLED.to_owned());
-                        }
-                        let mut st = storage.lock().map_err(|e| e.to_string())?;
-                        // Detach before replacing on Windows so SQLite releases the file handle.
-                        st.detach_external_ecdict();
-                        if dest_c.exists() {
-                            let _ = std::fs::remove_file(&dest_c);
-                        }
-                        std::fs::rename(&sqlite_tmp_c, &dest_c)
-                            .map_err(|e| format!("保存词典文件失败：{e}"))?;
-                        if let Err(e) = st.attach_external_ecdict(&dest_c) {
-                            let _ = std::fs::remove_file(&dest_c);
-                            return Err(format!("词典结构校验失败：{e}"));
-                        }
-                        let dest_str = dest_c.to_string_lossy().into_owned();
-                        profile.external_ecdict_path = Some(dest_str.clone());
-                        profile.updated_at = now_utc_ms();
-                        st.upsert_learner_profile(&profile)
-                            .map_err(|e| e.to_string())?;
-                        Ok((dest_str, st.external_ecdict_count()))
                     },
                 )
-                .await
-                .map_err(|e| format!("解压任务异常：{e}"))?;
-                res
+                .await;
+
+                if let Err(e) = dl_res {
+                    return Err(if matches!(e, english_ai::AiError::Cancelled) {
+                        CANCELLED.to_owned()
+                    } else {
+                        format!("下载失败：{e}")
+                    });
+                }
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Err(CANCELLED.to_owned());
+                }
+
+                // 2. Extract + validate candidate in background WITHOUT Storage lock and WITHOUT touching old dict.
+                let _ = tx.send(AppEvent::EcdictDownloadProgress {
+                    downloaded_bytes: 100,
+                    total_bytes: Some(100),
+                    stage: "正在解压并预校验词典（当前词典保持可用）...".to_owned(),
+                });
+                let zip_c = zip_tmp.clone();
+                let dest_c = dest.clone();
+                let opts_c = opts.clone();
+                let prep = tokio::task::spawn_blocking(move || {
+                    english_storage::prepare_ecdict_candidate_from_zip(&zip_c, &dest_c, &opts_c)
+                })
+                .await;
+                let mut cand = match prep {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(english_storage::StorageError::Cancelled)) => {
+                        return Err(CANCELLED.to_owned());
+                    }
+                    Ok(Err(e)) => return Err(e.to_string()),
+                    Err(e) => return Err(format!("词典预校验任务异常：{e}")),
+                };
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Err(CANCELLED.to_owned());
+                }
+
+                // 3. Brief lock for atomic swap + attach + profile path update.
+                let dest_for_lock = dest.clone();
+                let tx2 = tx.clone();
+                let _ = tx2.send(AppEvent::EcdictDownloadProgress {
+                    downloaded_bytes: 100,
+                    total_bytes: Some(100),
+                    stage: "正在原子替换并挂载词典...".to_owned(),
+                });
+                let swap = tokio::task::spawn_blocking(move || -> Result<(String, usize), String> {
+                    let mut st = storage.lock().map_err(|e| e.to_string())?;
+                    let installed_count = st
+                        .install_validated_ecdict_candidate(&mut cand, &dest_for_lock)
+                        .map_err(|e| e.to_string())?;
+                    let dest_str = dest_for_lock.to_string_lossy().into_owned();
+                    let mut prof = st
+                        .get_learner_profile()
+                        .map_err(|e| e.to_string())?
+                        .unwrap_or_default();
+                    prof.external_ecdict_path = Some(dest_str.clone());
+                    prof.updated_at = now_utc_ms().max(prof.updated_at.saturating_add(1));
+                    st.upsert_learner_profile(&prof)
+                        .map_err(|e| e.to_string())?;
+                    Ok((dest_str, installed_count))
+                })
+                .await;
+                match swap {
+                    Ok(Ok(ok)) => Ok(ok),
+                    Ok(Err(message)) => Err(message),
+                    Err(e) => Err(format!("词典替换任务异常：{e}")),
+                }
             }
             .await;
 
-            match run {
-                Ok((p, entry_count)) => {
-                    let count_suffix = entry_count
-                        .map(|c| format!("（{c} 词条）"))
-                        .unwrap_or_default();
-                    let _ = tx.send(AppEvent::EcdictStatusChanged {
-                        attached: true,
-                        path: Some(p.clone()),
-                        entry_count,
-                        message: format!("已下载并挂载完整 ECDICT{count_suffix}：{p}"),
-                    });
-                }
+            let _ = tokio::fs::remove_file(&zip_tmp).await;
+
+            let ev = match run {
+                Ok((dest_str, entry_count)) => AppEvent::EcdictStatusChanged {
+                    attached: true,
+                    path: Some(dest_str.clone()),
+                    entry_count: Some(entry_count),
+                    message: format!(
+                        "已下载并挂载完整 ECDICT（{entry_count} 词条，已通过完整性校验）：{dest_str}"
+                    ),
+                },
                 Err(message) => {
-                    let _ = std::fs::remove_file(&zip_tmp);
-                    let _ = std::fs::remove_file(&sqlite_tmp);
                     let display_msg = if message == CANCELLED {
-                        "已取消完整 ECDICT 下载，继续使用内置离线词典。".to_owned()
+                        "已取消完整 ECDICT 下载，当前词典未受影响。".to_owned()
                     } else {
-                        format!("下载或挂载失败：{message}")
+                        format!("下载或安装失败（原有词典未受影响）：{message}")
                     };
-                    let _ = tx.send(AppEvent::EcdictStatusChanged {
+                    AppEvent::EcdictStatusChanged {
                         attached: prev_attached,
                         path: prev_path,
                         entry_count: prev_count,
                         message: display_msg,
-                    });
+                    }
                 }
-            }
+            };
+            let _ = tx.send(ev);
             if let Some(w) = waker {
                 w();
             }
@@ -489,6 +561,15 @@ impl AppState {
             .ok()
             .filter(|&v| v > 0)
             .unwrap_or(30);
+        let whisper_timeout_secs = self
+            .settings_draft
+            .whisper_timeout_secs_edit
+            .text
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| self.ai_config.whisper_timeout_secs.max(1));
         let bin_str = self.settings_draft.whisper_cpp_bin_edit.text.trim();
         let model_path_str = self.settings_draft.whisper_cpp_model_edit.text.trim();
 
@@ -503,10 +584,16 @@ impl AppState {
             chat_path: self.settings_draft.chat_path_edit.text.trim().to_owned(),
             api_key: self.settings_draft.api_key_edit.text.trim().to_owned(),
             model: self.settings_draft.model_edit.text.trim().to_owned(),
-            whisper_model: self.settings_draft.whisper_model_edit.text.trim().to_owned(),
+            whisper_model: self
+                .settings_draft
+                .whisper_model_edit
+                .text
+                .trim()
+                .to_owned(),
             whisper_cpp_bin: (!bin_str.is_empty()).then(|| PathBuf::from(bin_str)),
             whisper_cpp_model: (!model_path_str.is_empty()).then(|| PathBuf::from(model_path_str)),
             timeout_secs,
+            whisper_timeout_secs,
         };
 
         if let Err(e) = file_cfg.save_to_file(&self.paths.config_path) {

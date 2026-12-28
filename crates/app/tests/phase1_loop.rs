@@ -30,7 +30,10 @@ fn wait_for_events(state: &mut AppState, expected_min: usize) {
             std::thread::sleep(Duration::from_millis(15));
         }
     }
-    assert!(seen >= expected_min, "expected >= {expected_min} events, got {seen}");
+    assert!(
+        seen >= expected_min,
+        "expected >= {expected_min} events, got {seen}"
+    );
 }
 
 async fn spawn_word_explain_server() -> String {
@@ -178,7 +181,10 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
     state.vocab_manual_card_type = CardType::Sentence;
     state.create_card_for_selected_vocab();
     wait_for_events(&mut state, 2); // CardSaved + SnapshotLoaded
-    assert_eq!(state.card_counts_by_item.get(&first_item_id).copied(), Some(2));
+    assert_eq!(
+        state.card_counts_by_item.get(&first_item_id).copied(),
+        Some(2)
+    );
 
     // Render smoke test across Phase 1 routes including offline reader lookup card.
     state.set_reader_selection(
@@ -197,7 +203,12 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
     );
 
     let theme = state.theme();
-    let ui = UiCtx::new(theme, state.locale.clone(), state.store.clone(), Rc::clone(&state.host));
+    let ui = UiCtx::new(
+        theme,
+        state.locale.clone(),
+        state.store.clone(),
+        Rc::clone(&state.host),
+    );
     for route in [
         NavRoute::Practice(english_app::PracticeTab::MyMaterials),
         NavRoute::Library,

@@ -66,7 +66,14 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
             break;
         }
         if step == GuidedStep::UnitDrill {
-            let exs = state.guided.as_ref().unwrap().unit.payload.exercises.clone();
+            let exs = state
+                .guided
+                .as_ref()
+                .unwrap()
+                .unit
+                .payload
+                .exercises
+                .clone();
             for ex in exs {
                 let ans = match ex.kind {
                     ExerciseKind::MultipleChoice => ex.answer,
@@ -81,25 +88,29 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
     }
 
     let first_a1_id = first_a1.id.clone();
-    common::wait_until(&mut state, "A1 unit Completed persisted in memory and SQLite", |s| {
-        let mem_ok = s
-            .unit_progress
-            .get(&first_a1_id)
-            .is_some_and(|p| p.stage == UnitStage::Completed && p.best_score == Some(100));
-        let db_ok = s
-            .storage
-            .lock()
-            .unwrap()
-            .list_unit_progress()
-            .unwrap()
-            .into_iter()
-            .any(|p| {
-                p.unit_id == first_a1_id
-                    && p.stage == UnitStage::Completed
-                    && p.best_score == Some(100)
-            });
-        mem_ok && db_ok
-    });
+    common::wait_until(
+        &mut state,
+        "A1 unit Completed persisted in memory and SQLite",
+        |s| {
+            let mem_ok = s
+                .unit_progress
+                .get(&first_a1_id)
+                .is_some_and(|p| p.stage == UnitStage::Completed && p.best_score == Some(100));
+            let db_ok = s
+                .storage
+                .lock()
+                .unwrap()
+                .list_unit_progress()
+                .unwrap()
+                .into_iter()
+                .any(|p| {
+                    p.unit_id == first_a1_id
+                        && p.stage == UnitStage::Completed
+                        && p.best_score == Some(100)
+                });
+            mem_ok && db_ok
+        },
+    );
     let prog = state.unit_progress.get(&first_a1.id).unwrap();
     assert_eq!(prog.stage, UnitStage::Completed);
     assert_eq!(prog.best_score, Some(100));
@@ -470,14 +481,28 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
 
     // Advance past Sentence card (card 1) to Listening card (card 2).
     assert_eq!(
-        state.guided.as_ref().unwrap().warmup_queue.first().unwrap().id,
+        state
+            .guided
+            .as_ref()
+            .unwrap()
+            .warmup_queue
+            .first()
+            .unwrap()
+            .id,
         sent_card_id
     );
     state.guided_rate_warmup_card(Rating::Easy);
 
     // 4. Listening card never leaks raw JSON in Choice or Typing mode.
     assert_eq!(
-        state.guided.as_ref().unwrap().warmup_queue.first().unwrap().id,
+        state
+            .guided
+            .as_ref()
+            .unwrap()
+            .warmup_queue
+            .first()
+            .unwrap()
+            .id,
         listen_card_id
     );
     state.guided_set_warmup_mode(WarmupModePreference::Choice);
@@ -543,10 +568,7 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
     state.start_guided_session(&cafe_unit.id);
 
     // Jump to UnitDrill.
-    while state
-        .guided
-        .as_ref()
-        .and_then(|g| g.session.current_step())
+    while state.guided.as_ref().and_then(|g| g.session.current_step())
         != Some(&GuidedStep::UnitDrill)
     {
         state.guided_next_step();
@@ -572,7 +594,10 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
 
     let shuffled = shuffled_exercise_options(&wo_ex);
     assert_eq!(shuffled.len(), wo_ex.options.len());
-    assert_ne!(shuffled, wo_ex.options, "word order tiles should be shuffled");
+    assert_ne!(
+        shuffled, wo_ex.options,
+        "word order tiles should be shuffled"
+    );
 
     // Typo on duplicate "you" underlines ONLY the second "you" (bytes 15..18).
     let bad_attempt = "thank you, for you help";
@@ -717,11 +742,8 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
 fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
     let dir = tempdir().unwrap();
     let paths = AppPaths::from_root(dir.path().to_path_buf());
-    let mut state = AppState::new_with_paths(
-        paths,
-        AiConfig::default(),
-        Rc::new(antd_rune::NoopHost),
-    );
+    let mut state =
+        AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
     state.speaking_seed_attempted = true;
     let now_ms = Utc::now().timestamp_millis();
 
@@ -793,8 +815,15 @@ fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
         let gs = state.guided.as_ref().unwrap();
         let active = gs.active_drill_indices();
         assert_eq!(active.len(), expected_non_dictation);
-        assert!(active.len() < a2_unit.payload.exercises.len(), "A2 should exclude dictation exercise");
-        assert!(active.iter().all(|&i| a2_unit.payload.exercises[i].kind != ExerciseKind::Dictation));
+        assert!(
+            active.len() < a2_unit.payload.exercises.len(),
+            "A2 should exclude dictation exercise"
+        );
+        assert!(
+            active
+                .iter()
+                .all(|&i| a2_unit.payload.exercises[i].kind != ExerciseKind::Dictation)
+        );
         let ch = gs.warmup_challenge.as_ref().unwrap();
         assert_eq!(ch.meta.english_target, "algorithm");
         assert!(
@@ -822,10 +851,7 @@ fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
     assert_eq!(state.guided.as_ref().unwrap().warmup_done, 2);
 
     // 3. Answer ONLY the 2 filtered drills and verify final_score == 100.
-    while state
-        .guided
-        .as_ref()
-        .and_then(|g| g.session.current_step())
+    while state.guided.as_ref().and_then(|g| g.session.current_step())
         != Some(&GuidedStep::UnitDrill)
     {
         state.guided_next_step();
@@ -841,11 +867,7 @@ fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
     for ex in active_exs {
         state.guided_check_exercise(&ex.id, ex.answer);
     }
-    while state
-        .guided
-        .as_ref()
-        .and_then(|g| g.session.current_step())
-        != Some(&GuidedStep::Summary)
+    while state.guided.as_ref().and_then(|g| g.session.current_step()) != Some(&GuidedStep::Summary)
     {
         state.guided_next_step();
     }
@@ -878,11 +900,8 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
 
     let dir = tempdir().unwrap();
     let paths = AppPaths::from_root(dir.path().to_path_buf());
-    let mut state = AppState::new_with_paths(
-        paths,
-        AiConfig::default(),
-        Rc::new(antd_rune::NoopHost),
-    );
+    let mut state =
+        AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
     state.speaking_seed_attempted = true;
     let now_ms = Utc::now().timestamp_millis();
 
@@ -1010,8 +1029,7 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
     // Rate card via FSRS and verify elapsed_ms persisted via incremental refresh.
     state.rate_current_card(Rating::Good);
     common::wait_until(&mut state, "review rating persisted", |s| {
-        s.reviews.len() == 1
-            && s.storage.lock().unwrap().list_all_reviews().unwrap().len() == 1
+        s.reviews.len() == 1 && s.storage.lock().unwrap().list_all_reviews().unwrap().len() == 1
     });
     let reviews = state.storage.lock().unwrap().list_all_reviews().unwrap();
     assert_eq!(reviews.len(), 1);
@@ -1025,10 +1043,7 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
         .unwrap()
         .clone();
     state.start_guided_session(&cafe.id);
-    while state
-        .guided
-        .as_ref()
-        .and_then(|g| g.session.current_step())
+    while state.guided.as_ref().and_then(|g| g.session.current_step())
         != Some(&GuidedStep::UnitSpeaking)
     {
         state.guided_next_step();
@@ -1036,7 +1051,13 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
     state.guided.as_mut().unwrap().speaking_user_edit =
         rune::TextEdit::new("Hello, a small tea please, can I pay by card?");
     state.guided_speaking_check_text();
-    let chk = state.guided.as_ref().unwrap().speaking_check.as_ref().unwrap();
+    let chk = state
+        .guided
+        .as_ref()
+        .unwrap()
+        .speaking_check
+        .as_ref()
+        .unwrap();
     assert!(chk.passed);
     assert_eq!(chk.coverage_pct, 100);
     let _ = build_shell(&state, &ui);
@@ -1057,9 +1078,7 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
             .unwrap()
             .into_iter()
             .any(|p| {
-                p.unit_id == cafe_id
-                    && p.stage == UnitStage::InProgress
-                    && p.best_score == Some(0)
+                p.unit_id == cafe_id && p.stage == UnitStage::InProgress && p.best_score == Some(0)
             });
         mem_ok && db_ok
     });
@@ -1082,11 +1101,8 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
 fn batch_enroll_unit_key_vocab_deduplicates_and_renders_in_guided_and_reader() {
     let dir = tempdir().unwrap();
     let paths = AppPaths::from_root(dir.path().to_path_buf());
-    let mut state = AppState::new_with_paths(
-        paths,
-        AiConfig::default(),
-        Rc::new(antd_rune::NoopHost),
-    );
+    let mut state =
+        AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
     state.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
 
@@ -1125,10 +1141,7 @@ fn batch_enroll_unit_key_vocab_deduplicates_and_renders_in_guided_and_reader() {
         Rc::clone(&state.host),
     );
     state.start_guided_session(&unit.id);
-    while state
-        .guided
-        .as_ref()
-        .and_then(|g| g.session.current_step())
+    while state.guided.as_ref().and_then(|g| g.session.current_step())
         != Some(&GuidedStep::UnitVocab)
     {
         state.guided_next_step();

@@ -29,8 +29,19 @@ impl<T> AsyncStatus<T> {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DeletionSummary {
+    pub material_ids: Vec<Uuid>,
+    pub item_ids: Vec<Uuid>,
+    pub card_ids: Vec<Uuid>,
+    pub shadowing_ids: Vec<Uuid>,
+    pub removed_files: usize,
+    pub kept_files: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct AppSnapshot {
+    pub refresh_id: u64,
     // v1 tables & aggregates
     pub materials: Vec<Material>,
     pub items: Vec<Item>,
@@ -66,6 +77,7 @@ pub struct AppSnapshot {
 
 #[derive(Debug, Clone)]
 pub struct CardsAndStatsSnapshot {
+    pub refresh_id: u64,
     pub items: Vec<Item>,
     pub cards: Vec<Card>,
     pub card_counts_by_item: HashMap<Uuid, usize>,
@@ -77,6 +89,7 @@ pub struct CardsAndStatsSnapshot {
 
 #[derive(Debug, Clone)]
 pub struct MistakesSnapshot {
+    pub refresh_id: u64,
     pub mistakes: Vec<Mistake>,
     pub items: Vec<Item>,
     pub cards: Vec<Card>,
@@ -282,6 +295,47 @@ pub enum AppEvent {
     QuickDictReady {
         request_seq: u64,
         result: crate::state_quick_dict::QuickDictResult,
+    },
+    TtsCacheCleared(Result<(usize, u64), String>),
+    AsrCancelled {
+        scope: ErrorScope,
+        seq: u64,
+    },
+    ShadowingAsrSoftFallback {
+        attempt_id: Uuid,
+        seq: u64,
+        message: Option<String>,
+    },
+    ShadowingAsrFailed {
+        attempt_id: Uuid,
+        seq: u64,
+        message: String,
+    },
+    UserRecordsDeleted(DeletionSummary),
+    UserRecordDeleteFailed {
+        scope: ErrorScope,
+        message: String,
+        retryable: bool,
+    },
+    ZipBackupExported {
+        path: PathBuf,
+        audio_files: usize,
+    },
+    ZipBackupImported {
+        report: ImportBackupReport,
+        extracted_audio: usize,
+        skipped_audio: usize,
+    },
+    AsrInstallProgress {
+        percent: f32,
+        stage: String,
+    },
+    AsrInstallFinished {
+        ok: bool,
+        cancelled: bool,
+        message: String,
+        bin_path: Option<PathBuf>,
+        model_path: Option<PathBuf>,
     },
     Error {
         scope: ErrorScope,

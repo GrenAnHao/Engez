@@ -23,13 +23,21 @@ const BUILTIN_PHRASES: &[(&str, &str, &str)] = &[
     ("excuse me", "打扰一下；劳驾", "礼貌引起注意或借过"),
     ("here you go", "给您；拿好", "递物品时最自然口语"),
     ("book a room", "预订房间", "book 在此作动词"),
-    ("check in", "办理入住 / 登机 / 签到", "常搭配 at the front desk"),
+    (
+        "check in",
+        "办理入住 / 登机 / 签到",
+        "常搭配 at the front desk",
+    ),
     ("check out", "退房；查看；结账", "酒店/商店/代码审查通用"),
     ("wake up", "醒来", "强调恢复清醒"),
     ("get up", "起床", "强调离开床"),
     ("work out", "锻炼；解决；算出", "一词多义高频短语动词"),
     ("due to", "由于；因为", "后接名词或名词短语"),
-    ("works for me", "对我很合适；没问题", "约时间/方案确认高频句"),
+    (
+        "works for me",
+        "对我很合适；没问题",
+        "约时间/方案确认高频句",
+    ),
     ("look forward to", "期待……", "后接名词或动名词 -ing"),
     ("figure out", "弄清楚；想明白", "解决具体问题时常用"),
     ("make sense", "讲得通；有道理", "口语赞同/理解高频表达"),
@@ -44,7 +52,11 @@ const BUILTIN_PHRASES: &[(&str, &str, &str)] = &[
     ("give up", "放弃", "后接名词或动名词 -ing"),
     ("get along", "相处融洽", "get along with sb."),
     ("point out", "指出；点明", "评审或讨论常用"),
-    ("set up", "建立；配置；安排", "如 set up a meeting / environment"),
+    (
+        "set up",
+        "建立；配置；安排",
+        "如 set up a meeting / environment",
+    ),
     ("in advance", "提前；预先", "预约/通知高频搭配"),
     ("as soon as", "一……就……", "引导时间状语从句"),
     ("by the way", "顺便说一下", "转换话题口语衔接"),
@@ -61,7 +73,11 @@ const BUILTIN_PHRASES: &[(&str, &str, &str)] = &[
     ("make sure", "确保；务必核实", "后接 that 从句"),
     ("no matter", "无论；不管", "no matter what/how/when"),
     ("run out of", "用光；耗尽", "后接时间/电量/材料"),
-    ("take advantage of", "充分利用；抓住……优势", "表达善用资源或机会"),
+    (
+        "take advantage of",
+        "充分利用；抓住……优势",
+        "表达善用资源或机会",
+    ),
     ("bring up", "提出（话题）；抚养", "会议讨论中常用"),
     ("break down", "拆解；故障；情绪崩溃", "break down a task"),
     ("cut down", "削减；减少", "cut down on sugar / cost"),
@@ -85,7 +101,11 @@ const BUILTIN_PHRASES: &[(&str, &str, &str)] = &[
     ("right away", "立刻；马上", "回应请求常用"),
     ("so far", "到目前为止", "常配合现在完成时"),
     ("get used to", "逐渐习惯于……", "后接名词或动名词 -ing"),
-    ("used to", "过去常常；习惯于", "注意区分 used to do 与 be used to doing"),
+    (
+        "used to",
+        "过去常常；习惯于",
+        "注意区分 used to do 与 be used to doing",
+    ),
     ("be able to", "能够；可以", "可灵活用于各种时态"),
     ("in general", "总体而言；一般来说", "归纳概括衔接词"),
     ("in particular", "尤其；特别地", "聚焦重点"),
@@ -104,12 +124,20 @@ const BUILTIN_PHRASES: &[(&str, &str, &str)] = &[
     ("find out", "查明；发现", "强调查证结果"),
     ("reach out", "主动联系；伸手", "商务沟通高频短语"),
     ("pay attention to", "注意；留意", "后接名词或动名词"),
-    ("have a discussion", "进行讨论", "比中式 make a discuss 地道"),
+    (
+        "have a discussion",
+        "进行讨论",
+        "比中式 make a discuss 地道",
+    ),
     ("make a decision", "做出决定", "固定动宾搭配"),
     ("take notes", "做笔记", "课堂/会议高频"),
     ("a glass of", "一杯（水/果汁）", "不可数液体量化搭配"),
     ("at the corner", "在拐角处", "指路定位搭配"),
-    ("straight down", "沿着……直走", "如 straight down this street"),
+    (
+        "straight down",
+        "沿着……直走",
+        "如 straight down this street",
+    ),
     ("what time", "几点；什么时候", "询问具体时刻"),
     ("would like", "想要（礼貌表达）", "比 want 更礼貌自然"),
     ("no problem", "没问题；不客气", "日常回应通用"),
@@ -277,15 +305,13 @@ pub fn search_phrases(
                 Some(0u8)
             } else if q_tokens.len() > p_tokens.len()
                 && p_tokens.len() >= 2
-                && (0..=(q_tokens.len() - p_tokens.len())).any(|start| {
-                    (0..p_tokens.len()).all(|i| token_match(i, start + i))
-                })
+                && (0..=(q_tokens.len() - p_tokens.len()))
+                    .any(|start| (0..p_tokens.len()).all(|i| token_match(i, start + i)))
             {
                 Some(1u8)
             } else if p_tokens.len() >= q_tokens.len()
-                && (0..=(p_tokens.len() - q_tokens.len())).any(|start| {
-                    (0..q_tokens.len()).all(|i| token_match(start + i, i))
-                })
+                && (0..=(p_tokens.len() - q_tokens.len()))
+                    .any(|start| (0..q_tokens.len()).all(|i| token_match(start + i, i)))
             {
                 Some(2u8)
             } else {
@@ -331,7 +357,11 @@ pub fn search_phrases(
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
     });
-    ranked.into_iter().take(limit).map(|(_, _, _, _, p)| p).collect()
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, _, _, p)| p)
+        .collect()
 }
 
 #[cfg(test)]
@@ -347,11 +377,8 @@ mod tests {
             note: Some("现金用 in cash".to_owned()),
         }];
 
-        let hits = detect_phrases_at_token(
-            "No, thank you. Can I pay by card?",
-            "card",
-            &unit_exprs,
-        );
+        let hits =
+            detect_phrases_at_token("No, thank you. Can I pay by card?", "card", &unit_exprs);
         assert!(!hits.is_empty());
         assert_eq!(hits[0].phrase, "pay by card");
         assert!(hits[0].from_unit);

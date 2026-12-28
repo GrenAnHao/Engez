@@ -81,7 +81,10 @@ pub fn classify_speaking_issue_source(error_type: &str) -> (MistakeSource, &'sta
     {
         (MistakeSource::Grammar, MistakeErrorTag::GRAMMAR_USAGE)
     } else {
-        (MistakeSource::Speaking, MistakeErrorTag::SPEAKING_EXPRESSION)
+        (
+            MistakeSource::Speaking,
+            MistakeErrorTag::SPEAKING_EXPRESSION,
+        )
     }
 }
 
@@ -159,9 +162,9 @@ impl AppState {
             .filter(|m| !m.resolved)
             .filter(|m| filter_source.is_none_or(|s| m.source == Some(s)))
             .filter(|m| {
-                filter_tag
-                    .as_deref()
-                    .is_none_or(|t| m.error_tag.as_deref() == Some(t) || m.error_type.as_deref() == Some(t))
+                filter_tag.as_deref().is_none_or(|t| {
+                    m.error_tag.as_deref() == Some(t) || m.error_type.as_deref() == Some(t)
+                })
             })
             .cloned()
             .collect();
@@ -263,11 +266,18 @@ impl AppState {
             sess.record_result(passed);
         }
         let now_ms = now_utc_ms();
+        let boundary = self.current_day_boundary();
+        let today_date = boundary.date_or_epoch_from_ms(now_ms);
         let (preview_streak, preview_auto_resolved, preview_same_day) =
             if let Some(m) = self.mistakes.iter().find(|x| x.id == mistake_id) {
-                let (updated, inc) =
-                    english_core::apply_remediation_transition(m, passed, drill_kind, now_ms);
-                (Some(updated.correct_streak), updated.resolved, passed && !inc)
+                let (updated, inc) = english_core::apply_remediation_transition_with_date(
+                    m, passed, drill_kind, now_ms, today_date,
+                );
+                (
+                    Some(updated.correct_streak),
+                    updated.resolved,
+                    passed && !inc,
+                )
             } else {
                 (None, false, false)
             };
@@ -289,8 +299,10 @@ impl AppState {
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
                 let st = storage.lock().map_err(|e| e.to_string())?;
-                st.record_mistake_remediation(mistake_id, passed, drill_kind, now_ms)
-                    .map_err(|e| e.to_string())
+                st.record_mistake_remediation_with_boundary(
+                    mistake_id, passed, drill_kind, now_ms, boundary,
+                )
+                .map_err(|e| e.to_string())
             })
             .await;
             if let Ok(Ok((updated, incremented))) = res {
@@ -329,9 +341,9 @@ impl AppState {
             return;
         };
         if let Some(pack) = self.minimal_pair_packs().iter().find(|pk| {
-            pk.phoneme_pairs.iter().any(|pair| {
-                (pair[0] == pa && pair[1] == pb) || (pair[0] == pb && pair[1] == pa)
-            })
+            pk.phoneme_pairs
+                .iter()
+                .any(|pair| (pair[0] == pa && pair[1] == pb) || (pair[0] == pb && pair[1] == pa))
         }) {
             let pid = pack.id.clone();
             self.start_minimal_pair_pack(&pid);
@@ -364,7 +376,11 @@ impl AppState {
     pub fn apply_mistake_updated(&mut self, mistake: Mistake, toast: Option<String>) {
         self.upsert_cached_mistake(mistake);
         if let Some(msg) = toast {
-            self.toast_keyed("mistake-updated", antd_rune::prelude::NoticeKind::Success, msg);
+            self.toast_keyed(
+                "mistake-updated",
+                antd_rune::prelude::NoticeKind::Success,
+                msg,
+            );
         }
         self.refresh_mistakes_and_cards();
     }
@@ -375,7 +391,10 @@ impl AppState {
         } else {
             self.mistakes.insert(0, mistake);
         }
-        self.mistakes
-            .sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.created_at.cmp(&a.created_at)));
+        self.mistakes.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
     }
 }

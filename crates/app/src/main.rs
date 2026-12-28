@@ -19,5 +19,9 @@ fn main() {
             english_app::paths::set_user_dir_override(PathBuf::from(raw));
         }
     }
+    let panic_log_dir = english_app::paths::AppPaths::default_app_dirs()
+        .data_dir
+        .join("logs");
+    english_app::logging::install_panic_hook(panic_log_dir);
     english_app::build_app().run();
 }

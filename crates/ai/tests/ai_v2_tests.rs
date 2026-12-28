@@ -106,6 +106,7 @@ fn test_client(base_url: String, api_key: &str, timeout_secs: u64) -> AiClient {
         whisper_cpp_bin: None,
         whisper_cpp_model: None,
         timeout_secs,
+        whisper_timeout_secs: 180,
     })
     .unwrap()
 }
@@ -124,7 +125,7 @@ fn tts_cache_key_is_deterministic_and_normalizes_whitespace_and_case() {
 }
 
 #[tokio::test]
-async fn synthesize_speech_openai_returns_mp3_and_edge_respects_feature_flag() {
+async fn synthesize_speech_openai_returns_mp3_and_handles_errors() {
     let mp3_bytes = b"ID3\x04\x00fake-mp3-audio-payload".to_vec();
     let (base, captured) = spawn_mock_server(MockReply {
         status: "200 OK",
@@ -139,11 +140,12 @@ async fn synthesize_speech_openai_returns_mp3_and_edge_respects_feature_flag() {
         .await
         .unwrap();
     assert_eq!(out, mp3_bytes);
-    let reqs = captured.lock().unwrap();
-    assert!(reqs[0].0.contains("/audio/speech"));
-    assert!(reqs[0].1.contains("\"voice\":\"nova\""));
-    assert!(reqs[0].1.contains("\"response_format\":\"mp3\""));
-    drop(reqs);
+    {
+        let reqs = captured.lock().unwrap();
+        assert!(reqs[0].0.contains("/audio/speech"));
+        assert!(reqs[0].1.contains("\"voice\":\"nova\""));
+        assert!(reqs[0].1.contains("\"response_format\":\"mp3\""));
+    }
 
     // Structured error on HTTP 429.
     let (base, _) = spawn_mock_server(MockReply {
@@ -173,14 +175,6 @@ async fn synthesize_speech_openai_returns_mp3_and_edge_respects_feature_flag() {
         .await
         .unwrap_err();
     assert!(matches!(err, AiError::Timeout { timeout_secs: 1 }));
-
-    // Edge TTS returns FeatureDisabled cleanly.
-    let edge_err = client
-        .synthesize_speech_edge("Hi", None, 1.0)
-        .await
-        .unwrap_err();
-    assert!(matches!(edge_err, AiError::FeatureDisabled(_)));
-    assert!(!edge_err.is_retryable());
 }
 
 #[tokio::test]
@@ -199,7 +193,7 @@ async fn generate_custom_unit_injects_context_and_parses_fenced_json() {
     assert_eq!(unit.lines.len(), 1);
     assert_eq!(unit.exercises.len(), 1);
 
-    let body = &captured.lock().unwrap()[0].1;
+    let body = captured.lock().unwrap()[0].1.clone();
     assert!(body.contains("B2"));
     assert!(body.contains("deploy"));
     assert!(body.contains("It work well"));
@@ -230,12 +224,18 @@ async fn roleplay_caps_issues_forbids_phoneme_scoring_and_test_connection_works(
         .unwrap();
     assert_eq!(reply.issues.len(), 3, "issues must be capped to 3");
     assert_eq!(reply.next_turn_hints.len(), 2);
-    let body = &captured.lock().unwrap()[0].1;
-    assert!(body.to_ascii_lowercase().contains("do not perform phoneme-level"));
+    let body = captured.lock().unwrap()[0].1.clone();
+    assert!(
+        body.to_ascii_lowercase()
+            .contains("do not perform phoneme-level")
+    );
 
     // Connection test OK.
     let (base, _) = spawn_mock_server(chat_ok(r#"{"ok":true}"#)).await;
-    let res = test_client(base, "sk-role", 5).test_connection().await.unwrap();
+    let res = test_client(base, "sk-role", 5)
+        .test_connection()
+        .await
+        .unwrap();
     assert_eq!(res.model, "gpt-4o-mini");
 
     // Invalid JSON rejected.
@@ -281,6 +281,7 @@ fn config_round_trip_preserves_unrelated_sections_and_detects_env_overrides() {
         whisper_cpp_bin: Some(PathBuf::from("C:/tools/whisper.exe")),
         whisper_cpp_model: None,
         timeout_secs: 45,
+        whisper_timeout_secs: 210,
     };
     cfg.save_to_file(&cfg_path).unwrap();
 
@@ -293,6 +294,7 @@ fn config_round_trip_preserves_unrelated_sections_and_detects_env_overrides() {
     assert_eq!(loaded.chat_path, "/custom/chat");
     assert_eq!(loaded.api_key, "sk-file-key");
     assert_eq!(loaded.timeout_secs, 45);
+    assert_eq!(loaded.whisper_timeout_secs, 210);
     assert_eq!(src.base_url, ConfigValueSource::File);
     assert_eq!(src.chat_path, ConfigValueSource::File);
     assert_eq!(src.api_key, ConfigValueSource::File);
@@ -464,12 +466,18 @@ async fn chat_json_falls_back_when_response_format_unsupported_and_strips_think_
 
 #[tokio::test]
 async fn chat_only_providers_disable_remote_asr_and_fast_fail_transcribe() {
-    assert!(!provider_supports_remote_audio("https://api.deepseek.com/v1"));
-    assert!(!provider_supports_remote_audio("https://openrouter.ai/api/v1"));
+    assert!(!provider_supports_remote_audio(
+        "https://api.deepseek.com/v1"
+    ));
+    assert!(!provider_supports_remote_audio(
+        "https://openrouter.ai/api/v1"
+    ));
     assert!(!provider_supports_remote_audio("http://127.0.0.1:11434/v1"));
     assert!(!provider_supports_remote_audio("http://localhost:11434/v1"));
     assert!(provider_supports_remote_audio("https://api.openai.com/v1"));
-    assert!(provider_supports_remote_audio("https://api.siliconflow.cn/v1"));
+    assert!(provider_supports_remote_audio(
+        "https://api.siliconflow.cn/v1"
+    ));
     assert!(provider_supports_remote_audio("http://127.0.0.1:54321"));
 
     let ds_client = test_client("https://api.deepseek.com/v1".to_owned(), "sk-ds", 5);

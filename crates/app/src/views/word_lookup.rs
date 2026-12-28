@@ -1,7 +1,8 @@
 use antd_rune::icons;
 use antd_rune::prelude::*;
 use english_core::{
-    CefrLevel, ReadingHighlightMode, UnitLine, WordFamiliarity, tokenize_for_reading,
+    CefrLevel, ReadingHighlightMode, UnitLine, WordFamiliarity, common_exchange_items,
+    entry_tag_labels, tokenize_for_reading,
 };
 use rune::{Cursor, El, TextStyle, col, el, row, text};
 
@@ -11,6 +12,7 @@ use crate::views::common::{elevated_card_pad, soft_shadow};
 
 /// Renders a paragraph of `UnitLine` text as clickable LingQ-style tokens with an anchored
 /// offline lookup `Popover` on the currently selected token.
+#[allow(clippy::too_many_arguments)] // Inline token renderer needs layout, line context, lookup state, and display flags.
 pub fn render_clickable_line(
     s: &AppState,
     ui: &UiCtx,
@@ -40,7 +42,9 @@ pub fn render_clickable_line(
             continue;
         }
 
-        let norm = tok.normalized.unwrap_or_else(|| tok.raw.to_ascii_lowercase());
+        let norm = tok
+            .normalized
+            .unwrap_or_else(|| tok.raw.to_ascii_lowercase());
         let state = s.word_familiarity_for_token(&norm);
 
         let is_rare_plain = stage.reading_highlight == ReadingHighlightMode::RareOnly
@@ -50,11 +54,9 @@ pub fn render_clickable_line(
             WordFamiliarity::New if !is_rare_plain => {
                 (theme.primary.bg, theme.primary.border, theme.primary.text)
             }
-            WordFamiliarity::Learning => (
-                theme.warning.bg,
-                theme.warning.border,
-                theme.warning.text,
-            ),
+            WordFamiliarity::Learning => {
+                (theme.warning.bg, theme.warning.border, theme.warning.text)
+            }
             _ => (
                 rune::Color::TRANSPARENT,
                 rune::Color::TRANSPARENT,
@@ -62,8 +64,8 @@ pub fn render_clickable_line(
             ),
         };
 
-        let is_selected = active_lookup
-            .is_some_and(|lp| lp.line_idx == line_idx && lp.tok_idx == tok_idx);
+        let is_selected =
+            active_lookup.is_some_and(|lp| lp.line_idx == line_idx && lp.tok_idx == tok_idx);
 
         let surface_for_cb = tok.raw.clone();
         let ctx_for_cb = context_sentence.clone();
@@ -73,7 +75,14 @@ pub fn render_clickable_line(
             .py(1.0)
             .radius(5.0)
             .fill(bg)
-            .border(1.0, if is_selected { theme.primary.base } else { border })
+            .border(
+                1.0,
+                if is_selected {
+                    theme.primary.base
+                } else {
+                    border
+                },
+            )
             .cursor(Cursor::Pointer)
             .child(
                 text(&tok.raw)
@@ -81,27 +90,36 @@ pub fn render_clickable_line(
                     .color(fg),
             )
             .on_press(move |st: &mut AppState| {
-                st.lookup_word_token(surface_for_cb.clone(), ctx_for_cb.clone(), line_idx, tok_idx);
+                st.lookup_word_token(
+                    surface_for_cb.clone(),
+                    ctx_for_cb.clone(),
+                    line_idx,
+                    tok_idx,
+                );
             });
 
         if is_selected && let Some(lookup) = active_lookup {
             let pop_content = build_lookup_popover_body(s, ui, lookup);
             let close_is_guided = key_prefix.starts_with("guided");
-            word_el = Popover::new(format!("{key_prefix}-pop-{line_idx}-{tok_idx}"), word_el, pop_content)
-                .title(lookup_title(lookup))
-                .width(340.0)
-                .open(true)
-                .placement(Placement::Bottom)
-                .on_close::<AppState>(move |st, _| {
-                    if close_is_guided {
-                        if let Some(gs) = st.guided.as_mut() {
-                            gs.lookup_popover = None;
-                        }
-                    } else {
-                        st.reader_lookup_popover = None;
+            word_el = Popover::new(
+                format!("{key_prefix}-pop-{line_idx}-{tok_idx}"),
+                word_el,
+                pop_content,
+            )
+            .title(lookup_title(lookup))
+            .width(340.0)
+            .open(true)
+            .placement(Placement::Bottom)
+            .on_close::<AppState>(move |st, _| {
+                if close_is_guided {
+                    if let Some(gs) = st.guided.as_mut() {
+                        gs.lookup_popover = None;
                     }
-                })
-                .build(ui);
+                } else {
+                    st.reader_lookup_popover = None;
+                }
+            })
+            .build(ui);
         }
 
         chips.push(word_el);
@@ -133,9 +151,9 @@ pub fn render_clickable_line(
                         })
                         .build(ui)
                 }))
-                .children(is_speaking_line.then(|| {
-                    Tag::new("朗读中").color(TagColor::Success).build(ui)
-                })),
+                .children(
+                    is_speaking_line.then(|| Tag::new("朗读中").color(TagColor::Success).build(ui)),
+                ),
         )
         .child(
             Button::new("朗读")
@@ -214,11 +232,10 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
         .entry
         .as_ref()
         .map(|e| e.zh_meaning.clone())
-        .unwrap_or_else(|| "内置词典暂无此词，可在「成长与设置」挂载完整 ECDICT 或使用 AI 深解。".to_owned());
-    let example = lookup
-        .entry
-        .as_ref()
-        .and_then(|e| e.example_en.clone());
+        .unwrap_or_else(|| {
+            "内置词典暂无此词，可在「成长与设置」挂载完整 ECDICT 或使用 AI 深解。".to_owned()
+        });
+    let example = lookup.entry.as_ref().and_then(|e| e.example_en.clone());
 
     let mut meta_tags = Vec::new();
     if let Some(ref entry) = lookup.entry {
@@ -226,7 +243,14 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
             meta_tags.push(Tag::new(pos).color(TagColor::Default).build(ui));
         }
         if let Some(cefr) = entry.cefr {
-            meta_tags.push(Tag::new(cefr.as_str()).color(cefr_tag_color(cefr)).build(ui));
+            meta_tags.push(
+                Tag::new(cefr.as_str())
+                    .color(cefr_tag_color(cefr))
+                    .build(ui),
+            );
+        }
+        for label in entry_tag_labels(entry) {
+            meta_tags.push(Tag::new(label).color(TagColor::Warning).build(ui));
         }
     }
     meta_tags.push(
@@ -294,86 +318,89 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
             let add_p = dp.phrase.clone();
             let add_m = dp.meaning_zh.clone();
             let add_ctx = lookup.context.clone();
-            let badge_label = if dp.from_unit { "本课词组" } else { "高频搭配" };
+            let badge_label = if dp.from_unit {
+                "本课词组"
+            } else {
+                "高频搭配"
+            };
             let badge_color = if dp.from_unit {
                 TagColor::Processing
             } else {
                 TagColor::Success
             };
-            items_col = items_col.child(
-                el().w_full()
-                    .radius(6.0)
-                    .fill(theme.color_bg_container)
-                    .border(1.0, theme.color_border_secondary)
-                    .padding(8.0)
-                    .child(
-                        col()
-                            .w_full()
-                            .gap(4.0)
-                            .child(
-                                row()
-                                    .w_full()
-                                    .justify_between()
-                                    .center_y()
-                                    .gap(6.0)
-                                    .child(
-                                        el().grow(1.0).min_w(0.0).child(
-                                            text(&dp.phrase)
-                                                .font(theme.font_strong())
-                                                .color(theme.color_text)
-                                                .wrap(),
-                                        ),
-                                    )
-                                    .child(
-                                        el().shrink_by(0.0).child(
+            items_col =
+                items_col.child(
+                    el().w_full()
+                        .radius(6.0)
+                        .fill(theme.color_bg_container)
+                        .border(1.0, theme.color_border_secondary)
+                        .padding(8.0)
+                        .child(
+                            col()
+                                .w_full()
+                                .gap(4.0)
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .justify_between()
+                                        .center_y()
+                                        .gap(6.0)
+                                        .child(
+                                            el().grow(1.0).min_w(0.0).child(
+                                                text(&dp.phrase)
+                                                    .font(theme.font_strong())
+                                                    .color(theme.color_text)
+                                                    .wrap(),
+                                            ),
+                                        )
+                                        .child(el().shrink_by(0.0).child(
                                             Tag::new(badge_label).color(badge_color).build(ui),
+                                        )),
+                                )
+                                .child(
+                                    text(&dp.meaning_zh)
+                                        .font(theme.font_sm())
+                                        .color(theme.color_text)
+                                        .wrap(),
+                                )
+                                .children(dp.note.as_deref().map(|n| {
+                                    text(n)
+                                        .font(theme.font_sm())
+                                        .color(theme.color_text_secondary)
+                                        .wrap()
+                                }))
+                                .child(
+                                    row()
+                                        .gap(6.0)
+                                        .center_y()
+                                        .child(
+                                            Button::new("朗读")
+                                                .key(format!("pop-phrase-tts-{lemma}-{pi}"))
+                                                .size(ComponentSize::Small)
+                                                .text_btn()
+                                                .icon(&icons::PLAY_CIRCLE)
+                                                .on_press(move |st: &mut AppState| {
+                                                    st.speak_english(&speak_p);
+                                                })
+                                                .build(ui),
+                                        )
+                                        .child(
+                                            Button::new("短语入复习")
+                                                .key(format!("pop-phrase-rev-{lemma}-{pi}"))
+                                                .size(ComponentSize::Small)
+                                                .on_press(move |st: &mut AppState| {
+                                                    st.add_word_to_review(
+                                                        add_p.clone(),
+                                                        add_m.clone(),
+                                                        Some(add_ctx.clone()),
+                                                        Some("phrase".to_owned()),
+                                                    );
+                                                })
+                                                .build(ui),
                                         ),
-                                    ),
-                            )
-                            .child(
-                                text(&dp.meaning_zh)
-                                    .font(theme.font_sm())
-                                    .color(theme.color_text)
-                                    .wrap(),
-                            )
-                            .children(dp.note.as_deref().map(|n| {
-                                text(n)
-                                    .font(theme.font_sm())
-                                    .color(theme.color_text_secondary)
-                                    .wrap()
-                            }))
-                            .child(
-                                row()
-                                    .gap(6.0)
-                                    .center_y()
-                                    .child(
-                                        Button::new("朗读")
-                                            .key(format!("pop-phrase-tts-{lemma}-{pi}"))
-                                            .size(ComponentSize::Small)
-                                            .text_btn()
-                                            .icon(&icons::PLAY_CIRCLE)
-                                            .on_press(move |st: &mut AppState| {
-                                                st.speak_english(&speak_p);
-                                            })
-                                            .build(ui),
-                                    )
-                                    .child(
-                                        Button::new("短语入复习")
-                                            .key(format!("pop-phrase-rev-{lemma}-{pi}"))
-                                            .size(ComponentSize::Small)
-                                            .on_press(move |st: &mut AppState| {
-                                                st.add_word_to_review(
-                                                    add_p.clone(),
-                                                    add_m.clone(),
-                                                    Some(add_ctx.clone()),
-                                                    Some("phrase".to_owned()),
-                                                );
-                                            })
-                                            .build(ui),
-                                    ),
-                            ),
-                    ),
-            );
+                                ),
+                        ),
+                );
         }
         el().w_full()
             .radius(8.0)
@@ -382,6 +409,24 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
             .padding(8.0)
             .child(items_col)
     });
+
+    let exchange_line = lookup
+        .entry
+        .as_ref()
+        .and_then(|e| e.exchange.as_deref())
+        .map(common_exchange_items)
+        .filter(|items| !items.is_empty())
+        .map(|items| {
+            let text_val = items
+                .iter()
+                .map(|(k, v)| format!("{k} {v}"))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Paragraph::new(format!("词形：{text_val}"))
+                .key(format!("lookup-exchange-{lemma}"))
+                .secondary()
+                .build(ui)
+        });
 
     col()
         .w_full()
@@ -406,6 +451,7 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
                 ),
         )
         .child(Paragraph::new(&meaning).build(ui))
+        .children(exchange_line)
         .children(phrases_panel)
         .children(example.map(|ex| {
             let speak_ex = ex.clone();
@@ -574,6 +620,8 @@ mod tests {
             freq_rank: Some(35),
             example_en: None,
             example_zh: None,
+            tag: None,
+            exchange: None,
         }
     }
 

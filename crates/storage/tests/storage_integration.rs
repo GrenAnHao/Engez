@@ -24,7 +24,7 @@ fn sample_material(ts: i64) -> Material {
         source_type: MaterialSourceType::Audio,
         source_uri: Some("local://sample.mp3".to_owned()),
         raw_text: Some("Hello world.".to_owned()),
-        audio_path: Some("audio/sample.mp3".to_owned()),
+        audio_path: Some("fixtures/sample.mp3".to_owned()),
         duration_ms: Some(120_000),
         created_at: ts,
         updated_at: ts,
@@ -228,23 +228,47 @@ fn materials_segments_and_unique_rollback() {
 #[test]
 fn items_cards_schedule_and_reviews_crud_and_queries() {
     let (_dir, _db_path, storage) = open_temp_storage();
-    let word = sample_item(ItemKind::Word, "ephemeral", None, None, Some("vocab,ielts"), 100);
-    let sent = sample_item(ItemKind::Sentence, "Keep it simple.", None, None, Some("writing"), 200);
+    let word = sample_item(
+        ItemKind::Word,
+        "ephemeral",
+        None,
+        None,
+        Some("vocab,ielts"),
+        100,
+    );
+    let sent = sample_item(
+        ItemKind::Sentence,
+        "Keep it simple.",
+        None,
+        None,
+        Some("writing"),
+        200,
+    );
     storage.insert_item(&word).unwrap();
     storage.insert_item(&sent).unwrap();
 
     assert_eq!(
-        storage.find_item_by_text(ItemKind::Word, "ephemeral").unwrap(),
+        storage
+            .find_item_by_text(ItemKind::Word, "ephemeral")
+            .unwrap(),
         Some(word.clone())
     );
     assert_eq!(
-        storage.find_item_by_text(ItemKind::Sentence, "ephemeral").unwrap(),
+        storage
+            .find_item_by_text(ItemKind::Sentence, "ephemeral")
+            .unwrap(),
         None
     );
 
     assert_eq!(storage.list_items(None, None).unwrap().len(), 2);
-    assert_eq!(storage.list_items(Some(ItemKind::Word), None).unwrap(), vec![word.clone()]);
-    assert_eq!(storage.list_items(None, Some("IELTS")).unwrap(), vec![word.clone()]);
+    assert_eq!(
+        storage.list_items(Some(ItemKind::Word), None).unwrap(),
+        vec![word.clone()]
+    );
+    assert_eq!(
+        storage.list_items(None, Some("IELTS")).unwrap(),
+        vec![word.clone()]
+    );
 
     storage
         .update_item_annotation(word.id, Some("短暂的"), Some("adj."))
@@ -322,7 +346,10 @@ fn items_cards_schedule_and_reviews_crud_and_queries() {
     };
     storage.insert_review(&r1).unwrap();
     storage.insert_review(&r2).unwrap();
-    assert_eq!(storage.list_all_reviews().unwrap(), vec![r1.clone(), r2.clone()]);
+    assert_eq!(
+        storage.list_all_reviews().unwrap(),
+        vec![r1.clone(), r2.clone()]
+    );
     assert_eq!(storage.list_reviews_since(3_000).unwrap(), vec![r2]);
 }
 
@@ -332,7 +359,9 @@ fn mistakes_speaking_sessions_and_cascade_deletes() {
     let mat = sample_material(1_000);
     storage.insert_material(&mat).unwrap();
     let seg = sample_segment(mat.id, 0);
-    storage.replace_segments(mat.id, &[seg.clone()]).unwrap();
+    storage
+        .replace_segments(mat.id, std::slice::from_ref(&seg))
+        .unwrap();
 
     let item = sample_item(
         ItemKind::SpeakingPrompt,
@@ -357,15 +386,26 @@ fn mistakes_speaking_sessions_and_cascade_deletes() {
     let session = SpeakingSession {
         id: Uuid::new_v4(),
         item_id: item.id,
-        audio_path: "audio/speak.wav".to_owned(),
+        audio_path: "fixtures/speak.wav".to_owned(),
         transcript: Some("I wake up early.".to_owned()),
         feedback_json: Some("{\"issues\":[]}".to_owned()),
         created_at: 2_500,
     };
     storage.insert_speaking_session(&session).unwrap();
-    assert_eq!(storage.list_speaking_sessions().unwrap(), vec![session.clone()]);
-    assert_eq!(storage.list_speaking_sessions_since(2_000).unwrap(), vec![session.clone()]);
-    assert!(storage.list_speaking_sessions_since(3_000).unwrap().is_empty());
+    assert_eq!(
+        storage.list_speaking_sessions().unwrap(),
+        vec![session.clone()]
+    );
+    assert_eq!(
+        storage.list_speaking_sessions_since(2_000).unwrap(),
+        vec![session.clone()]
+    );
+    assert!(
+        storage
+            .list_speaking_sessions_since(3_000)
+            .unwrap()
+            .is_empty()
+    );
 
     let mistake = Mistake {
         id: Uuid::new_v4(),
@@ -386,7 +426,10 @@ fn mistakes_speaking_sessions_and_cascade_deletes() {
         updated_at: 2_600,
     };
     storage.insert_mistake(&mistake).unwrap();
-    assert_eq!(storage.unresolved_mistakes().unwrap(), vec![mistake.clone()]);
+    assert_eq!(
+        storage.unresolved_mistakes().unwrap(),
+        vec![mistake.clone()]
+    );
     assert_eq!(storage.list_mistakes().unwrap().len(), 1);
     storage.resolve_mistake(mistake.id).unwrap();
     assert!(storage.unresolved_mistakes().unwrap().is_empty());

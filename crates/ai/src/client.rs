@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use tokio::io::AsyncReadExt as _;
 
 use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -23,6 +26,7 @@ pub struct AiClient {
     whisper_cpp_bin: Option<PathBuf>,
     whisper_cpp_model: Option<PathBuf>,
     timeout_secs: u64,
+    whisper_timeout_secs: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -103,6 +107,7 @@ impl AiClient {
             whisper_cpp_bin: config.whisper_cpp_bin,
             whisper_cpp_model: config.whisper_cpp_model,
             timeout_secs,
+            whisper_timeout_secs: config.whisper_timeout_secs.max(1),
         })
     }
 
@@ -134,6 +139,10 @@ impl AiClient {
         self.timeout_secs
     }
 
+    pub fn whisper_timeout_secs(&self) -> u64 {
+        self.whisper_timeout_secs
+    }
+
     pub async fn explain_word(&self, word: &str, context: &str) -> Result<WordExplanation> {
         let word = word.trim();
         let context = context.trim();
@@ -154,7 +163,9 @@ impl AiClient {
     pub async fn split_sentence(&self, sentence: &str) -> Result<SentenceAnalysis> {
         let sentence = sentence.trim();
         if sentence.is_empty() {
-            return Err(AiError::InvalidInput("sentence must not be empty".to_owned()));
+            return Err(AiError::InvalidInput(
+                "sentence must not be empty".to_owned(),
+            ));
         }
 
         let system = "You are an English syntax tutor. Respond with strict JSON only matching {\"original\": string, \"clauses\": [{\"text\": string, \"role\": string, \"explanation\": string}], \"key_vocab\": string[], \"translation\": string}.";
@@ -162,7 +173,11 @@ impl AiClient {
         self.chat_json(system, &user).await
     }
 
-    pub async fn correct_speaking(&self, target: &str, transcript: &str) -> Result<SpeakingFeedback> {
+    pub async fn correct_speaking(
+        &self,
+        target: &str,
+        transcript: &str,
+    ) -> Result<SpeakingFeedback> {
         let target = target.trim();
         let transcript = transcript.trim();
         if target.is_empty() || transcript.is_empty() {
@@ -203,7 +218,9 @@ impl AiClient {
     ) -> Result<Vec<u8>> {
         let input = text.trim();
         if input.is_empty() {
-            return Err(AiError::InvalidInput("TTS text must not be empty".to_owned()));
+            return Err(AiError::InvalidInput(
+                "TTS text must not be empty".to_owned(),
+            ));
         }
         self.require_api_key()?;
         let norm_speed = if speed.is_finite() && speed > 0.0 {
@@ -237,10 +254,7 @@ impl AiClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = resp
-                .text()
-                .await
-                .map_err(|e| self.map_reqwest_error(e))?;
+            let body = resp.text().await.map_err(|e| self.map_reqwest_error(e))?;
             return Err(AiError::HttpStatus {
                 status: status.as_u16(),
                 body: truncate_body(&body),
@@ -259,25 +273,6 @@ impl AiClient {
         Ok(bytes)
     }
 
-    pub async fn synthesize_speech_edge(
-        &self,
-        text: &str,
-        voice: Option<&str>,
-        rate: f64,
-    ) -> Result<Vec<u8>> {
-        #[cfg(feature = "edge-tts")]
-        {
-            crate::tts::synthesize_edge_placeholder(text, voice, rate).await
-        }
-        #[cfg(not(feature = "edge-tts"))]
-        {
-            let _ = (text, voice, rate);
-            Err(AiError::FeatureDisabled(
-                "edge-tts feature is disabled; rebuild with --features edge-tts or use local/openai TTS".to_owned(),
-            ))
-        }
-    }
-
     pub async fn generate_custom_unit(
         &self,
         request: &str,
@@ -293,7 +288,11 @@ impl AiClient {
             ));
         }
         let known_slice: Vec<&str> = known_words.iter().take(30).map(String::as_str).collect();
-        let mistake_slice: Vec<&str> = recent_mistakes.iter().take(10).map(String::as_str).collect();
+        let mistake_slice: Vec<&str> = recent_mistakes
+            .iter()
+            .take(10)
+            .map(String::as_str)
+            .collect();
 
         let system = "You are an expert CEFR English curriculum designer. Generate an i+1 micro-lesson calibrated to the learner's CEFR level, goal, known vocabulary, and recent mistakes. Respond with strict JSON only matching {\"title\": string, \"summary\": string, \"est_minutes\": number, \"lines\": [{\"speaker\": string|null, \"text\": string, \"translation\": string}], \"key_vocab\": [{\"lemma\": string, \"phrase\": string, \"meaning\": string, \"note\": string|null}], \"exercises\": [{\"id\": string, \"kind\": \"multiple_choice\"|\"cloze\"|\"word_order\"|\"dictation\", \"prompt\": string, \"audio_text\": string|null, \"options\": string[], \"answer\": string, \"explanation\": string|null}], \"speaking_prompts\": [{\"prompt_zh\": string, \"prompt_en\": string, \"template_a1\": string, \"keywords_a2\": string[], \"hint_b1\": string}]}.";
         let user = format!(
@@ -379,6 +378,22 @@ impl AiClient {
     }
 
     pub async fn transcribe(&self, audio_path: &Path) -> Result<String> {
+        self.transcribe_with_cancel(audio_path, None).await
+    }
+
+    /// Transcribes audio with an optional shared cancellation flag.
+    ///
+    /// Local `whisper.cpp` runs as a `tokio::process` child with `kill_on_drop(true)` and a
+    /// dedicated `whisper_timeout_secs` budget; on timeout or cancellation the child is
+    /// explicitly killed and reaped. Remote Whisper HTTP upload likewise aborts on cancellation.
+    pub async fn transcribe_with_cancel(
+        &self,
+        audio_path: &Path,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<String> {
+        if cancel_requested(&cancel) {
+            return Err(AiError::Cancelled);
+        }
         if !audio_path.is_file() {
             return Err(AiError::Io(format!(
                 "audio file not found: {}",
@@ -387,17 +402,15 @@ impl AiClient {
         }
 
         if let Some(bin) = &self.whisper_cpp_bin {
-            let bin = bin.clone();
-            let model = self.whisper_cpp_model.clone();
-            let audio = audio_path.to_path_buf();
-            return tokio::task::spawn_blocking(move || {
-                run_local_whisper(&bin, model.as_deref(), &audio)
-            })
-            .await
-            .map_err(|e| AiError::ProcessFailed {
-                code: None,
-                stderr: format!("whisper task join failed: {e}"),
-            })?;
+            let timeout = Duration::from_secs(self.whisper_timeout_secs.max(1));
+            return run_local_whisper_bounded(
+                bin,
+                self.whisper_cpp_model.as_deref(),
+                audio_path,
+                timeout,
+                cancel,
+            )
+            .await;
         }
 
         if !provider_supports_remote_audio(&self.base_url) {
@@ -407,6 +420,28 @@ impl AiClient {
         }
 
         self.require_api_key()?;
+        let remote_fut = self.transcribe_remote_whisper(audio_path);
+        tokio::pin!(remote_fut);
+        match cancel {
+            None => remote_fut.await,
+            Some(flag) => {
+                let mut ticker = tokio::time::interval(Duration::from_millis(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        r = &mut remote_fut => return r,
+                        _ = ticker.tick() => {
+                            if flag.load(Ordering::SeqCst) {
+                                return Err(AiError::Cancelled);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn transcribe_remote_whisper(&self, audio_path: &Path) -> Result<String> {
         let bytes = tokio::fs::read(audio_path)
             .await
             .map_err(|e| AiError::Io(format!("failed to read {}: {e}", audio_path.display())))?;
@@ -435,10 +470,7 @@ impl AiClient {
             .map_err(|e| self.map_reqwest_error(e))?;
 
         let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| self.map_reqwest_error(e))?;
+        let body = resp.text().await.map_err(|e| self.map_reqwest_error(e))?;
         if !status.is_success() {
             return Err(AiError::HttpStatus {
                 status: status.as_u16(),
@@ -475,13 +507,12 @@ impl AiClient {
         let url = self.chat_endpoint_url();
 
         let (status, body) = self.send_chat_request(&url, system, user, true).await?;
-        let (status, body) = if matches!(status.as_u16(), 400 | 422)
-            && is_response_format_unsupported(&body)
-        {
-            self.send_chat_request(&url, system, user, false).await?
-        } else {
-            (status, body)
-        };
+        let (status, body) =
+            if matches!(status.as_u16(), 400 | 422) && is_response_format_unsupported(&body) {
+                self.send_chat_request(&url, system, user, false).await?
+            } else {
+                (status, body)
+            };
 
         if !status.is_success() {
             return Err(AiError::HttpStatus {
@@ -551,10 +582,7 @@ impl AiClient {
             .map_err(|e| self.map_reqwest_error(e))?;
 
         let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| self.map_reqwest_error(e))?;
+        let body = resp.text().await.map_err(|e| self.map_reqwest_error(e))?;
         Ok((status, body))
     }
 
@@ -569,23 +597,102 @@ impl AiClient {
     }
 }
 
-fn run_local_whisper(bin: &Path, model: Option<&Path>, audio_path: &Path) -> Result<String> {
-    let mut cmd = Command::new(bin);
+fn cancel_requested(cancel: &Option<Arc<AtomicBool>>) -> bool {
+    cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+async fn run_local_whisper_bounded(
+    bin: &Path,
+    model: Option<&Path>,
+    audio_path: &Path,
+    timeout: Duration,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<String> {
+    let mut cmd = tokio::process::Command::new(bin);
+    #[cfg(unix)]
+    if let Some(dir) = bin.parent() {
+        // Prepend the bundle's own directory so sibling libwhisper.so*/libggml*.so* libraries load
+        // without mutating the parent process environment.
+        let mut search_paths = vec![dir.to_path_buf()];
+        if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+            search_paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(search_paths) {
+            cmd.env("LD_LIBRARY_PATH", joined);
+        }
+    }
     if let Some(model_path) = model {
         cmd.arg("-m").arg(model_path);
     }
     cmd.arg("-f").arg(audio_path).arg("-nt");
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
-    let output = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| AiError::Io(format!("failed to invoke {}: {e}", bin.display())))?;
-    if !output.status.success() {
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout_pipe.as_mut() {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr_pipe.as_mut() {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut ticker = tokio::time::interval(Duration::from_millis(50));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let status = loop {
+        tokio::select! {
+            st = child.wait() => {
+                break st.map_err(|e| AiError::Io(format!("failed waiting for {}: {e}", bin.display())))?;
+            }
+            _ = ticker.tick() => {
+                if cancel_requested(&cancel) {
+                    let _ = child.kill().await;
+                    out_task.abort();
+                    err_task.abort();
+                    let _ = out_task.await;
+                    let _ = err_task.await;
+                    return Err(AiError::Cancelled);
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill().await;
+                    out_task.abort();
+                    err_task.abort();
+                    let _ = out_task.await;
+                    let _ = err_task.await;
+                    return Err(AiError::Timeout {
+                        timeout_secs: timeout.as_secs(),
+                    });
+                }
+            }
+        }
+    };
+
+    let stdout_bytes = out_task.await.unwrap_or_default();
+    let stderr_bytes = err_task.await.unwrap_or_default();
+    if !status.success() {
         return Err(AiError::ProcessFailed {
-            code: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            code: status.code(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).trim().to_owned(),
         });
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    Ok(String::from_utf8_lossy(&stdout_bytes).trim().to_owned())
 }
 
 fn is_response_format_unsupported(body: &str) -> bool {
@@ -633,8 +740,7 @@ fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     if n.is_empty() || h.len() < n.len() {
         return None;
     }
-    h.windows(n.len())
-        .position(|w| w.eq_ignore_ascii_case(n))
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn extract_balanced_json_object(s: &str) -> Option<&str> {

@@ -116,20 +116,14 @@ pub fn activity_heatmap_canvas(heatmap: &ActivityHeatmap, ui: &UiCtx) -> El {
         } else {
             String::new()
         };
-        el().w(CELL + GAP)
-            .shrink_by(0.0)
-            .child(
-                text(label)
-                    .font(theme.font_sm())
-                    .color(theme.color_text_tertiary),
-            )
+        el().w(CELL + GAP).shrink_by(0.0).child(
+            text(label)
+                .font(theme.font_sm())
+                .color(theme.color_text_tertiary),
+        )
     });
 
-    let month_row = row()
-        .w(grid_w)
-        .gap(0.0)
-        .pl(PAD)
-        .children(month_labels);
+    let month_row = row().w(grid_w).gap(0.0).pl(PAD).children(month_labels);
 
     let weekday_col = col()
         .w(20.0)
@@ -137,10 +131,26 @@ pub fn activity_heatmap_canvas(heatmap: &ActivityHeatmap, ui: &UiCtx) -> El {
         .h(grid_h)
         .justify_between()
         .py(PAD)
-        .child(text("一").font(theme.font_sm()).color(theme.color_text_tertiary))
-        .child(text("三").font(theme.font_sm()).color(theme.color_text_tertiary))
-        .child(text("五").font(theme.font_sm()).color(theme.color_text_tertiary))
-        .child(text("日").font(theme.font_sm()).color(theme.color_text_tertiary));
+        .child(
+            text("一")
+                .font(theme.font_sm())
+                .color(theme.color_text_tertiary),
+        )
+        .child(
+            text("三")
+                .font(theme.font_sm())
+                .color(theme.color_text_tertiary),
+        )
+        .child(
+            text("五")
+                .font(theme.font_sm())
+                .color(theme.color_text_tertiary),
+        )
+        .child(
+            text("日")
+                .font(theme.font_sm())
+                .color(theme.color_text_tertiary),
+        );
 
     let heatmap_block = col()
         .shrink_by(0.0)
@@ -159,11 +169,14 @@ pub fn activity_heatmap_canvas(heatmap: &ActivityHeatmap, ui: &UiCtx) -> El {
 
     let legend_swatches = (0..5).map(|lvl| {
         let fill = level_fills[lvl];
-        el().w(12.0)
-            .h(12.0)
-            .radius(3.0)
-            .fill(fill)
-            .border(1.0, if lvl == 0 { empty_border } else { rune::Color::TRANSPARENT })
+        el().w(12.0).h(12.0).radius(3.0).fill(fill).border(
+            1.0,
+            if lvl == 0 {
+                empty_border
+            } else {
+                rune::Color::TRANSPARENT
+            },
+        )
     });
 
     let breakdown_panel = col()
@@ -212,7 +225,11 @@ pub fn activity_heatmap_canvas(heatmap: &ActivityHeatmap, ui: &UiCtx) -> El {
                                 .child(source_pill("FSRS 复习", sum_rv, TagColor::Processing))
                                 .child(source_pill("口语练习", sum_sp, TagColor::Success))
                                 .child(source_pill("跟读对比", sum_sh, TagColor::Warning))
-                                .child(source_pill("微课进度", sum_un, TagColor::Custom(hex(0x722ED1))))
+                                .child(source_pill(
+                                    "微课进度",
+                                    sum_un,
+                                    TagColor::Custom(hex(0x722ED1)),
+                                ))
                                 .build(ui),
                         ),
                 ),
@@ -226,9 +243,17 @@ pub fn activity_heatmap_canvas(heatmap: &ActivityHeatmap, ui: &UiCtx) -> El {
                     row()
                         .gap(4.0)
                         .center_y()
-                        .child(text("少").font(theme.font_sm()).color(theme.color_text_tertiary))
+                        .child(
+                            text("少")
+                                .font(theme.font_sm())
+                                .color(theme.color_text_tertiary),
+                        )
                         .children(legend_swatches)
-                        .child(text("多").font(theme.font_sm()).color(theme.color_text_tertiary)),
+                        .child(
+                            text("多")
+                                .font(theme.font_sm())
+                                .color(theme.color_text_tertiary),
+                        ),
                 )
                 .child(
                     row()

@@ -80,7 +80,9 @@ pub fn decode_audio_mono(path: &Path, bounds_ms: Option<(u64, u64)>) -> Result<D
     };
 
     if decoded.sample_rate == 0 || decoded.samples.is_empty() {
-        return Err(AudioError::AnalysisFailed("音频文件为空或缺少有效采样".to_owned()));
+        return Err(AudioError::AnalysisFailed(
+            "音频文件为空或缺少有效采样".to_owned(),
+        ));
     }
 
     if let Some((start_ms, end_ms)) = bounds_ms {
@@ -97,12 +99,14 @@ pub fn decode_audio_mono(path: &Path, bounds_ms: Option<(u64, u64)>) -> Result<D
         if e > s {
             decoded.samples = decoded.samples[s..e].to_vec();
         } else {
-            return Err(AudioError::AnalysisFailed("指定的音频片段区间为空".to_owned()));
+            return Err(AudioError::AnalysisFailed(
+                "指定的音频片段区间为空".to_owned(),
+            ));
         }
     }
 
-    decoded.duration_ms = ((decoded.samples.len() as u64).saturating_mul(1000))
-        / (decoded.sample_rate as u64).max(1);
+    decoded.duration_ms =
+        ((decoded.samples.len() as u64).saturating_mul(1000)) / (decoded.sample_rate as u64).max(1);
     Ok(decoded)
 }
 
@@ -142,7 +146,8 @@ fn decode_pcm_wav(bytes: &[u8]) -> Result<DecodedAudio> {
         offset = chunk_end + (chunk_size & 1);
     }
 
-    let data = data_slice.ok_or_else(|| AudioError::AnalysisFailed("WAV 缺少 data 块".to_owned()))?;
+    let data =
+        data_slice.ok_or_else(|| AudioError::AnalysisFailed("WAV 缺少 data 块".to_owned()))?;
     if channels == 0 || sample_rate == 0 || bits_per_sample == 0 {
         return Err(AudioError::AnalysisFailed("WAV fmt 参数无效".to_owned()));
     }
@@ -183,7 +188,11 @@ fn decode_pcm_wav(bytes: &[u8]) -> Result<DecodedAudio> {
                     )));
                 }
             };
-            sum += if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+            sum += if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
         }
         mono.push(sum / ch_f);
     }
@@ -267,7 +276,13 @@ fn decode_with_symphonia(path: &Path, ext: &str) -> Result<DecodedAudio> {
                 for frame in interleaved.chunks(channels) {
                     let sum: f32 = frame
                         .iter()
-                        .map(|&v| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 })
+                        .map(|&v| {
+                            if v.is_finite() {
+                                v.clamp(-1.0, 1.0)
+                            } else {
+                                0.0
+                            }
+                        })
                         .sum();
                     mono.push(sum / channels as f32);
                 }
@@ -323,7 +338,10 @@ pub fn analyze_samples(samples: &[f32], sample_rate: u32) -> AudioAnalysis {
                 .chunks(factor)
                 .map(|chunk| chunk.iter().copied().sum::<f32>() / chunk.len().max(1) as f32)
                 .collect();
-            (std::borrow::Cow::Owned(decimated), sr as f32 / factor as f32)
+            (
+                std::borrow::Cow::Owned(decimated),
+                sr as f32 / factor as f32,
+            )
         } else {
             (std::borrow::Cow::Borrowed(trimmed), sr as f32)
         }
@@ -392,14 +410,8 @@ pub fn analyze_samples(samples: &[f32], sample_rate: u32) -> AudioAnalysis {
             continue;
         }
 
-        let (hz_opt, conf) = yin_estimate_frame(
-            frame,
-            eff_sr,
-            tau_min,
-            tau_max,
-            &mut diff,
-            &mut cmndf,
-        );
+        let (hz_opt, conf) =
+            yin_estimate_frame(frame, eff_sr, tau_min, tau_max, &mut diff, &mut cmndf);
         raw_hz.push(hz_opt);
         confidences.push(conf);
     }
@@ -434,11 +446,7 @@ pub fn analyze_samples(samples: &[f32], sample_rate: u32) -> AudioAnalysis {
 
     let mut voiced_count = 0usize;
     let mut pitch_contour = Vec::with_capacity(smoothed_hz.len());
-    for ((ratio, hz_opt), conf) in ratios
-        .into_iter()
-        .zip(smoothed_hz.into_iter())
-        .zip(confidences.into_iter())
-    {
+    for ((ratio, hz_opt), conf) in ratios.into_iter().zip(smoothed_hz).zip(confidences) {
         let (hz, semitone_rel) = match (hz_opt, median_f0_hz) {
             (Some(f0), Some(med)) if med > 0.0 && f0.is_finite() => {
                 let st = 12.0 * (f0 / med).log2();
@@ -514,7 +522,9 @@ fn compute_waveform_bins(samples: &[f32], bins: usize) -> Vec<f32> {
     let mut max_val = 0.0f32;
     for (i, slot) in out.iter_mut().enumerate() {
         let start = (i * samples.len()) / bins;
-        let end = (((i + 1) * samples.len()) / bins).max(start + 1).min(samples.len());
+        let end = (((i + 1) * samples.len()) / bins)
+            .max(start + 1)
+            .min(samples.len());
         let slice = &samples[start..end];
         let mut sq = 0.0f32;
         let mut peak = 0.0f32;
@@ -620,7 +630,7 @@ fn yin_estimate_frame(
     let conf = (1.0 - cmndf[t]).clamp(0.0, 1.0);
 
     // Parabolic interpolation around t for sub-sample frequency precision.
-    let tau_interp = if t > 1 && t + 1 <= tau_max {
+    let tau_interp = if t > 1 && t < tau_max {
         let s0 = cmndf[t - 1];
         let s1 = cmndf[t];
         let s2 = cmndf[t + 1];
@@ -636,7 +646,7 @@ fn yin_estimate_frame(
     };
 
     let hz = sr / tau_interp;
-    if hz.is_finite() && hz >= YIN_F0_MIN_HZ * 0.9 && hz <= YIN_F0_MAX_HZ * 1.1 {
+    if hz.is_finite() && (YIN_F0_MIN_HZ * 0.9..=YIN_F0_MAX_HZ * 1.1).contains(&hz) {
         (Some(hz), conf)
     } else {
         (None, 0.0)

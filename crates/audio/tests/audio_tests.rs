@@ -56,7 +56,8 @@ fn validates_missing_file_idle_stop_and_rate_clamping() {
     let mut ctrl = AudioController::new();
 
     assert!(matches!(
-        ctrl.load_audio(&dir.path().join("missing.mp3")).unwrap_err(),
+        ctrl.load_audio(&dir.path().join("missing.mp3"))
+            .unwrap_err(),
         AudioError::FileNotFound(_)
     ));
     assert!(matches!(
@@ -95,7 +96,11 @@ fn playback_reaches_end_and_segment_bounds_pause_or_loop() {
     ctrl.load_audio(&wav).unwrap();
     ctrl.play();
     clock.step(0.1);
-    assert!(ctrl.duration_ms() >= 1_900, "duration_ms={}", ctrl.duration_ms());
+    assert!(
+        ctrl.duration_ms() >= 1_900,
+        "duration_ms={}",
+        ctrl.duration_ms()
+    );
     assert!(ctrl.is_playing());
 
     // Advance past end of 2s clip and verify finish callback fires once.
@@ -217,9 +222,15 @@ fn recorder_reports_state_cancel_denied_and_interrupted() {
     ctrl.set_input_device(Some("   ".to_owned()));
     assert_eq!(ctrl.input_device(), None);
 
-    assert!(is_likely_virtual_microphone("麦克风 (ToDesk Virtual Audio)"));
-    assert!(is_likely_virtual_microphone("麦克风阵列 (网易虚拟音频设备)"));
+    assert!(is_likely_virtual_microphone(
+        "麦克风 (ToDesk Virtual Audio)"
+    ));
+    assert!(is_likely_virtual_microphone(
+        "麦克风阵列 (网易虚拟音频设备)"
+    ));
     assert!(is_likely_virtual_microphone("VB-Cable Output"));
-    assert!(!is_likely_virtual_microphone("麦克风阵列 (Realtek(R) Audio)"));
+    assert!(!is_likely_virtual_microphone(
+        "麦克风阵列 (Realtek(R) Audio)"
+    ));
     assert!(!is_likely_virtual_microphone("Blue Yeti USB Microphone"));
 }

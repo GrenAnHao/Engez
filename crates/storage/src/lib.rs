@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+pub mod asr_install;
+pub mod backup;
+pub mod ecdict;
 pub mod error;
 pub mod mistakes_v4;
 pub mod phonetics;
@@ -20,6 +23,20 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use asr_install::{
+    AsrBundleFormat, AsrBundleLimits, GGML_FILE_MAGIC, PreparedWhisperBundle,
+    WHISPER_LINUX_X64_TAR_GZ_BYTES, WHISPER_LINUX_X64_TAR_GZ_SHA256, WHISPER_LINUX_X64_TAR_GZ_URL,
+    WHISPER_MODEL_BYTES, WHISPER_MODEL_FILENAME, WHISPER_MODEL_SHA256, WHISPER_MODEL_URL,
+    WHISPER_OFFICIAL_RELEASE, WHISPER_WIN_X64_ZIP_BYTES, WHISPER_WIN_X64_ZIP_SHA256,
+    WHISPER_WIN_X64_ZIP_URL, commit_prepared_whisper_bin, install_verified_whisper_model,
+    official_bin_bundle_for_current_platform, prepare_whisper_bundle_from_archive,
+};
+pub use backup::{ZipBackupLimits, ZipExportReport, ZipImportReport};
+pub use ecdict::{
+    ECDICT_MAX_UNCOMPRESSED_BYTES, ECDICT_MAX_ZIP_BYTES, ECDICT_MIN_ENTRIES,
+    ECDICT_OFFICIAL_ZIP_BYTES, ECDICT_OFFICIAL_ZIP_SHA256, EcdictCandidate, EcdictInstallOptions,
+    prepare_ecdict_candidate_from_zip,
+};
 pub use error::{Result, StorageError};
 pub use schema::SCHEMA_VERSION;
 pub use v2::{ImportBackupReport, SeedReport, WordbookProgress, WordbookWord};
@@ -77,12 +94,21 @@ pub struct DatabaseExport {
 pub struct Storage {
     conn: Connection,
     db_path: Option<PathBuf>,
+    user_dir: PathBuf,
     external_ecdict: Option<Connection>,
     external_ecdict_count: Option<usize>,
 }
 
 impl Storage {
     pub fn open(path: &Path) -> Result<Self> {
+        let user_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        Self::open_with_user_dir(path, &user_dir)
+    }
+
+    pub fn open_with_user_dir(path: &Path, user_dir: &Path) -> Result<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -93,6 +119,7 @@ impl Storage {
         Ok(Self {
             conn,
             db_path: Some(path.to_path_buf()),
+            user_dir: user_dir.to_path_buf(),
             external_ecdict: None,
             external_ecdict_count: None,
         })
@@ -159,6 +186,30 @@ impl Storage {
             }
         }
 
+        if current_ver == 4
+            && has_v2_profile
+            && let Some(ref db_path) = self.db_path
+            && db_path.is_file()
+        {
+            let backup_path = backup_v4_path(db_path);
+            if !backup_path.exists() {
+                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                std::fs::copy(db_path, &backup_path)?;
+            }
+        }
+
+        if current_ver == 5
+            && has_v2_profile
+            && let Some(ref db_path) = self.db_path
+            && db_path.is_file()
+        {
+            let backup_path = backup_v5_path(db_path);
+            if !backup_path.exists() {
+                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                std::fs::copy(db_path, &backup_path)?;
+            }
+        }
+
         let tx = self.conn.unchecked_transaction()?;
         tx.execute_batch(schema::MIGRATION_SQL_V1)?;
         tx.execute_batch(schema::MIGRATION_SQL_V2)?;
@@ -199,6 +250,42 @@ impl Storage {
             tx.execute_batch(schema::MISTAKES_INDEXES_SQL_V4)?;
         }
         tx.execute_batch(schema::MIGRATION_SQL_V4)?;
+        let profile_cols: Vec<String> = {
+            let mut stmt = tx.prepare("PRAGMA table_info(learner_profile)")?;
+
+            stmt.query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if !profile_cols.iter().any(|c| c == "openai_tts_voice") {
+            tx.execute_batch(
+                "ALTER TABLE learner_profile ADD COLUMN openai_tts_voice TEXT NOT NULL DEFAULT 'alloy';",
+            )?;
+        }
+        if !profile_cols.iter().any(|c| c == "openai_tts_model") {
+            tx.execute_batch(
+                "ALTER TABLE learner_profile ADD COLUMN openai_tts_model TEXT NOT NULL DEFAULT 'tts-1';",
+            )?;
+        }
+        if !profile_cols.iter().any(|c| c == "desired_retention") {
+            tx.execute_batch(
+                "ALTER TABLE learner_profile ADD COLUMN desired_retention REAL NOT NULL DEFAULT 0.90;",
+            )?;
+        }
+        if !profile_cols.iter().any(|c| c == "day_rollover_hour") {
+            tx.execute_batch(
+                "ALTER TABLE learner_profile ADD COLUMN day_rollover_hour INTEGER NOT NULL DEFAULT 4;",
+            )?;
+        }
+        if !profile_cols.iter().any(|c| c == "listening_material_rate") {
+            tx.execute_batch(
+                "ALTER TABLE learner_profile ADD COLUMN listening_material_rate REAL NOT NULL DEFAULT 1.0;",
+            )?;
+        }
+        tx.execute(
+            "UPDATE learner_profile SET tts_mode = 'local' WHERE tts_mode = 'edge'",
+            [],
+        )?;
+        crate::backup::normalize_paths_in_tx(&tx, &self.user_dir)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
         Ok(())
@@ -214,7 +301,7 @@ impl Storage {
                 m.source_type.as_str(),
                 m.source_uri,
                 m.raw_text,
-                m.audio_path,
+                m.audio_path.as_deref().map(|p| self.to_stored_audio(p)),
                 m.duration_ms,
                 m.created_at,
                 m.updated_at,
@@ -232,6 +319,7 @@ impl Storage {
             .optional()?
             .map(parse_material)
             .transpose()
+            .map(|opt| opt.map(|m| self.display_material(m)))
     }
 
     pub fn list_materials(&self) -> Result<Vec<Material>> {
@@ -242,13 +330,17 @@ impl Storage {
         let rows = stmt
             .query_map([], |row| Ok(map_material_raw(row)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.into_iter().map(parse_material).collect()
+        rows.into_iter()
+            .map(parse_material)
+            .map(|r| r.map(|m| self.display_material(m)))
+            .collect()
     }
 
     pub fn delete_material(&self, id: Uuid) -> Result<()> {
-        let affected = self
-            .conn
-            .execute("DELETE FROM materials WHERE id = ?1", params![id.to_string()])?;
+        let affected = self.conn.execute(
+            "DELETE FROM materials WHERE id = ?1",
+            params![id.to_string()],
+        )?;
         if affected == 0 {
             return Err(StorageError::NotFound {
                 entity: "material",
@@ -326,7 +418,11 @@ impl Storage {
             .transpose()
     }
 
-    pub fn list_items(&self, kind: Option<ItemKind>, tag_filter: Option<&str>) -> Result<Vec<Item>> {
+    pub fn list_items(
+        &self,
+        kind: Option<ItemKind>,
+        tag_filter: Option<&str>,
+    ) -> Result<Vec<Item>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, kind, text, translation, note, source_material_id, source_segment_id, tags, created_at
              FROM items
@@ -392,6 +488,120 @@ impl Storage {
         Ok(())
     }
 
+    pub fn delete_card(&self, id: Uuid) -> Result<()> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM cards WHERE id = ?1", params![id.to_string()])?;
+        if affected == 0 {
+            return Err(StorageError::NotFound {
+                entity: "card",
+                id: id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Candidate user-audio paths owned solely by a material row (not cards/items, which survive).
+    pub fn audio_candidates_for_material(&self, id: Uuid) -> Result<Vec<String>> {
+        let p: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT audio_path FROM materials WHERE id = ?1",
+                params![id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(p.filter(|s| !s.trim().is_empty())
+            .into_iter()
+            .map(|s| self.display_audio(&s))
+            .collect())
+    }
+
+    /// Candidate user-audio paths referenced by an item's cards and speaking sessions that
+    /// are cascade-deleted together with the item.
+    pub fn audio_candidates_for_item(&self, id: Uuid) -> Result<Vec<String>> {
+        let id_str = id.to_string();
+        let mut out = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT audio_path FROM speaking_sessions WHERE item_id = ?1 AND audio_path IS NOT NULL AND audio_path != ''",
+            )?;
+            let rows = stmt.query_map(params![&id_str], |r| r.get::<_, String>(0))?;
+            for p in rows {
+                out.push(self.display_audio(&p?));
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT front FROM cards WHERE item_id = ?1")?;
+            let rows = stmt.query_map(params![&id_str], |r| r.get::<_, String>(0))?;
+            for f in rows {
+                self.push_front_audio_candidate(&f?, &mut out);
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    pub fn audio_candidates_for_card(&self, id: Uuid) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        let front: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT front FROM cards WHERE id = ?1",
+                params![id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(front) = front {
+            self.push_front_audio_candidate(&front, &mut out);
+        }
+        Ok(out)
+    }
+
+    /// Returns only the learner's own recording (`user_audio_path`), never `ref_audio_path`.
+    pub fn user_audio_candidate_for_shadowing_attempt(&self, id: Uuid) -> Result<Option<String>> {
+        let p: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT user_audio_path FROM shadowing_attempts WHERE id = ?1",
+                params![id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(p.filter(|s| !s.trim().is_empty())
+            .map(|s| self.display_audio(&s)))
+    }
+
+    /// Returns `true` if any live row or listening-card front reference still uses `path`.
+    pub fn is_audio_path_referenced(&self, path: &str) -> Result<bool> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Ok(true);
+        }
+        let stored = self.to_stored_audio(path);
+        let checks = [
+            "SELECT EXISTS(SELECT 1 FROM materials WHERE audio_path = ?1 OR audio_path = ?2)",
+            "SELECT EXISTS(SELECT 1 FROM speaking_sessions WHERE audio_path = ?1 OR audio_path = ?2)",
+            "SELECT EXISTS(SELECT 1 FROM shadowing_attempts WHERE user_audio_path = ?1 OR user_audio_path = ?2)",
+            "SELECT EXISTS(SELECT 1 FROM dialogue_turns WHERE audio_path = ?1 OR audio_path = ?2)",
+            "SELECT EXISTS(SELECT 1 FROM cards WHERE instr(front, ?1) > 0 OR instr(front, ?2) > 0)",
+        ];
+        for sql in checks {
+            let exists: bool = self
+                .conn
+                .query_row(sql, params![path, stored.as_str()], |r| r.get(0))?;
+            if exists {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn insert_card(&self, card: &Card) -> Result<()> {
         self.conn.execute(
             "INSERT INTO cards (id, item_id, card_type, front, back, due, stability, difficulty, reps, lapses, last_review, created_at)
@@ -400,7 +610,7 @@ impl Storage {
                 card.id.to_string(),
                 card.item_id.to_string(),
                 card.card_type.as_str(),
-                card.front,
+                self.to_stored_front(&card.front),
                 card.back,
                 card.due,
                 card.stability,
@@ -422,7 +632,10 @@ impl Storage {
         let rows = stmt
             .query_map(params![now_ms, limit as i64], |row| Ok(map_card_raw(row)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.into_iter().map(parse_card).collect()
+        rows.into_iter()
+            .map(parse_card)
+            .map(|r| r.map(|c| self.display_card(c)))
+            .collect()
     }
 
     pub fn new_cards(&self, limit: usize) -> Result<Vec<Card>> {
@@ -433,7 +646,10 @@ impl Storage {
         let rows = stmt
             .query_map(params![limit as i64], |row| Ok(map_card_raw(row)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.into_iter().map(parse_card).collect()
+        rows.into_iter()
+            .map(parse_card)
+            .map(|r| r.map(|c| self.display_card(c)))
+            .collect()
     }
 
     pub fn list_cards(&self) -> Result<Vec<Card>> {
@@ -444,7 +660,10 @@ impl Storage {
         let rows = stmt
             .query_map([], |row| Ok(map_card_raw(row)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.into_iter().map(parse_card).collect()
+        rows.into_iter()
+            .map(parse_card)
+            .map(|r| r.map(|c| self.display_card(c)))
+            .collect()
     }
 
     pub fn list_cards_by_item(&self, item_id: Uuid) -> Result<Vec<Card>> {
@@ -455,7 +674,10 @@ impl Storage {
         let rows = stmt
             .query_map(params![item_id.to_string()], |row| Ok(map_card_raw(row)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.into_iter().map(parse_card).collect()
+        rows.into_iter()
+            .map(parse_card)
+            .map(|r| r.map(|c| self.display_card(c)))
+            .collect()
     }
 
     pub fn count_cards_by_item(&self, item_id: Uuid) -> Result<usize> {
@@ -641,7 +863,7 @@ impl Storage {
             params![
                 s.id.to_string(),
                 s.item_id.to_string(),
-                s.audio_path,
+                self.to_stored_audio(&s.audio_path),
                 s.transcript,
                 s.feedback_json,
                 s.created_at,
@@ -658,7 +880,10 @@ impl Storage {
         let rows = stmt
             .query_map(params![since_ms], |row| Ok(map_speaking_session_raw(row)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.into_iter().map(parse_speaking_session).collect()
+        rows.into_iter()
+            .map(parse_speaking_session)
+            .map(|r| r.map(|s| self.display_speaking(s)))
+            .collect()
     }
 
     pub fn list_speaking_sessions(&self) -> Result<Vec<SpeakingSession>> {
@@ -669,7 +894,10 @@ impl Storage {
         let rows = stmt
             .query_map([], |row| Ok(map_speaking_session_raw(row)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.into_iter().map(parse_speaking_session).collect()
+        rows.into_iter()
+            .map(parse_speaking_session)
+            .map(|r| r.map(|s| self.display_speaking(s)))
+            .collect()
     }
 
     pub fn export_all(&self, exported_at_ms: i64) -> Result<DatabaseExport> {
@@ -757,31 +985,34 @@ impl Storage {
         let shadowing_attempts = mistakes_v4::query_all_shadowing_attempts(&tx)?;
         tx.commit()?;
 
-        Ok(DatabaseExport {
-            schema_version: SCHEMA_VERSION,
-            exported_at_ms,
-            backup_scope: BackupScope::UserData,
-            materials,
-            segments,
-            items,
-            cards,
-            reviews,
-            mistakes,
-            speaking_sessions,
-            learner_profile,
-            lexicon_entries: Vec::new(),
-            user_word_states,
-            wordbooks: Vec::new(),
-            wordbook_words: Vec::new(),
-            curriculum_units,
-            unit_progress,
-            dialogue_sessions,
-            dialogue_turns,
-            phoneme_progress,
-            phoneme_confusion_stats,
-            phonetics_diagnostics,
-            shadowing_attempts,
-        })
+        Ok(crate::backup::sanitize_user_export(
+            &self.user_dir,
+            DatabaseExport {
+                schema_version: SCHEMA_VERSION,
+                exported_at_ms,
+                backup_scope: BackupScope::UserData,
+                materials,
+                segments,
+                items,
+                cards,
+                reviews,
+                mistakes,
+                speaking_sessions,
+                learner_profile,
+                lexicon_entries: Vec::new(),
+                user_word_states,
+                wordbooks: Vec::new(),
+                wordbook_words: Vec::new(),
+                curriculum_units,
+                unit_progress,
+                dialogue_sessions,
+                dialogue_turns,
+                phoneme_progress,
+                phoneme_confusion_stats,
+                phonetics_diagnostics,
+                shadowing_attempts,
+            },
+        ))
     }
 
     pub fn export_user_data_json(&self, exported_at_ms: i64) -> Result<String> {
@@ -794,320 +1025,11 @@ impl Storage {
     /// so foreign-key children (`unit_progress`, `dialogue_turns`, `reviews`, etc.) are never cascade-deleted.
     pub fn import_backup_json(&self, raw_json: &str) -> Result<ImportBackupReport> {
         let export: DatabaseExport = serde_json::from_str(raw_json)?;
-        if export.schema_version == 0 || export.schema_version > SCHEMA_VERSION {
-            return Err(StorageError::InvalidBackup(format!(
-                "不支持的备份版本 schema_version={}（当前支持 1..={}）",
-                export.schema_version, SCHEMA_VERSION
-            )));
-        }
-
+        crate::backup::validate_export_version(&export)?;
+        self.create_pre_import_backup()?;
         let mut report = ImportBackupReport::default();
         let tx = self.conn.unchecked_transaction()?;
-
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO materials
-                 (id, title, source_type, source_uri, raw_text, audio_path, duration_ms, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(id) DO UPDATE SET
-                    title = excluded.title,
-                    source_type = excluded.source_type,
-                    source_uri = excluded.source_uri,
-                    raw_text = excluded.raw_text,
-                    audio_path = excluded.audio_path,
-                    duration_ms = excluded.duration_ms,
-                    updated_at = excluded.updated_at",
-            )?;
-            for m in &export.materials {
-                stmt.execute(params![
-                    m.id.to_string(),
-                    m.title,
-                    m.source_type.as_str(),
-                    m.source_uri,
-                    m.raw_text,
-                    m.audio_path,
-                    m.duration_ms,
-                    m.created_at,
-                    m.updated_at,
-                ])?;
-                report.materials += 1;
-            }
-        }
-
-        {
-            let mut exists_mat =
-                tx.prepare("SELECT EXISTS(SELECT 1 FROM materials WHERE id = ?1)")?;
-            let mut idx_owner =
-                tx.prepare("SELECT id FROM segments WHERE material_id = ?1 AND idx = ?2")?;
-            let mut stmt = tx.prepare(
-                "INSERT INTO segments
-                 (id, material_id, idx, start_ms, end_ms, text, translation)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(id) DO UPDATE SET
-                    start_ms = excluded.start_ms,
-                    end_ms = excluded.end_ms,
-                    text = excluded.text,
-                    translation = excluded.translation",
-            )?;
-            for seg in &export.segments {
-                let mid = seg.material_id.to_string();
-                let sid = seg.id.to_string();
-                let mat_ok: bool = exists_mat.query_row(params![mid], |r| r.get(0))?;
-                if !mat_ok {
-                    continue;
-                }
-                let existing_id: Option<String> = idx_owner
-                    .query_row(params![mid, seg.idx], |r| r.get(0))
-                    .optional()?;
-                if existing_id.as_deref().is_some_and(|id| id != sid) {
-                    continue;
-                }
-                stmt.execute(params![
-                    sid,
-                    mid,
-                    seg.idx,
-                    seg.start_ms,
-                    seg.end_ms,
-                    seg.text,
-                    seg.translation,
-                ])?;
-                report.segments += 1;
-            }
-        }
-
-        {
-            let mut exists_mat =
-                tx.prepare("SELECT EXISTS(SELECT 1 FROM materials WHERE id = ?1)")?;
-            let mut exists_seg =
-                tx.prepare("SELECT EXISTS(SELECT 1 FROM segments WHERE id = ?1)")?;
-            let mut stmt = tx.prepare(
-                "INSERT INTO items
-                 (id, kind, text, translation, note, source_material_id, source_segment_id, tags, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(id) DO UPDATE SET
-                    kind = excluded.kind,
-                    text = excluded.text,
-                    translation = excluded.translation,
-                    note = excluded.note,
-                    source_material_id = excluded.source_material_id,
-                    source_segment_id = excluded.source_segment_id,
-                    tags = excluded.tags",
-            )?;
-            for it in &export.items {
-                let src_mat = match it.source_material_id {
-                    Some(id) => {
-                        let s = id.to_string();
-                        let ok: bool = exists_mat.query_row(params![s], |r| r.get(0))?;
-                        ok.then_some(s)
-                    }
-                    None => None,
-                };
-                let src_seg = match it.source_segment_id {
-                    Some(id) => {
-                        let s = id.to_string();
-                        let ok: bool = exists_seg.query_row(params![s], |r| r.get(0))?;
-                        ok.then_some(s)
-                    }
-                    None => None,
-                };
-                stmt.execute(params![
-                    it.id.to_string(),
-                    it.kind.as_str(),
-                    it.text,
-                    it.translation,
-                    it.note,
-                    src_mat,
-                    src_seg,
-                    it.tags,
-                    it.created_at,
-                ])?;
-                report.items += 1;
-            }
-        }
-
-        {
-            let mut exists_item =
-                tx.prepare("SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)")?;
-            let mut stmt = tx.prepare(
-                "INSERT INTO cards
-                 (id, item_id, card_type, front, back, due, stability, difficulty, reps, lapses, last_review, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(id) DO UPDATE SET
-                    card_type = excluded.card_type,
-                    front = excluded.front,
-                    back = excluded.back,
-                    due = excluded.due,
-                    stability = excluded.stability,
-                    difficulty = excluded.difficulty,
-                    reps = excluded.reps,
-                    lapses = excluded.lapses,
-                    last_review = excluded.last_review",
-            )?;
-            for c in &export.cards {
-                let iid = c.item_id.to_string();
-                let item_ok: bool = exists_item.query_row(params![iid], |r| r.get(0))?;
-                if !item_ok {
-                    continue;
-                }
-                stmt.execute(params![
-                    c.id.to_string(),
-                    iid,
-                    c.card_type.as_str(),
-                    c.front,
-                    c.back,
-                    c.due,
-                    c.stability,
-                    c.difficulty,
-                    c.reps,
-                    c.lapses,
-                    c.last_review,
-                    c.created_at,
-                ])?;
-                report.cards += 1;
-            }
-        }
-
-        {
-            let mut exists_card =
-                tx.prepare("SELECT EXISTS(SELECT 1 FROM cards WHERE id = ?1)")?;
-            let mut stmt = tx.prepare(
-                "INSERT INTO reviews (id, card_id, rating, reviewed_at, elapsed_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(id) DO UPDATE SET
-                    rating = excluded.rating,
-                    reviewed_at = excluded.reviewed_at,
-                    elapsed_ms = excluded.elapsed_ms",
-            )?;
-            for r in &export.reviews {
-                let cid = r.card_id.to_string();
-                let card_ok: bool = exists_card.query_row(params![cid], |row| row.get(0))?;
-                if !card_ok {
-                    continue;
-                }
-                stmt.execute(params![
-                    r.id.to_string(),
-                    cid,
-                    r.rating.as_i32(),
-                    r.reviewed_at,
-                    r.elapsed_ms,
-                ])?;
-                report.reviews += 1;
-            }
-        }
-
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO mistakes (
-                    id, original, corrected, error_type, source, material_id, created_at, resolved,
-                    error_tag, phoneme_pair_key, detail_json, occurrence_count, correct_streak,
-                    last_practiced_day, last_drill_kind, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-                 ON CONFLICT(id) DO UPDATE SET
-                    original = excluded.original,
-                    corrected = excluded.corrected,
-                    error_type = excluded.error_type,
-                    source = excluded.source,
-                    material_id = excluded.material_id,
-                    resolved = excluded.resolved,
-                    error_tag = excluded.error_tag,
-                    phoneme_pair_key = excluded.phoneme_pair_key,
-                    detail_json = excluded.detail_json,
-                    occurrence_count = excluded.occurrence_count,
-                    correct_streak = excluded.correct_streak,
-                    last_practiced_day = excluded.last_practiced_day,
-                    last_drill_kind = excluded.last_drill_kind,
-                    updated_at = excluded.updated_at",
-            )?;
-            for m in &export.mistakes {
-                let occ = m.occurrence_count.max(1);
-                let streak = if m.resolved && m.correct_streak == 0 {
-                    3
-                } else {
-                    m.correct_streak
-                };
-                let updated_at = if m.updated_at > 0 {
-                    m.updated_at
-                } else {
-                    m.created_at
-                };
-                stmt.execute(params![
-                    m.id.to_string(),
-                    m.original,
-                    m.corrected,
-                    m.error_type,
-                    m.source.map(|s| s.as_str().to_owned()),
-                    m.material_id.map(|u| u.to_string()),
-                    m.created_at,
-                    i32::from(m.resolved),
-                    m.error_tag,
-                    m.phoneme_pair_key,
-                    m.detail_json,
-                    occ as i64,
-                    streak as i64,
-                    m.last_practiced_day,
-                    m.last_drill_kind,
-                    updated_at,
-                ])?;
-                report.mistakes += 1;
-            }
-        }
-
-        {
-            let mut exists_item =
-                tx.prepare("SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)")?;
-            let mut stmt = tx.prepare(
-                "INSERT INTO speaking_sessions
-                 (id, item_id, audio_path, transcript, feedback_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(id) DO UPDATE SET
-                    audio_path = excluded.audio_path,
-                    transcript = excluded.transcript,
-                    feedback_json = excluded.feedback_json",
-            )?;
-            for s in &export.speaking_sessions {
-                let iid = s.item_id.to_string();
-                let item_ok: bool = exists_item.query_row(params![iid], |r| r.get(0))?;
-                if !item_ok {
-                    continue;
-                }
-                stmt.execute(params![
-                    s.id.to_string(),
-                    iid,
-                    s.audio_path,
-                    s.transcript,
-                    s.feedback_json,
-                    s.created_at,
-                ])?;
-                report.speaking_sessions += 1;
-            }
-        }
-
-        v2::upsert_v2_backup_rows(
-            &tx,
-            export.learner_profile.as_ref(),
-            &export.lexicon_entries,
-            &export.user_word_states,
-            &export.wordbooks,
-            &export.wordbook_words,
-            &export.curriculum_units,
-            &export.unit_progress,
-            &export.dialogue_sessions,
-            &export.dialogue_turns,
-            &mut report,
-        )?;
-        phonetics::upsert_phonetics_backup_rows(
-            &tx,
-            &export.phoneme_progress,
-            &export.phoneme_confusion_stats,
-            &export.phonetics_diagnostics,
-            &mut report,
-        )?;
-        mistakes_v4::upsert_shadowing_backup_rows(
-            &tx,
-            &export.shadowing_attempts,
-            &mut report,
-        )?;
-
+        crate::backup::import_rows_in_tx(&tx, &self.user_dir, &export, &mut report)?;
         tx.commit()?;
         Ok(report)
     }
@@ -1137,6 +1059,24 @@ fn backup_v3_path(db_path: &Path) -> PathBuf {
         .map(|n| n.to_os_string())
         .unwrap_or_default();
     name.push(".v3.bak");
+    db_path.with_file_name(name)
+}
+
+fn backup_v4_path(db_path: &Path) -> PathBuf {
+    let mut name = db_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".v4.bak");
+    db_path.with_file_name(name)
+}
+
+fn backup_v5_path(db_path: &Path) -> PathBuf {
+    let mut name = db_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".v5.bak");
     db_path.with_file_name(name)
 }
 

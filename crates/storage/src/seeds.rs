@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use english_core::{
     CefrLevel, CmuEntry, CurriculumUnitSeed, LexiconEntry, MinimalPairPack, PhonemeEntry,
-    PlacementQuestion, RoleplayScenario, WordbookSeed, lemmatize_candidates,
+    PlacementQuestion, RoleplayScenario, WordbookSeed, entry_has_tag, lemmatize_candidates,
 };
 use flate2::read::GzDecoder;
 
@@ -27,6 +27,7 @@ pub const CMUDICT_CORE_TSV_GZ: &[u8] =
 
 static CORE_LEXICON_LEMMAS: OnceLock<HashSet<String>> = OnceLock::new();
 static EXTENDED_LEXICON: OnceLock<HashMap<String, LexiconEntry>> = OnceLock::new();
+static CURRICULUM_EXAMPLES: OnceLock<HashMap<String, (String, Option<String>)>> = OnceLock::new();
 static PHONEME_CATALOG: OnceLock<Vec<PhonemeEntry>> = OnceLock::new();
 static MINIMAL_PAIR_PACKS: OnceLock<Vec<MinimalPairPack>> = OnceLock::new();
 static CMUDICT_ENTRIES: OnceLock<Vec<CmuEntry>> = OnceLock::new();
@@ -105,6 +106,105 @@ fn opt_field(s: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+fn curriculum_examples() -> &'static HashMap<String, (String, Option<String>)> {
+    CURRICULUM_EXAMPLES.get_or_init(|| {
+        const STOPWORDS: &[&str] = &[
+            "the", "and", "that", "this", "with", "from", "have", "has", "was", "were", "are",
+            "you", "your", "they", "them", "their", "what", "when", "where", "who", "why", "how",
+            "can", "could", "will", "would", "should", "for", "not", "but", "all", "our", "out",
+        ];
+        let mut map: HashMap<String, (String, Option<String>)> = HashMap::new();
+
+        let mut bilingual: Vec<(String, String)> = Vec::new();
+        if let Ok(units) = load_builtin_units() {
+            for u in &units {
+                for l in &u.payload.lines {
+                    if !l.translation.trim().is_empty() {
+                        bilingual.push((l.text.trim().to_owned(), l.translation.trim().to_owned()));
+                    }
+                }
+            }
+        }
+        if let Ok(scenarios) = load_builtin_scenarios() {
+            for sc in &scenarios {
+                if !sc.starter_translation.trim().is_empty() {
+                    bilingual.push((
+                        sc.starter_line.trim().to_owned(),
+                        sc.starter_translation.trim().to_owned(),
+                    ));
+                }
+            }
+        }
+        bilingual.sort_by_key(|(en, _)| en.len());
+
+        let mut register = |en: &str, zh: Option<String>| {
+            let cleaned = en.split_whitespace().collect::<Vec<_>>().join(" ");
+            if cleaned.len() < 12 || cleaned.len() > 180 || cleaned.split_whitespace().count() < 3 {
+                return;
+            }
+            let mut toks: Vec<String> = cleaned
+                .to_ascii_lowercase()
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .filter(|t| t.len() >= 3)
+                .map(str::to_owned)
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect();
+            toks.sort();
+            for tok in toks {
+                if STOPWORDS.contains(&tok.as_str()) {
+                    continue;
+                }
+                let cands = lemmatize_candidates(&tok);
+                let mut keys: Vec<String> = Vec::with_capacity(1 + cands.len());
+                keys.push(tok);
+                keys.extend(cands);
+                for key in keys {
+                    if STOPWORDS.contains(&key.as_str()) {
+                        continue;
+                    }
+                    map.entry(key)
+                        .or_insert_with(|| (cleaned.clone(), zh.clone()));
+                }
+            }
+        };
+
+        for (en, zh) in &bilingual {
+            register(en, Some(zh.clone()));
+        }
+
+        if let Ok(scenarios) = load_builtin_scenarios() {
+            let mut extra: Vec<String> = Vec::new();
+            for sc in &scenarios {
+                extra.extend(sc.offline_shadow_lines.iter().cloned());
+                extra.extend(sc.sample_replies.iter().cloned());
+            }
+            extra.sort_by_key(|s| s.len());
+            for s in extra {
+                register(&s, None);
+            }
+        }
+        map
+    })
+}
+
+pub(crate) fn enrich_lexicon_entry_meta(e: &mut LexiconEntry) {
+    if let Some(ext) = lookup_extended_lexicon_exact(&e.lemma) {
+        if e.tag.is_none() {
+            e.tag = ext.tag;
+        }
+        if e.exchange.is_none() {
+            e.exchange = ext.exchange;
+        }
+        if e.example_en.is_none() {
+            e.example_en = ext.example_en;
+        }
+        if e.example_zh.is_none() {
+            e.example_zh = ext.example_zh;
+        }
+    }
+}
+
 fn parse_extended_lexicon() -> HashMap<String, LexiconEntry> {
     let decoder = GzDecoder::new(ECDICT_CORE_TSV_GZ);
     let reader = BufReader::new(decoder);
@@ -142,6 +242,8 @@ fn parse_extended_lexicon() -> HashMap<String, LexiconEntry> {
             .map(str::trim)
             .and_then(|s| s.parse::<i32>().ok())
             .filter(|&v| v > 0);
+        let tag = parts.next().and_then(opt_field);
+        let exchange = parts.next().and_then(opt_field);
 
         map.insert(
             lemma.clone(),
@@ -155,8 +257,23 @@ fn parse_extended_lexicon() -> HashMap<String, LexiconEntry> {
                 freq_rank,
                 example_en: None,
                 example_zh: None,
+                tag,
+                exchange,
             },
         );
+    }
+
+    let examples = curriculum_examples();
+    for entry in map.values_mut() {
+        let hit = examples.get(&entry.lemma).or_else(|| {
+            lemmatize_candidates(&entry.lemma)
+                .iter()
+                .find_map(|c| examples.get(c))
+        });
+        if let Some((en, zh)) = hit {
+            entry.example_en = Some(en.clone());
+            entry.example_zh = zh.clone();
+        }
     }
 
     map
@@ -273,54 +390,91 @@ pub fn expanded_wordbook_lemmas(wb: &WordbookSeed) -> Vec<String> {
         }
     }
 
-    let (cap, selector): (usize, fn(&str, &LexiconEntry) -> Option<(u8, i32)>) =
-        match wb.slug.as_str() {
-            "a1-survival" => (1_000, |_, e| {
-                (e.cefr == Some(CefrLevel::A1)).then_some((0, e.freq_rank.unwrap_or(999_999)))
-            }),
-            "a2-daily" => (1_500, |_, e| {
-                (e.cefr == Some(CefrLevel::A2)).then_some((0, e.freq_rank.unwrap_or(999_999)))
-            }),
-            "b1-oxford" => (2_000, |_, e| {
-                (e.cefr == Some(CefrLevel::B1)).then_some((0, e.freq_rank.unwrap_or(999_999)))
-            }),
-            "b2-exam" => (2_500, |_, e| {
-                (e.cefr == Some(CefrLevel::B2)).then_some((0, e.freq_rank.unwrap_or(999_999)))
-            }),
-            "b2-c1-ielts" => (2_500, |_, e| match e.cefr {
-                Some(CefrLevel::C1) => Some((0, e.freq_rank.unwrap_or(999_999))),
-                Some(CefrLevel::B2) => Some((1, e.freq_rank.unwrap_or(999_999))),
-                _ => None,
-            }),
-            "b1-c1-career-tech" => (1_500, |_, e| {
-                if !matches!(
-                    e.cefr,
-                    Some(CefrLevel::B1 | CefrLevel::B2 | CefrLevel::C1)
-                ) {
-                    return None;
-                }
-                const CAREER_TECH_ZH: &[&str] = &[
-                    "计", "商", "经", "法", "管理", "系统", "数据", "网络", "软件", "项目",
-                    "市场", "公司", "企业", "设计", "工程", "技术", "协议", "预算", "分析",
-                    "报告", "客户", "团队", "合同", "财务", "产品", "开发", "测试", "算法",
-                    "服务器", "接口", "策略", "会议", "效率", "部署", "架构",
-                ];
-                const CAREER_TECH_EN: &[&str] = &[
-                    "system", "data", "network", "software", "business", "market", "company",
-                    "project", "manage", "budget", "contract", "client", "design", "develop",
-                    "engineer", "compute", "program", "server", "product", "strategy",
-                    "finance", "report", "analysis", "team", "work", "office", "career",
-                ];
-                let zh_hit = CAREER_TECH_ZH.iter().any(|kw| e.zh_meaning.contains(kw));
-                let en_hit = e.en_brief.as_deref().is_some_and(|eb| {
-                    let lower = eb.to_ascii_lowercase();
-                    CAREER_TECH_EN.iter().any(|kw| lower.contains(kw))
-                });
-                let bucket = if zh_hit || en_hit { 0 } else { 1 };
-                Some((bucket, e.freq_rank.unwrap_or(999_999)))
-            }),
-            _ => return out,
-        };
+    type WordbookSelector = fn(&str, &LexiconEntry) -> Option<(u8, i32)>;
+    let (cap, selector): (usize, WordbookSelector) = match wb.slug.as_str() {
+        "a1-survival" => (1_000, |_, e| {
+            (e.cefr == Some(CefrLevel::A1)).then_some((0, e.freq_rank.unwrap_or(999_999)))
+        }),
+        "a2-daily" => (1_500, |_, e| {
+            (e.cefr == Some(CefrLevel::A2)).then_some((0, e.freq_rank.unwrap_or(999_999)))
+        }),
+        "b1-oxford" => (2_000, |_, e| {
+            (e.cefr == Some(CefrLevel::B1)).then_some((0, e.freq_rank.unwrap_or(999_999)))
+        }),
+        "b2-exam" => (2_500, |_, e| {
+            (e.cefr == Some(CefrLevel::B2)).then_some((0, e.freq_rank.unwrap_or(999_999)))
+        }),
+        "b2-c1-ielts" => (2_500, |_, e| match e.cefr {
+            Some(CefrLevel::C1) => Some((0, e.freq_rank.unwrap_or(999_999))),
+            Some(CefrLevel::B2) => Some((1, e.freq_rank.unwrap_or(999_999))),
+            _ => None,
+        }),
+        "cet4-core" => (2_000, |_, e| {
+            entry_has_tag(e, "cet4").then(|| (0, e.freq_rank.filter(|&r| r > 0).unwrap_or(999_999)))
+        }),
+        "cet6-core" => (2_000, |_, e| {
+            entry_has_tag(e, "cet6").then(|| (0, e.freq_rank.filter(|&r| r > 0).unwrap_or(999_999)))
+        }),
+        "ky-core" => (2_000, |_, e| {
+            entry_has_tag(e, "ky").then(|| (0, e.freq_rank.filter(|&r| r > 0).unwrap_or(999_999)))
+        }),
+        "b1-c1-career-tech" => (1_500, |_, e| {
+            if !matches!(e.cefr, Some(CefrLevel::B1 | CefrLevel::B2 | CefrLevel::C1)) {
+                return None;
+            }
+            const CAREER_TECH_ZH: &[&str] = &[
+                "计",
+                "商",
+                "经",
+                "法",
+                "管理",
+                "系统",
+                "数据",
+                "网络",
+                "软件",
+                "项目",
+                "市场",
+                "公司",
+                "企业",
+                "设计",
+                "工程",
+                "技术",
+                "协议",
+                "预算",
+                "分析",
+                "报告",
+                "客户",
+                "团队",
+                "合同",
+                "财务",
+                "产品",
+                "开发",
+                "测试",
+                "算法",
+                "服务器",
+                "接口",
+                "策略",
+                "会议",
+                "效率",
+                "部署",
+                "架构",
+            ];
+            const CAREER_TECH_EN: &[&str] = &[
+                "system", "data", "network", "software", "business", "market", "company",
+                "project", "manage", "budget", "contract", "client", "design", "develop",
+                "engineer", "compute", "program", "server", "product", "strategy", "finance",
+                "report", "analysis", "team", "work", "office", "career",
+            ];
+            let zh_hit = CAREER_TECH_ZH.iter().any(|kw| e.zh_meaning.contains(kw));
+            let en_hit = e.en_brief.as_deref().is_some_and(|eb| {
+                let lower = eb.to_ascii_lowercase();
+                CAREER_TECH_EN.iter().any(|kw| lower.contains(kw))
+            });
+            let bucket = if zh_hit || en_hit { 0 } else { 1 };
+            Some((bucket, e.freq_rank.unwrap_or(999_999)))
+        }),
+        _ => return out,
+    };
 
     if out.len() >= cap {
         return out;
@@ -377,18 +531,22 @@ mod tests {
             }
         }
 
-        assert!(units.len() >= 15, "units len={}", units.len());
+        assert_eq!(units.len(), 26, "units len={}", units.len());
         for lvl in CefrLevel::ALL {
-            assert!(
-                units.iter().any(|u| u.cefr == lvl),
-                "missing unit for {lvl}"
-            );
+            for goal in LearnerGoal::ALL {
+                assert!(
+                    units
+                        .iter()
+                        .any(|u| u.cefr == lvl && u.goal_tag == goal.as_str()),
+                    "missing unit for {lvl} x {goal:?} combination"
+                );
+            }
         }
-        for goal in LearnerGoal::ALL {
-            assert!(
-                units.iter().any(|u| u.goal_tag == goal.as_str()),
-                "missing unit for goal {goal}"
-            );
+        for u in &units {
+            assert_eq!(u.payload.lines.len(), 7);
+            assert_eq!(u.payload.key_vocab.len(), 6);
+            assert_eq!(u.payload.exercises.len(), 4);
+            assert_eq!(u.payload.speaking_prompts.len(), 2);
         }
         for u in &units {
             assert!(!u.payload.lines.is_empty(), "unit {} has no lines", u.slug);
@@ -454,5 +612,46 @@ mod tests {
         let from_plural = lookup_extended_lexicon("algorithms")
             .expect("lemmatized lookup should resolve algorithms -> algorithm");
         assert_eq!(from_plural.lemma, "algorithm");
+    }
+    #[test]
+    fn extended_lexicon_has_tags_exchange_examples_and_three_real_exam_wordbooks() {
+        let ext = extended_lexicon();
+        assert!(ext.len() >= 29_000, "extended len={}", ext.len());
+        let abandon =
+            lookup_extended_lexicon_exact("abandon").expect("abandon in extended lexicon");
+        assert!(entry_has_tag(&abandon, "cet4"));
+        assert!(
+            abandon
+                .exchange
+                .as_deref()
+                .is_some_and(|x| x.contains("p:abandoned"))
+        );
+
+        let with_examples = ext.values().filter(|e| e.example_en.is_some()).count();
+        assert!(
+            with_examples >= 1_000,
+            "expected curriculum-derived examples on extended words, got {with_examples}"
+        );
+
+        let wordbooks = load_builtin_wordbooks().unwrap();
+        assert_eq!(wordbooks.len(), 9);
+        for (slug, tag) in [
+            ("cet4-core", "cet4"),
+            ("cet6-core", "cet6"),
+            ("ky-core", "ky"),
+        ] {
+            let wb = wordbooks.iter().find(|w| w.slug == slug).unwrap();
+            let lemmas = expanded_wordbook_lemmas(wb);
+            assert!(
+                lemmas.len() >= 1_500 && lemmas.len() <= 2_500,
+                "{slug} expanded len={}",
+                lemmas.len()
+            );
+            let tagged = lemmas
+                .iter()
+                .filter(|l| ext.get(l.as_str()).is_some_and(|e| entry_has_tag(e, tag)))
+                .count();
+            assert_eq!(tagged, lemmas.len(), "{slug} has words without tag {tag}");
+        }
     }
 }

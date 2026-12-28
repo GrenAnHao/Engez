@@ -78,7 +78,10 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
     // 1. Exact word lookup with CMUdict stress info.
     state.quick_dict_search_term("habit");
     common::wait_until(&mut state, "quick dict result habit", |s| {
-        s.quick_dict.result.as_ref().is_some_and(|r| r.query == "habit")
+        s.quick_dict
+            .result
+            .as_ref()
+            .is_some_and(|r| r.query == "habit")
     });
     let res = state.quick_dict.result.as_ref().expect("habit result");
     assert_eq!(res.entry.as_ref().unwrap().lemma, "habit");
@@ -88,7 +91,10 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
     // 2. Inflected word lookup (studies -> study).
     state.quick_dict_search_term("studies");
     common::wait_until(&mut state, "quick dict result studies", |s| {
-        s.quick_dict.result.as_ref().is_some_and(|r| r.query == "studies")
+        s.quick_dict
+            .result
+            .as_ref()
+            .is_some_and(|r| r.query == "studies")
     });
     let res = state.quick_dict.result.as_ref().expect("studies result");
     assert_eq!(res.entry.as_ref().unwrap().lemma, "study");
@@ -103,7 +109,11 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
             .is_some_and(|r| r.query == "pay by card")
     });
     let res = state.quick_dict.result.as_ref().expect("phrase result");
-    assert!(res.phrases.iter().any(|p| p.phrase.eq_ignore_ascii_case("pay by card")));
+    assert!(
+        res.phrases
+            .iter()
+            .any(|p| p.phrase.eq_ignore_ascii_case("pay by card"))
+    );
     assert!(res.intonation_guide.is_some());
 
     // 4. Not-found lookup renders friendly empty state cleanly.
@@ -145,7 +155,10 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
     // 6. LingQ 4-state switching & FSRS review enrollment sync with quick dict result.
     state.quick_dict_search_term("habit");
     common::wait_until(&mut state, "quick dict reload habit", |s| {
-        s.quick_dict.result.as_ref().is_some_and(|r| r.query == "habit")
+        s.quick_dict
+            .result
+            .as_ref()
+            .is_some_and(|r| r.query == "habit")
     });
     state.mark_word_familiarity(
         "habit".to_owned(),
@@ -173,7 +186,15 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
         mem_ok && db_ok
     });
     assert_eq!(
-        state.quick_dict.result.as_ref().unwrap().word_state.as_ref().unwrap().state,
+        state
+            .quick_dict
+            .result
+            .as_ref()
+            .unwrap()
+            .word_state
+            .as_ref()
+            .unwrap()
+            .state,
         WordFamiliarity::Known
     );
     state.add_word_to_review(
@@ -187,7 +208,9 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
             .word_states
             .get("habit")
             .is_some_and(|ws| ws.state == WordFamiliarity::Learning)
-            && s.cards.iter().any(|c| c.front.eq_ignore_ascii_case("habit"));
+            && s.cards
+                .iter()
+                .any(|c| c.front.eq_ignore_ascii_case("habit"));
         let db_ok = s
             .storage
             .lock()
@@ -342,7 +365,13 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
     // Centralized microphone settings persist only to config.toml, never in exported backup JSON.
     let cfg_path = state.paths.config_path.clone();
     state.audio_input_devices = vec![
-        AudioInputDevice::new("virt-id-1", "麦克风 (ToDesk Virtual Audio)", true, 1, 44_100),
+        AudioInputDevice::new(
+            "virt-id-1",
+            "麦克风 (ToDesk Virtual Audio)",
+            true,
+            1,
+            44_100,
+        ),
         AudioInputDevice::new("phys-id-1", "麦克风阵列 (Realtek Audio)", false, 2, 48_000),
     ];
     let suggested = state.suggested_physical_input_device().unwrap();
@@ -359,7 +388,10 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
     {
         std::thread::sleep(Duration::from_millis(15));
     }
-    assert_eq!(load_input_device_id(&cfg_path).as_deref(), Some("phys-id-1"));
+    assert_eq!(
+        load_input_device_id(&cfg_path).as_deref(),
+        Some("phys-id-1")
+    );
 
     let export_path = dir.path().join("backup-user.json");
     state.export_user_data_to_path(export_path.clone());

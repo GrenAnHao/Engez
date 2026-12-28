@@ -734,6 +734,8 @@ mod tests {
                 freq_rank: Some(10),
                 example_en: Some("I saw him yesterday morning.".into()),
                 example_zh: Some("我昨天早上见过他。".into()),
+                tag: None,
+                exchange: None,
             },
             LexiconEntry {
                 lemma: "tomorrow".into(),
@@ -745,6 +747,8 @@ mod tests {
                 freq_rank: Some(11),
                 example_en: Some("We will leave tomorrow.".into()),
                 example_zh: Some("我们明天出发。".into()),
+                tag: None,
+                exchange: None,
             },
             LexiconEntry {
                 lemma: "today".into(),
@@ -756,6 +760,8 @@ mod tests {
                 freq_rank: Some(12),
                 example_en: Some("Today is sunny.".into()),
                 example_zh: Some("今天晴天。".into()),
+                tag: None,
+                exchange: None,
             },
             LexiconEntry {
                 lemma: "coffee".into(),
@@ -767,6 +773,8 @@ mod tests {
                 freq_rank: Some(13),
                 example_en: Some("I would like a hot coffee.".into()),
                 example_zh: Some("我想要一杯热咖啡。".into()),
+                tag: None,
+                exchange: None,
             },
             LexiconEntry {
                 lemma: "station".into(),
@@ -778,6 +786,8 @@ mod tests {
                 freq_rank: Some(40),
                 example_en: Some("Meet me at the train station.".into()),
                 example_zh: Some("在火车站见我。".into()),
+                tag: None,
+                exchange: None,
             },
         ]
     }
@@ -938,7 +948,10 @@ mod tests {
         let v_bad = check_warmup_voice("I want a hot coffee", "I want tea");
         assert!(!v_bad.is_correct());
 
-        assert_eq!(WarmupEvalOutcome::GaveUp.suggested_rating(false), Rating::Again);
+        assert_eq!(
+            WarmupEvalOutcome::GaveUp.suggested_rating(false),
+            Rating::Again
+        );
         assert_eq!(
             WarmupEvalOutcome::VoiceSelfCheck.suggested_rating(true),
             Rating::Good

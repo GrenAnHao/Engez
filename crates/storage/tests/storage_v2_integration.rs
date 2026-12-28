@@ -58,7 +58,10 @@ fn v1_to_v2_migration_preserves_rows_and_creates_one_time_backup() {
 
     assert_eq!(storage.schema_version().unwrap(), SCHEMA_VERSION);
     let backup = dir.path().join("english-studio.db.v1.bak");
-    assert!(backup.is_file(), "expected one-time v1 backup at {backup:?}");
+    assert!(
+        backup.is_file(),
+        "expected one-time v1 backup at {backup:?}"
+    );
 
     let mats = storage.list_materials().unwrap();
     assert_eq!(mats.len(), 1);
@@ -119,22 +122,30 @@ fn seeding_is_idempotent_preserves_progress_and_exports_v2_json() {
         placement_vocab_est: Some(3100),
         onboarding_completed: true,
         tts_mode: TtsMode::Local,
-        tts_voice: Some("Microsoft David".to_owned()),
+        local_tts_voice: Some("Microsoft David".to_owned()),
+        openai_tts_voice: "nova".to_owned(),
+        openai_tts_model: "tts-1-hd".to_owned(),
         tts_rate: 1.0,
         external_ecdict_path: None,
         phonetics_onboarding_done: false,
+        desired_retention: 0.9,
+        day_rollover_hour: 4,
+        listening_material_rate: 1.0,
         updated_at: 4_000,
     };
     storage.upsert_learner_profile(&profile).unwrap();
 
     let json = storage.export_all_json(5_000).unwrap();
-    assert!(!json.contains("api_key"), "export must never contain secrets");
+    assert!(
+        !json.contains("api_key"),
+        "export must never contain secrets"
+    );
     let decoded: DatabaseExport = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded.schema_version, SCHEMA_VERSION);
     assert_eq!(decoded.exported_at_ms, 5_000);
     assert_eq!(decoded.learner_profile, Some(profile));
     assert_eq!(decoded.lexicon_entries.len(), initial_lex_count);
-    assert_eq!(decoded.wordbooks.len(), 6);
+    assert_eq!(decoded.wordbooks.len(), 9);
     assert!(!decoded.wordbook_words.is_empty());
     assert_eq!(decoded.curriculum_units.len(), units.len());
     assert_eq!(decoded.unit_progress.len(), 1);
@@ -145,10 +156,12 @@ fn profile_word_states_wordbooks_and_ensure_word_card_crud() {
     let (_dir, storage) = setup_seeded();
     assert!(storage.get_learner_profile().unwrap().is_none());
 
-    let mut profile = LearnerProfile::default();
-    profile.onboarding_completed = true;
-    profile.cefr_level = CefrLevel::B1;
-    profile.updated_at = 100;
+    let profile = LearnerProfile {
+        onboarding_completed: true,
+        cefr_level: CefrLevel::B1,
+        updated_at: 100,
+        ..LearnerProfile::default()
+    };
     storage.upsert_learner_profile(&profile).unwrap();
     assert_eq!(
         storage.get_learner_profile().unwrap().unwrap().cefr_level,
@@ -163,7 +176,12 @@ fn profile_word_states_wordbooks_and_ensure_word_card_crud() {
         .unwrap()
         .expect("lemmatized lookup should find study");
     assert_eq!(from_inflected.lemma, "study");
-    assert!(storage.lookup_lexicon("nonexistentxyzword").unwrap().is_none());
+    assert!(
+        storage
+            .lookup_lexicon("nonexistentxyzword")
+            .unwrap()
+            .is_none()
+    );
 
     // Exact-across-all-layers priority and silent-e candidate ordering.
     assert_eq!(
@@ -187,7 +205,10 @@ fn profile_word_states_wordbooks_and_ensure_word_card_crud() {
         storage.lookup_lexicon("used").unwrap().unwrap().lemma,
         "used"
     );
-    assert_eq!(storage.lookup_lexicon("uses").unwrap().unwrap().lemma, "use");
+    assert_eq!(
+        storage.lookup_lexicon("uses").unwrap().unwrap().lemma,
+        "use"
+    );
     assert_eq!(
         storage.lookup_lexicon("hated").unwrap().unwrap().lemma,
         "hate"
@@ -214,14 +235,7 @@ fn profile_word_states_wordbooks_and_ensure_word_card_crud() {
         })
         .unwrap();
     let updated = storage
-        .set_word_familiarity(
-            "anchor",
-            None,
-            WordFamiliarity::Known,
-            true,
-            true,
-            300,
-        )
+        .set_word_familiarity("anchor", None, WordFamiliarity::Known, true, true, 300)
         .unwrap();
     assert_eq!(updated.state, WordFamiliarity::Known);
     assert_eq!(updated.seen_count, 2);
@@ -250,8 +264,11 @@ fn profile_word_states_wordbooks_and_ensure_word_card_crud() {
 
     // Wordbooks listing, enrollment, daily new words, and progress.
     let wbs = storage.list_wordbooks().unwrap();
-    assert_eq!(wbs.len(), 6);
-    let wb = storage.get_wordbook_by_slug("a1-survival").unwrap().unwrap();
+    assert_eq!(wbs.len(), 9);
+    let wb = storage
+        .get_wordbook_by_slug("a1-survival")
+        .unwrap()
+        .unwrap();
     storage.enroll_wordbook(&wb.slug, 400).unwrap();
     assert_eq!(
         storage
@@ -300,7 +317,13 @@ fn profile_word_states_wordbooks_and_ensure_word_card_crud() {
 
     // Deduplicated FSRS word card creation.
     let (item1, card1, created1) = storage
-        .ensure_word_card("study", "学习；研究", Some("I study daily."), Some("a1"), 600)
+        .ensure_word_card(
+            "study",
+            "学习；研究",
+            Some("I study daily."),
+            Some("a1"),
+            600,
+        )
         .unwrap();
     let (item2, card2, created2) = storage
         .ensure_word_card("STUDY", "学习", None, None, 700)
@@ -320,9 +343,7 @@ fn curriculum_units_progress_and_dialogue_persistence() {
     assert!(!b1_units.is_empty());
     assert!(b1_units.iter().all(|u| u.cefr == CefrLevel::B1));
 
-    let career_units = storage
-        .list_curriculum_units(None, Some("career"))
-        .unwrap();
+    let career_units = storage.list_curriculum_units(None, Some("career")).unwrap();
     assert!(!career_units.is_empty());
     assert!(career_units.iter().all(|u| u.goal_tag == "career"));
 
@@ -482,7 +503,12 @@ fn external_ecdict_attachment_validation_fallback_and_detach() {
         .unwrap();
     }
 
-    assert!(storage.lookup_lexicon("ultracrepidarian").unwrap().is_none());
+    assert!(
+        storage
+            .lookup_lexicon("ultracrepidarian")
+            .unwrap()
+            .is_none()
+    );
     storage.attach_external_ecdict(&dict_path).unwrap();
     assert!(storage.has_external_ecdict());
     assert_eq!(storage.external_ecdict_count(), Some(1));
@@ -505,7 +531,12 @@ fn external_ecdict_attachment_validation_fallback_and_detach() {
     storage.detach_external_ecdict();
     assert!(!storage.has_external_ecdict());
     assert_eq!(storage.external_ecdict_count(), None);
-    assert!(storage.lookup_lexicon("ultracrepidarian").unwrap().is_none());
+    assert!(
+        storage
+            .lookup_lexicon("ultracrepidarian")
+            .unwrap()
+            .is_none()
+    );
     assert!(storage.lookup_lexicon("study").unwrap().is_some());
 }
 
@@ -513,10 +544,21 @@ fn external_ecdict_attachment_validation_fallback_and_detach() {
 fn expanded_wordbooks_have_real_scale_and_resolve_extended_entries() {
     let (_dir, storage) = setup_seeded();
 
-    let a1 = storage.get_wordbook_by_slug("a1-survival").unwrap().unwrap();
+    let a1 = storage
+        .get_wordbook_by_slug("a1-survival")
+        .unwrap()
+        .unwrap();
     let b2 = storage.get_wordbook_by_slug("b2-exam").unwrap().unwrap();
-    assert!(a1.word_count >= 500, "a1-survival word_count={}", a1.word_count);
-    assert!(b2.word_count >= 1_000, "b2-exam word_count={}", b2.word_count);
+    assert!(
+        a1.word_count >= 500,
+        "a1-survival word_count={}",
+        a1.word_count
+    );
+    assert!(
+        b2.word_count >= 1_000,
+        "b2-exam word_count={}",
+        b2.word_count
+    );
 
     // Loading more than the initial 60 core lemmas resolves entries from the 29k ECDICT pack.
     let batch = storage.wordbook_next_new_words(&a1.id, 120).unwrap();
@@ -533,11 +575,26 @@ fn expanded_wordbooks_have_real_scale_and_resolve_extended_entries() {
 fn builtin_units_have_rich_depth_and_in_place_upgrade_preserves_progress() {
     let (_dir, storage) = setup_seeded();
     let units = storage.list_curriculum_units(None, None).unwrap();
-    assert_eq!(units.len(), 15);
+    assert_eq!(units.len(), 26);
     for u in &units {
-        assert!(u.payload.lines.len() >= 6, "{} lines={}", u.slug, u.payload.lines.len());
-        assert!(u.payload.key_vocab.len() >= 5, "{} vocab={}", u.slug, u.payload.key_vocab.len());
-        assert!(u.payload.exercises.len() >= 4, "{} ex={}", u.slug, u.payload.exercises.len());
+        assert!(
+            u.payload.lines.len() >= 6,
+            "{} lines={}",
+            u.slug,
+            u.payload.lines.len()
+        );
+        assert!(
+            u.payload.key_vocab.len() >= 5,
+            "{} vocab={}",
+            u.slug,
+            u.payload.key_vocab.len()
+        );
+        assert!(
+            u.payload.exercises.len() >= 4,
+            "{} ex={}",
+            u.slug,
+            u.payload.exercises.len()
+        );
         assert!(
             u.payload.speaking_prompts.len() >= 2,
             "{} speaking_prompts={}",
@@ -584,7 +641,10 @@ fn builtin_units_have_rich_depth_and_in_place_upgrade_preserves_progress() {
     assert_eq!(report.units_inserted, 0);
     let upgraded = st2.get_curriculum_unit(&target.id).unwrap().unwrap();
     assert!(upgraded.payload.lines.len() >= 6);
-    let prog = st2.get_unit_progress(&target.id).unwrap().expect("unit_progress must survive upgrade");
+    let prog = st2
+        .get_unit_progress(&target.id)
+        .unwrap()
+        .expect("unit_progress must survive upgrade");
     assert_eq!(prog.stage, UnitStage::Completed);
     assert_eq!(prog.best_score, Some(88));
 }
@@ -604,12 +664,14 @@ fn backup_json_round_trip_restores_all_user_tables_into_fresh_db() {
     let builtin_lexicon_count = src.count_lexicon_entries().unwrap();
 
     // Profile
-    let mut profile = LearnerProfile::default();
-    profile.cefr_level = CefrLevel::B1;
-    profile.daily_minutes = 35;
-    profile.daily_new_words = 22;
-    profile.onboarding_completed = true;
-    profile.updated_at = 5_000;
+    let profile = LearnerProfile {
+        cefr_level: CefrLevel::B1,
+        daily_minutes: 35,
+        daily_new_words: 22,
+        onboarding_completed: true,
+        updated_at: 5_000,
+        ..LearnerProfile::default()
+    };
     src.upsert_learner_profile(&profile).unwrap();
 
     // Material + Segment + Item + Card + Review + Mistake + SpeakingSession
@@ -702,7 +764,7 @@ fn backup_json_round_trip_restores_all_user_tables_into_fresh_db() {
     src.insert_speaking_session(&SpeakingSession {
         id: speaking_id,
         item_id,
-        audio_path: "audio/test.wav".to_owned(),
+        audio_path: "fixtures/test.wav".to_owned(),
         transcript: Some("Good morning.".to_owned()),
         feedback_json: Some("{}".to_owned()),
         created_at: 1_400,
@@ -805,18 +867,45 @@ fn backup_json_round_trip_restores_all_user_tables_into_fresh_db() {
     assert_eq!(report.dialogue_turns, 1);
 
     assert_eq!(dst.count_lexicon_entries().unwrap(), builtin_lexicon_count);
-    assert_eq!(dst.list_curriculum_units(None, None).unwrap().len(), 16);
-    assert_eq!(dst.get_learner_profile().unwrap().unwrap().cefr_level, CefrLevel::B1);
-    assert_eq!(dst.get_unit_progress(&builtin_unit.id).unwrap().unwrap().best_score, Some(92));
-    assert_eq!(dst.get_unit_progress(&ai_unit.id).unwrap().unwrap().best_score, Some(70));
+    assert_eq!(dst.list_curriculum_units(None, None).unwrap().len(), 27);
+    assert_eq!(
+        dst.get_learner_profile().unwrap().unwrap().cefr_level,
+        CefrLevel::B1
+    );
+    assert_eq!(
+        dst.get_unit_progress(&builtin_unit.id)
+            .unwrap()
+            .unwrap()
+            .best_score,
+        Some(92)
+    );
+    assert_eq!(
+        dst.get_unit_progress(&ai_unit.id)
+            .unwrap()
+            .unwrap()
+            .best_score,
+        Some(70)
+    );
     assert_eq!(dst.dialogue_turns(dlg_id).unwrap().len(), 1);
     assert_eq!(dst.list_all_reviews().unwrap().len(), 1);
 
     // Idempotent second import must not wipe child rows via cascade deletes
     let report2 = dst.import_backup_json(&json).unwrap();
     assert_eq!(report2.cards, 1);
-    assert_eq!(dst.get_unit_progress(&builtin_unit.id).unwrap().unwrap().best_score, Some(92));
-    assert_eq!(dst.get_unit_progress(&ai_unit.id).unwrap().unwrap().best_score, Some(70));
+    assert_eq!(
+        dst.get_unit_progress(&builtin_unit.id)
+            .unwrap()
+            .unwrap()
+            .best_score,
+        Some(92)
+    );
+    assert_eq!(
+        dst.get_unit_progress(&ai_unit.id)
+            .unwrap()
+            .unwrap()
+            .best_score,
+        Some(70)
+    );
     assert_eq!(dst.dialogue_turns(dlg_id).unwrap().len(), 1);
     assert_eq!(dst.list_all_reviews().unwrap().len(), 1);
 }
@@ -824,9 +913,11 @@ fn backup_json_round_trip_restores_all_user_tables_into_fresh_db() {
 #[test]
 fn backup_json_import_rejects_invalid_and_future_schema_atomically() {
     let (_dir, storage) = setup_seeded();
-    let mut profile = LearnerProfile::default();
-    profile.cefr_level = CefrLevel::B2;
-    profile.updated_at = 1_000;
+    let profile = LearnerProfile {
+        cefr_level: CefrLevel::B2,
+        updated_at: 1_000,
+        ..LearnerProfile::default()
+    };
     storage.upsert_learner_profile(&profile).unwrap();
 
     assert!(storage.import_backup_json("{not valid json").is_err());
@@ -855,13 +946,15 @@ fn export_user_data_excludes_builtin_assets_and_local_paths_and_restores_cleanly
     let builtin_lex_count = src.count_lexicon_entries().unwrap();
     let builtin_unit_count = src.list_curriculum_units(None, None).unwrap().len();
     assert!(builtin_lex_count > 300);
-    assert_eq!(builtin_unit_count, 15);
+    assert_eq!(builtin_unit_count, 26);
 
-    let mut profile = LearnerProfile::default();
-    profile.cefr_level = CefrLevel::B1;
-    profile.external_ecdict_path = Some("C:/Users/private/ecdict.sqlite".to_owned());
-    profile.onboarding_completed = true;
-    profile.updated_at = 5_000;
+    let profile = LearnerProfile {
+        cefr_level: CefrLevel::B1,
+        external_ecdict_path: Some("C:/Users/private/ecdict.sqlite".to_owned()),
+        onboarding_completed: true,
+        updated_at: 5_000,
+        ..LearnerProfile::default()
+    };
     src.upsert_learner_profile(&profile).unwrap();
 
     let mat_id = Uuid::new_v4();
@@ -949,9 +1042,11 @@ fn export_user_data_excludes_builtin_assets_and_local_paths_and_restores_cleanly
 
     // Restoring into another machine's DB preserves its own local external_ecdict_path & builtins.
     let (_dst_dir, dst) = setup_seeded();
-    let mut dst_profile = LearnerProfile::default();
-    dst_profile.external_ecdict_path = Some("/local/machine/ecdict.sqlite".to_owned());
-    dst_profile.updated_at = 1_000;
+    let dst_profile = LearnerProfile {
+        external_ecdict_path: Some("/local/machine/ecdict.sqlite".to_owned()),
+        updated_at: 1_000,
+        ..LearnerProfile::default()
+    };
     dst.upsert_learner_profile(&dst_profile).unwrap();
 
     let report = dst.import_backup_json(&json).unwrap();
@@ -959,7 +1054,10 @@ fn export_user_data_excludes_builtin_assets_and_local_paths_and_restores_cleanly
     assert_eq!(report.word_states, 1);
     assert_eq!(report.ai_units, 1);
     assert_eq!(dst.count_lexicon_entries().unwrap(), builtin_lex_count);
-    assert_eq!(dst.list_curriculum_units(None, None).unwrap().len(), builtin_unit_count + 1);
+    assert_eq!(
+        dst.list_curriculum_units(None, None).unwrap().len(),
+        builtin_unit_count + 1
+    );
     let merged_profile = dst.get_learner_profile().unwrap().unwrap();
     assert_eq!(merged_profile.cefr_level, CefrLevel::B1);
     assert_eq!(

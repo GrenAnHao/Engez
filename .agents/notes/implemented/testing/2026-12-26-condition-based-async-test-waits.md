@@ -31,7 +31,9 @@ GitHub Actions 的 `CI`（run `51912571110`）与 `Release Windows`（run `51912
 ## Consequences
 
 - **收益**：彻底根治 `CI` 与 `Release Windows` 上的 `left: A1, right: B1` 偶发/必现失败，并统一消除 6 个异步集成测试中的事件计数竞态；新增 `snapshot_seq` 仅占 8 字节且无运行时开销。
-- **代价与已知上限**：部分测试谓词直接查询 SQLite 以确认落盘，耦合了一层存储校验；`phase1_loop.rs`、`phase2_listening.rs`、`phase3_speaking.rs`、`phase4_integration.rs` 与 `v2_practice_modes.rs` 暂维持原样（`v2_practice_modes.rs` 已有局部 `wait_until`）。**重访信号**：若上述未迁移的测试在 CI 中再现事件计数抖动，或未来引入更多并发异步快照事件需要统一序号跟踪时，再将它们迁至 `crates/app/tests/common/mod.rs`。
+- **代价与已知上限**：部分测试谓词直接查询 SQLite 以确认落盘，耦合了一层存储校验；`phase1_loop.rs`、`phase2_listening.rs`、`phase3_speaking.rs`、`phase4_integration.rs` 与 `v2_practice_modes.rs` 暂维持原样（`v2_practice_modes.rs` 已有局部 `wait_until`）。（Linux 无头环境下跑文件播放测试所需的 GStreamer 运行库与插件前置条件见 [Linux 无头测试运行 rune::Player 的 GStreamer 运行时前置条件](../../implemented/testing/2026-12-28-linux-headless-player-gstreamer-runtime.md)。）**重访信号**：若上述未迁移的测试在 CI 中再现事件计数抖动，或未来引入更多并发异步快照事件需要统一序号跟踪时，再将它们迁至 `crates/app/tests/common/mod.rs`。
+
+与测试等待策略配套的竞态根因治理案例（第四批收尾）：高并发压力下暴露的 `ProfileSaved`/`SnapshotLoaded` 乱序回滚与快照重建复习队列幽灵卡并非测试假 flaky，而是通过状态机单调序号围栏与复习队列引用不变量根治的（配套确定性事件注入回归测试 `v12_state_consistency_races.rs` 和 80 进程并发 0 失败验证，详见互链笔记 [画像保存与后台列表快照的单调水位线防乱序回滚守卫](../../implemented/bug-fix/2026-12-28-profile-and-snapshot-async-ordering-guards.md)）。
 
 ## Verification
 

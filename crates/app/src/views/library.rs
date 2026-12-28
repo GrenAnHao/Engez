@@ -2,7 +2,7 @@ use antd_rune::icons;
 use antd_rune::prelude::*;
 use english_core::{
     ALL_ERROR_TAGS, MistakeSource, RemediationDrillKind, ShadowingSourceKind, WordFamiliarity,
-    compute_mistake_insights, error_tag_label_zh,
+    compute_mistake_insights_with_boundary, error_tag_label_zh,
 };
 use rune::{El, TextStyle, col, el, row, text};
 
@@ -73,7 +73,7 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
         .filter(|ws| s.word_state_filter.is_none_or(|f| ws.state == f))
         .filter(|ws| needle.is_empty() || ws.lemma.contains(&needle))
         .collect();
-    rows_data.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    rows_data.sort_by_key(|ws| std::cmp::Reverse(ws.updated_at));
 
     let total_matched = rows_data.len();
     let visible_limit = s.word_state_visible_limit.max(60);
@@ -86,11 +86,11 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
             None,
         )
     } else {
-        let mut rows_col = col().w_full().gap(10.0).children(
-            rows_data
-                .into_iter()
-                .take(visible_limit)
-                .map(|ws| {
+        let mut rows_col =
+            col()
+                .w_full()
+                .gap(10.0)
+                .children(rows_data.into_iter().take(visible_limit).map(|ws| {
                     let speak_w = ws.lemma.clone();
                     let known_w = ws.lemma.clone();
                     let learn_w = ws.lemma.clone();
@@ -129,10 +129,18 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
                                                     .child(
                                                         Tag::new(ws.state.label_zh())
                                                             .color(match ws.state {
-                                                                WordFamiliarity::Known => TagColor::Success,
-                                                                WordFamiliarity::Learning => TagColor::Warning,
-                                                                WordFamiliarity::Ignored => TagColor::Default,
-                                                                WordFamiliarity::New => TagColor::Processing,
+                                                                WordFamiliarity::Known => {
+                                                                    TagColor::Success
+                                                                }
+                                                                WordFamiliarity::Learning => {
+                                                                    TagColor::Warning
+                                                                }
+                                                                WordFamiliarity::Ignored => {
+                                                                    TagColor::Default
+                                                                }
+                                                                WordFamiliarity::New => {
+                                                                    TagColor::Processing
+                                                                }
                                                             })
                                                             .build(ui),
                                                     )
@@ -146,11 +154,11 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
                                                     )
                                                     .build(ui),
                                             )
-                                            .children(brief_meaning.map(|m| {
-                                                Paragraph::new(m)
-                                                    .secondary()
-                                                    .build(ui)
-                                            })),
+                                            .children(
+                                                brief_meaning.map(|m| {
+                                                    Paragraph::new(m).secondary().build(ui)
+                                                }),
+                                            ),
                                     )
                                     .child(
                                         row()
@@ -214,8 +222,7 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
                             ),
                         theme,
                     )
-                }),
-        );
+                }));
         if total_matched > shown_count {
             let remaining = total_matched - shown_count;
             let mut footer = row().w_full().center().gap(10.0).child(
@@ -247,7 +254,10 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
         Card::new()
             .key("ws-card")
             .title(if total_matched > shown_count {
-                format!("词态追踪（共 {} 词，已显示 {shown_count} / {total_matched}）", s.word_states.len())
+                format!(
+                    "词态追踪（共 {} 词，已显示 {shown_count} / {total_matched}）",
+                    s.word_states.len()
+                )
             } else {
                 format!("词态追踪（共 {} 词）", s.word_states.len())
             })
@@ -275,7 +285,8 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
 
 fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let insights = compute_mistake_insights(&s.mistakes, now_utc_ms());
+    let insights =
+        compute_mistake_insights_with_boundary(&s.mistakes, now_utc_ms(), s.current_day_boundary());
     let unresolved_count = insights.unresolved_count;
     let needle = s.mistakes_ui.search_edit.text.trim().to_ascii_lowercase();
 
@@ -283,7 +294,11 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
         .mistakes
         .iter()
         .filter(|m| s.show_resolved_mistakes || !m.resolved)
-        .filter(|m| s.mistakes_ui.source_filter.is_none_or(|f| m.source == Some(f)))
+        .filter(|m| {
+            s.mistakes_ui
+                .source_filter
+                .is_none_or(|f| m.source == Some(f))
+        })
         .filter(|m| {
             s.mistakes_ui.error_tag_filter.as_deref().is_none_or(|t| {
                 m.error_tag.as_deref() == Some(t)
@@ -385,11 +400,7 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
     for (k, lbl) in ALL_ERROR_TAGS {
         tag_opts.push(SelectOption::new(k, lbl));
     }
-    let tag_val = s
-        .mistakes_ui
-        .error_tag_filter
-        .as_deref()
-        .unwrap_or("all");
+    let tag_val = s.mistakes_ui.error_tag_filter.as_deref().unwrap_or("all");
 
     let filter_bar = Flex::new()
         .wrap(true)
@@ -413,11 +424,8 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
                 .value(Some(tag_val))
                 .width(160.0)
                 .on_choose::<AppState>(|st, v, _| {
-                    st.mistakes_ui.error_tag_filter = if v == "all" {
-                        None
-                    } else {
-                        Some(v.to_owned())
-                    };
+                    st.mistakes_ui.error_tag_filter =
+                        if v == "all" { None } else { Some(v.to_owned()) };
                 })
                 .build(ui),
         )
@@ -477,162 +485,176 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
             None,
         )
     } else {
-        col().w_full().gap(10.0).children(visible.into_iter().map(|m| {
-            let mid = m.id;
-            let speak_corr = m.corrected.clone();
-            let shadow_corr = m.corrected.clone();
-            let pair_key_opt = m.phoneme_pair_key.clone();
-            soft_shadow(
-                el().key(format!("mistake-row-{}", m.id))
-                    .w_full()
-                    .radius(10.0)
-                    .fill(if m.resolved {
-                        theme.color_fill_quaternary
-                    } else {
-                        theme.color_bg_container
-                    })
-                    .border(
-                        1.0,
-                        if m.resolved {
-                            theme.color_border_secondary
+        col()
+            .w_full()
+            .gap(10.0)
+            .children(visible.into_iter().map(|m| {
+                let mid = m.id;
+                let speak_corr = m.corrected.clone();
+                let shadow_corr = m.corrected.clone();
+                let pair_key_opt = m.phoneme_pair_key.clone();
+                soft_shadow(
+                    el().key(format!("mistake-row-{}", m.id))
+                        .w_full()
+                        .radius(10.0)
+                        .fill(if m.resolved {
+                            theme.color_fill_quaternary
                         } else {
-                            theme.warning.border
-                        },
-                    )
-                    .padding(14.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .center_y()
-                            .gap(12.0)
-                            .child(
-                                col()
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .gap(4.0)
-                                    .child(
-                                        Flex::new()
-                                            .wrap(true)
-                                            .align(FlexAlign::Center)
-                                            .gap(FlexGap::Px(6.0))
-                                            .children(m.source.map(|src| {
-                                                Tag::new(src.label_zh())
-                                                    .color(match src {
-                                                        MistakeSource::Pronunciation => {
-                                                            TagColor::Processing
-                                                        }
-                                                        MistakeSource::Spelling => TagColor::Error,
-                                                        MistakeSource::Listening => TagColor::Warning,
-                                                        MistakeSource::Vocab => TagColor::Success,
-                                                        _ => TagColor::Default,
-                                                    })
-                                                    .build(ui)
-                                            }))
-                                            .children(m.error_tag.as_deref().map(|t| {
-                                                Tag::new(error_tag_label_zh(t))
-                                                    .color(TagColor::Warning)
-                                                    .build(ui)
-                                            }))
-                                            .children(
-                                                (m.error_tag.is_none())
-                                                    .then(|| {
-                                                        m.error_type.as_deref().map(|et| {
-                                                            Tag::new(et)
-                                                                .color(TagColor::Warning)
-                                                                .build(ui)
+                            theme.color_bg_container
+                        })
+                        .border(
+                            1.0,
+                            if m.resolved {
+                                theme.color_border_secondary
+                            } else {
+                                theme.warning.border
+                            },
+                        )
+                        .padding(14.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .center_y()
+                                .gap(12.0)
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(4.0)
+                                        .child(
+                                            Flex::new()
+                                                .wrap(true)
+                                                .align(FlexAlign::Center)
+                                                .gap(FlexGap::Px(6.0))
+                                                .children(m.source.map(|src| {
+                                                    Tag::new(src.label_zh())
+                                                        .color(match src {
+                                                            MistakeSource::Pronunciation => {
+                                                                TagColor::Processing
+                                                            }
+                                                            MistakeSource::Spelling => {
+                                                                TagColor::Error
+                                                            }
+                                                            MistakeSource::Listening => {
+                                                                TagColor::Warning
+                                                            }
+                                                            MistakeSource::Vocab => {
+                                                                TagColor::Success
+                                                            }
+                                                            _ => TagColor::Default,
                                                         })
-                                                    })
-                                                    .flatten(),
-                                            )
-                                            .children((m.occurrence_count > 1).then(|| {
-                                                Tag::new(format!("×{}", m.occurrence_count))
-                                                    .color(TagColor::Error)
-                                                    .build(ui)
-                                            }))
-                                            .children((!m.resolved).then(|| {
-                                                Tag::new(format!("连对 {}/3 天", m.correct_streak))
+                                                        .build(ui)
+                                                }))
+                                                .children(m.error_tag.as_deref().map(|t| {
+                                                    Tag::new(error_tag_label_zh(t))
+                                                        .color(TagColor::Warning)
+                                                        .build(ui)
+                                                }))
+                                                .children(
+                                                    (m.error_tag.is_none())
+                                                        .then(|| {
+                                                            m.error_type.as_deref().map(|et| {
+                                                                Tag::new(et)
+                                                                    .color(TagColor::Warning)
+                                                                    .build(ui)
+                                                            })
+                                                        })
+                                                        .flatten(),
+                                                )
+                                                .children((m.occurrence_count > 1).then(|| {
+                                                    Tag::new(format!("×{}", m.occurrence_count))
+                                                        .color(TagColor::Error)
+                                                        .build(ui)
+                                                }))
+                                                .children((!m.resolved).then(|| {
+                                                    Tag::new(format!(
+                                                        "连对 {}/3 天",
+                                                        m.correct_streak
+                                                    ))
                                                     .color(if m.correct_streak > 0 {
                                                         TagColor::Processing
                                                     } else {
                                                         TagColor::Default
                                                     })
                                                     .build(ui)
-                                            }))
-                                            .children(m.resolved.then(|| {
-                                                Tag::new("已解决").color(TagColor::Success).build(ui)
-                                            }))
-                                            .build(ui),
-                                    )
-                                    .child(
-                                        Paragraph::new(format!("原错：{}", m.original))
-                                            .secondary()
-                                            .build(ui),
-                                    )
-                                    .child(
-                                        Paragraph::new(&m.corrected)
-                                            .key(format!("mistake-corr-{}", m.id))
-                                            .strong(true)
-                                            .copyable_default()
-                                            .build(ui),
-                                    ),
-                            )
-                            .child(
-                                row()
-                                    .shrink_by(0.0)
-                                    .gap(6.0)
-                                    .center_y()
-                                    .children(pair_key_opt.map(|pk| {
-                                        Button::new("去练对比音")
-                                            .key(format!("mistake-phonetics-{}", m.id))
-                                            .size(ComponentSize::Small)
-                                            .on_press(move |st: &mut AppState| {
-                                                st.open_phonetics_from_mistake(&pk);
-                                            })
-                                            .build(ui)
-                                    }))
-                                    .child(
-                                        Button::new("去跟读")
-                                            .key(format!("mistake-shadow-{}", m.id))
-                                            .size(ComponentSize::Small)
-                                            .text_btn()
-                                            .icon(&icons::AUDIO)
-                                            .on_press(move |st: &mut AppState| {
-                                                st.open_shadowing_with_target(
-                                                    ShadowingSourceKind::Mistake,
-                                                    shadow_corr.clone(),
-                                                    None,
-                                                    None,
-                                                    None,
-                                                );
-                                            })
-                                            .build(ui),
-                                    )
-                                    .child(
-                                        Button::new("朗读")
-                                            .key(format!("mistake-tts-{}", m.id))
-                                            .size(ComponentSize::Small)
-                                            .text_btn()
-                                            .icon(&icons::PLAY_CIRCLE)
-                                            .on_press(move |st: &mut AppState| {
-                                                st.speak_english(&speak_corr);
-                                            })
-                                            .build(ui),
-                                    )
-                                    .children((!m.resolved).then(|| {
-                                        Button::new("标为已解决")
-                                            .key(format!("mistake-resolve-{}", m.id))
-                                            .size(ComponentSize::Small)
-                                            .on_press(move |st: &mut AppState| {
-                                                st.resolve_mistake(mid);
-                                            })
-                                            .build(ui)
-                                    })),
-                            ),
-                    ),
-                theme,
-            )
-        }))
+                                                }))
+                                                .children(m.resolved.then(|| {
+                                                    Tag::new("已解决")
+                                                        .color(TagColor::Success)
+                                                        .build(ui)
+                                                }))
+                                                .build(ui),
+                                        )
+                                        .child(
+                                            Paragraph::new(format!("原错：{}", m.original))
+                                                .secondary()
+                                                .build(ui),
+                                        )
+                                        .child(
+                                            Paragraph::new(&m.corrected)
+                                                .key(format!("mistake-corr-{}", m.id))
+                                                .strong(true)
+                                                .copyable_default()
+                                                .build(ui),
+                                        ),
+                                )
+                                .child(
+                                    row()
+                                        .shrink_by(0.0)
+                                        .gap(6.0)
+                                        .center_y()
+                                        .children(pair_key_opt.map(|pk| {
+                                            Button::new("去练对比音")
+                                                .key(format!("mistake-phonetics-{}", m.id))
+                                                .size(ComponentSize::Small)
+                                                .on_press(move |st: &mut AppState| {
+                                                    st.open_phonetics_from_mistake(&pk);
+                                                })
+                                                .build(ui)
+                                        }))
+                                        .child(
+                                            Button::new("去跟读")
+                                                .key(format!("mistake-shadow-{}", m.id))
+                                                .size(ComponentSize::Small)
+                                                .text_btn()
+                                                .icon(&icons::AUDIO)
+                                                .on_press(move |st: &mut AppState| {
+                                                    st.open_shadowing_with_target(
+                                                        ShadowingSourceKind::Mistake,
+                                                        shadow_corr.clone(),
+                                                        None,
+                                                        None,
+                                                        None,
+                                                    );
+                                                })
+                                                .build(ui),
+                                        )
+                                        .child(
+                                            Button::new("朗读")
+                                                .key(format!("mistake-tts-{}", m.id))
+                                                .size(ComponentSize::Small)
+                                                .text_btn()
+                                                .icon(&icons::PLAY_CIRCLE)
+                                                .on_press(move |st: &mut AppState| {
+                                                    st.speak_english(&speak_corr);
+                                                })
+                                                .build(ui),
+                                        )
+                                        .children((!m.resolved).then(|| {
+                                            Button::new("标为已解决")
+                                                .key(format!("mistake-resolve-{}", m.id))
+                                                .size(ComponentSize::Small)
+                                                .on_press(move |st: &mut AppState| {
+                                                    st.resolve_mistake(mid);
+                                                })
+                                                .build(ui)
+                                        })),
+                                ),
+                        ),
+                    theme,
+                )
+            }))
     };
 
     let body = elevated_card(
@@ -656,7 +678,10 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
         ui,
         Some("词库与错题 · 多源归因与换题型回炉".to_owned()),
         "错题本",
-        Some("自动汇总复习、背词书、辨音与精听错题；跨 3 个不同日期换题型答对自动标为已解决".to_owned()),
+        Some(
+            "自动汇总复习、背词书、辨音与精听错题；跨 3 个不同日期换题型答对自动标为已解决"
+                .to_owned(),
+        ),
         None,
         body,
     )
@@ -722,26 +747,29 @@ fn render_remediation_card(
                         .build(ui),
                 )
         }
-        RemediationDrillKind::Choice => col().w_full().gap(8.0).children(
-            item.options.iter().enumerate().map(|(oi, opt)| {
-                let is_picked = s.mistakes_ui.remediation_selected_choice == Some(oi);
-                let is_corr = oi == item.correct_idx;
-                let border = if feedback.is_some() && is_corr {
-                    theme.success.base
-                } else if feedback.is_some() && is_picked && !is_corr {
-                    theme.error.base
-                } else {
-                    rune::Color::TRANSPARENT
-                };
-                Button::new(format!("{}. {opt}", oi + 1))
-                    .key(format!("rem-choice-{oi}"))
-                    .block(true)
-                    .disabled(feedback.is_some())
-                    .on_press(move |st: &mut AppState| st.submit_remediation_choice(oi))
-                    .build(ui)
-                    .border(1.5, border)
-            }),
-        ),
+        RemediationDrillKind::Choice => {
+            col()
+                .w_full()
+                .gap(8.0)
+                .children(item.options.iter().enumerate().map(|(oi, opt)| {
+                    let is_picked = s.mistakes_ui.remediation_selected_choice == Some(oi);
+                    let is_corr = oi == item.correct_idx;
+                    let border = if feedback.is_some() && is_corr {
+                        theme.success.base
+                    } else if feedback.is_some() && is_picked && !is_corr {
+                        theme.error.base
+                    } else {
+                        rune::Color::TRANSPARENT
+                    };
+                    Button::new(format!("{}. {opt}", oi + 1))
+                        .key(format!("rem-choice-{oi}"))
+                        .block(true)
+                        .disabled(feedback.is_some())
+                        .on_press(move |st: &mut AppState| st.submit_remediation_choice(oi))
+                        .build(ui)
+                        .border(1.5, border)
+                }))
+        }
         RemediationDrillKind::Spelling | RemediationDrillKind::Dictation => {
             let ranges = feedback
                 .and_then(|fb| fb.diff.as_ref())

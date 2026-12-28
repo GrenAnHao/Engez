@@ -48,10 +48,10 @@ fn fresh_v4_has_20_tables_and_idempotent_migrate() {
     let db_path = dir.path().join("user-data.db");
     let st = Storage::open(&db_path).unwrap();
     st.migrate().unwrap();
-    assert_eq!(SCHEMA_VERSION, 4);
-    assert_eq!(st.schema_version().unwrap(), 4);
+    assert_eq!(SCHEMA_VERSION, 6);
+    assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
     st.migrate().unwrap();
-    assert_eq!(st.schema_version().unwrap(), 4);
+    assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
 
     let conn = Connection::open(&db_path).unwrap();
     let mut stmt = conn
@@ -95,7 +95,7 @@ fn upgrades_v3_database_losslessly_with_v3_bak_and_widened_check() {
 
     let st = Storage::open(&db_path).unwrap();
     st.migrate().unwrap();
-    assert_eq!(st.schema_version().unwrap(), 4);
+    assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
     assert!(dir.path().join("user-data.db.v3.bak").is_file());
 
     let u = st.get_mistake(unresolved_id).unwrap().unwrap();
@@ -147,7 +147,7 @@ fn upgrades_v2_database_directly_to_v4_with_v2_bak() {
 
     let st = Storage::open(&db_path).unwrap();
     st.migrate().unwrap();
-    assert_eq!(st.schema_version().unwrap(), 4);
+    assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
     assert!(dir.path().join("user-data.db.v2.bak").is_file());
     assert!(st.get_learner_profile().unwrap().is_some());
 }
@@ -159,13 +159,23 @@ fn dedup_tagging_remediation_shadowing_and_legacy_backup_import() {
     st.migrate().unwrap();
 
     // 1. Dedup bumping on unresolved identical (source, normalized corrected, pair key).
-    let mut m1 = mk_mistake(MistakeSource::Pronunciation, "sink", "Think!", ts(2026, 12, 20, 9));
+    let mut m1 = mk_mistake(
+        MistakeSource::Pronunciation,
+        "sink",
+        "Think!",
+        ts(2026, 12, 20, 9),
+    );
     m1.phoneme_pair_key = Some("s|th".to_owned());
     m1.error_tag = Some(MistakeErrorTag::PRONUNCIATION_MINIMAL_PAIR.to_owned());
     let saved1 = st.record_or_bump_mistake(&m1).unwrap();
     assert_eq!(saved1.occurrence_count, 1);
 
-    let mut m1_dup = mk_mistake(MistakeSource::Pronunciation, "sink", " think ", ts(2026, 12, 21, 9));
+    let mut m1_dup = mk_mistake(
+        MistakeSource::Pronunciation,
+        "sink",
+        " think ",
+        ts(2026, 12, 21, 9),
+    );
     m1_dup.phoneme_pair_key = Some("s|th".to_owned());
     let bumped = st.record_or_bump_mistake(&m1_dup).unwrap();
     assert_eq!(bumped.id, saved1.id);
@@ -173,20 +183,61 @@ fn dedup_tagging_remediation_shadowing_and_legacy_backup_import() {
     assert_eq!(bumped.correct_streak, 0);
 
     // 2. Listening cause tag update + cross-day 3-streak remediation.
-    let lm = mk_mistake(MistakeSource::Listening, "i go", "I'd like a latte", ts(2026, 12, 21, 10));
+    let lm = mk_mistake(
+        MistakeSource::Listening,
+        "i go",
+        "I'd like a latte",
+        ts(2026, 12, 21, 10),
+    );
     let lm_saved = st.record_or_bump_mistake(&lm).unwrap();
     let tagged = st
-        .update_mistake_error_tag(lm_saved.id, MistakeErrorTag::LISTENING_LINKING, None, ts(2026, 12, 21, 11))
+        .update_mistake_error_tag(
+            lm_saved.id,
+            MistakeErrorTag::LISTENING_LINKING,
+            None,
+            ts(2026, 12, 21, 11),
+        )
         .unwrap();
-    assert_eq!(tagged.error_tag.as_deref(), Some(MistakeErrorTag::LISTENING_LINKING));
+    assert_eq!(
+        tagged.error_tag.as_deref(),
+        Some(MistakeErrorTag::LISTENING_LINKING)
+    );
 
-    let (d1, inc1) = st.record_mistake_remediation(lm_saved.id, true, RemediationDrillKind::Dictation, ts(2026, 12, 22, 9)).unwrap();
+    let (d1, inc1) = st
+        .record_mistake_remediation(
+            lm_saved.id,
+            true,
+            RemediationDrillKind::Dictation,
+            ts(2026, 12, 22, 9),
+        )
+        .unwrap();
     assert!(inc1 && d1.correct_streak == 1 && !d1.resolved);
-    let (d1b, inc1b) = st.record_mistake_remediation(lm_saved.id, true, RemediationDrillKind::Choice, ts(2026, 12, 22, 18)).unwrap();
+    let (d1b, inc1b) = st
+        .record_mistake_remediation(
+            lm_saved.id,
+            true,
+            RemediationDrillKind::Choice,
+            ts(2026, 12, 22, 18),
+        )
+        .unwrap();
     assert!(!inc1b && d1b.correct_streak == 1);
-    let (d2, inc2) = st.record_mistake_remediation(lm_saved.id, true, RemediationDrillKind::Dictation, ts(2026, 12, 23, 9)).unwrap();
+    let (d2, inc2) = st
+        .record_mistake_remediation(
+            lm_saved.id,
+            true,
+            RemediationDrillKind::Dictation,
+            ts(2026, 12, 23, 9),
+        )
+        .unwrap();
     assert!(inc2 && d2.correct_streak == 2 && !d2.resolved);
-    let (d3, inc3) = st.record_mistake_remediation(lm_saved.id, true, RemediationDrillKind::Choice, ts(2026, 12, 24, 9)).unwrap();
+    let (d3, inc3) = st
+        .record_mistake_remediation(
+            lm_saved.id,
+            true,
+            RemediationDrillKind::Choice,
+            ts(2026, 12, 24, 9),
+        )
+        .unwrap();
     assert!(inc3 && d3.correct_streak == 3 && d3.resolved);
 
     // 3. Shadowing CRUD.
@@ -194,10 +245,10 @@ fn dedup_tagging_remediation_shadowing_and_legacy_backup_import() {
         id: Uuid::new_v4(),
         source_kind: ShadowingSourceKind::Listening,
         target_text: "Do you like coffee?".to_owned(),
-        ref_audio_path: Some("audio/ref.mp3".to_owned()),
+        ref_audio_path: Some("fixtures/ref.mp3".to_owned()),
         ref_start_ms: Some(100),
         ref_end_ms: Some(1800),
-        user_audio_path: "audio/user.wav".to_owned(),
+        user_audio_path: "fixtures/user.wav".to_owned(),
         contour_score: Some(88),
         duration_ratio: Some(1.05),
         voiced_ratio: Some(0.62),
@@ -213,14 +264,20 @@ fn dedup_tagging_remediation_shadowing_and_legacy_backup_import() {
 
     // 4. Export v4 -> import fresh DB round-trip.
     let json = st.export_all_json(ts(2026, 12, 26, 10)).unwrap();
-    assert!(json.contains("\"schema_version\": 4"));
+    assert!(json.contains(&format!("\"schema_version\": {SCHEMA_VERSION}")));
     let dir2 = tempdir().unwrap();
     let st2 = Storage::open(&dir2.path().join("restored.db")).unwrap();
     st2.migrate().unwrap();
     let rep = st2.import_backup_json(&json).unwrap();
     assert_eq!(rep.shadowing_attempts, 1);
     assert_eq!(rep.mistakes, 2);
-    assert_eq!(st2.get_mistake(lm_saved.id).unwrap().unwrap().correct_streak, 3);
+    assert_eq!(
+        st2.get_mistake(lm_saved.id)
+            .unwrap()
+            .unwrap()
+            .correct_streak,
+        3
+    );
 
     st.delete_shadowing_attempt(att.id).unwrap();
     assert!(st.list_recent_shadowing_attempts(5).unwrap().is_empty());

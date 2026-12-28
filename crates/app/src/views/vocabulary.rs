@@ -66,7 +66,9 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     Button::new("前往材料库")
                         .key("vocab-go-materials")
                         .primary()
-                        .on_press(|st: &mut AppState| st.open_practice(crate::state::PracticeTab::MyMaterials))
+                        .on_press(|st: &mut AppState| {
+                            st.open_practice(crate::state::PracticeTab::MyMaterials)
+                        })
                         .build(ui),
                 ),
             )),

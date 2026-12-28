@@ -103,11 +103,10 @@ pub fn render_distributions_row(s: &AppState, ui: &UiCtx) -> El {
     let mistake_dist_body = if s.stats.unresolved_mistakes_by_error_type.is_empty() {
         empty_block(ui, "暂无未解决错误", None)
     } else {
-        col().gap(14.0).children(
-            s.stats
-                .unresolved_mistakes_by_error_type
-                .iter()
-                .map(|(error_type, count)| {
+        col()
+            .gap(14.0)
+            .children(s.stats.unresolved_mistakes_by_error_type.iter().map(
+                |(error_type, count)| {
                     let pct = if total_unresolved == 0 {
                         0.0
                     } else {
@@ -124,8 +123,8 @@ pub fn render_distributions_row(s: &AppState, ui: &UiCtx) -> El {
                                 .child(Text::new(format!("{count} 条")).secondary().build(ui)),
                         )
                         .child(Progress::new(pct).build(ui))
-                }),
-        )
+                },
+            ))
     };
 
     Row::new()
@@ -186,9 +185,7 @@ pub fn render_unresolved_mistakes_card(s: &AppState, ui: &UiCtx) -> Option<El> {
                                     .as_deref()
                                     .map(|et| Tag::new(et).color(TagColor::Warning).build(ui))
                                     .unwrap_or_else(|| {
-                                        Tag::new("未分类")
-                                            .color(TagColor::Default)
-                                            .build(ui)
+                                        Tag::new("未分类").color(TagColor::Default).build(ui)
                                     }),
                             )
                             .child(

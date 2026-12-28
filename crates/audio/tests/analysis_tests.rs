@@ -44,7 +44,10 @@ fn yin_estimates_220hz_and_440hz_within_two_percent() {
         let a = analyze_audio_file(&wav, None).unwrap();
         let med = a.median_f0_hz.expect("expected voiced pitch");
         let err_pct = ((med - target) / target).abs() * 100.0;
-        assert!(err_pct <= 2.0, "target={target} med={med} err={err_pct:.2}%");
+        assert!(
+            err_pct <= 2.0,
+            "target={target} med={med} err={err_pct:.2}%"
+        );
         assert_eq!(a.waveform_bins.len(), 96);
         assert!(a.waveform_bins.iter().all(|v| (0.0..=1.0).contains(v)));
         for pt in &a.pitch_contour {
@@ -74,7 +77,10 @@ fn octave_shifted_rising_contours_achieve_high_similarity() {
     let cmp_opp = compare_contours(&r, &opp);
     let s_same = cmp_same.score.expect("expected score for octave match");
     let s_opp = cmp_opp.score.expect("expected score for opposite contour");
-    assert!(s_same >= 85, "expected high octave-normalized score, got {s_same}");
+    assert!(
+        s_same >= 85,
+        "expected high octave-normalized score, got {s_same}"
+    );
     assert!(s_same > s_opp + 30, "same={s_same} opp={s_opp}");
 }
 
@@ -90,7 +96,11 @@ fn silence_slicing_and_error_handling_are_safe() {
     let wav = dir.path().join("two_sec.wav");
     write_wav_f0(&wav, 16_000, 2.0, 220.0, 220.0);
     let sliced = decode_audio_mono(&wav, Some((500, 1_000))).unwrap();
-    assert!((480..=520).contains(&sliced.duration_ms), "dur={}", sliced.duration_ms);
+    assert!(
+        (480..=520).contains(&sliced.duration_ms),
+        "dur={}",
+        sliced.duration_ms
+    );
 
     assert!(matches!(
         decode_audio_mono(&dir.path().join("missing.wav"), None).unwrap_err(),
@@ -154,7 +164,9 @@ fn high_rate_44100_decimation_and_click_spike_gate_preserve_pitch() {
     let a = analyze_audio_file(&wav, None).unwrap();
     assert_eq!(a.sample_rate, sr);
     assert_eq!(a.waveform_bins.len(), 96);
-    let med = a.median_f0_hz.expect("expected voiced pitch for 44.1 kHz speech");
+    let med = a
+        .median_f0_hz
+        .expect("expected voiced pitch for 44.1 kHz speech");
     let err_pct = ((med - 220.0) / 220.0).abs() * 100.0;
     assert!(err_pct <= 2.0, "med={med} err={err_pct:.2}%");
     assert!(

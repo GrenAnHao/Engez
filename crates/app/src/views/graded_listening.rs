@@ -7,8 +7,7 @@ use rune::{El, TextStyle, col, el, row, text};
 
 use crate::state::{AppState, SegmentPracticeStatus};
 use crate::state_v2::{
-    graded_listening_choice_options, graded_listening_cloze_mask,
-    resolve_graded_listening_target,
+    graded_listening_choice_options, graded_listening_cloze_mask, resolve_graded_listening_target,
 };
 use crate::views::common::{
     elevated_card, elevated_card_pad, empty_block, page, render_wavy_diff_panel, soft_shadow,
@@ -107,16 +106,19 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         .gap(16.0)
                         .center_y()
                         .child(
-                            text(format!("语速 {:.2}×", s.listening_rate))
+                            text(format!("材料语速 {:.2}×", s.listening_material_rate))
                                 .font(theme.font_sm())
                                 .color(theme.color_text_secondary),
                         )
                         .child(
-                            Slider::new("gl-rate-slider", s.listening_rate)
+                            Slider::new("gl-rate-slider", s.listening_material_rate)
                                 .range(0.5, 1.5)
                                 .step(0.05)
                                 .width(160.0)
-                                .on_change::<AppState>(|st, v, _| st.set_listening_rate(v))
+                                .on_change::<AppState>(|st, v, _| st.set_listening_material_rate(v))
+                                .on_change_complete::<AppState>(|st, v, _| {
+                                    st.commit_listening_material_rate_preference(v)
+                                })
                                 .build(ui),
                         )
                         .child(Text::new("单句循环").secondary().build(ui))
@@ -150,7 +152,8 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             let is_speaking = s.tts_state.active_line_idx == Some(idx);
             let status = s.graded_listening.line_status.get(&idx);
             let play_txt = line.text.clone();
-            let line_card = soft_shadow(
+
+            soft_shadow(
                 el().key(format!("gl-line-{idx}"))
                     .w_full()
                     .radius(10.0)
@@ -192,15 +195,23 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                                     })
                                                     .build(ui),
                                             )
-                                            .children(status.map(|st_val| match st_val {
-                                                SegmentPracticeStatus::Passed => {
-                                                    Tag::new("通过").color(TagColor::Success).build(ui)
-                                                }
-                                                SegmentPracticeStatus::Failed(_) => {
-                                                    Tag::new("已入复习卡").color(TagColor::Warning).build(ui)
-                                                }
-                                                SegmentPracticeStatus::Unpracticed => {
-                                                    Tag::new("未练").color(TagColor::Default).build(ui)
+                                            .children(status.map(|st_val| {
+                                                match st_val {
+                                                    SegmentPracticeStatus::Passed => {
+                                                        Tag::new("通过")
+                                                            .color(TagColor::Success)
+                                                            .build(ui)
+                                                    }
+                                                    SegmentPracticeStatus::Failed(_) => {
+                                                        Tag::new("已入复习卡")
+                                                            .color(TagColor::Warning)
+                                                            .build(ui)
+                                                    }
+                                                    SegmentPracticeStatus::Unpracticed => {
+                                                        Tag::new("未练")
+                                                            .color(TagColor::Default)
+                                                            .build(ui)
+                                                    }
                                                 }
                                             }))
                                             .child(
@@ -267,8 +278,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                             ),
                     ),
                 theme,
-            );
-            line_card
+            )
         });
 
         let drill_panel = if let Some(target_line) = unit.payload.lines.get(active_idx) {
@@ -358,56 +368,55 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
 
             let interactive = match s.graded_listening.drill_mode {
                 ListeningDrillKind::Choice => {
-                    let opts = graded_listening_choice_options(
-                        &unit,
-                        active_idx,
-                        &s.curriculum_units,
-                    );
+                    let opts =
+                        graded_listening_choice_options(&unit, active_idx, &s.curriculum_units);
                     let correct_zh = target_line.translation.clone();
-                    col().gap(8.0).children(opts.into_iter().enumerate().map(|(oi, opt)| {
-                        let picked_val = opt.clone();
-                        let corr = correct_zh.clone();
-                        let is_picked = s.graded_listening.choice_selected.as_deref() == Some(&opt);
-                        Button::new(opt)
-                            .key(format!("gl-choice-{oi}"))
-                            .block(true)
-                            .on_press(move |st: &mut AppState| {
-                                st.graded_listening.choice_selected = Some(picked_val.clone());
-                                if picked_val == corr {
-                                    st.graded_listening
-                                        .line_status
-                                        .insert(active_idx, SegmentPracticeStatus::Passed);
-                                    st.messages.success("选对了！");
-                                } else {
-                                    st.messages.warning("再听一遍试试");
-                                }
-                            })
-                            .build(ui)
-                            .border(
-                                1.0,
-                                if is_picked {
-                                    theme.primary.base
-                                } else {
-                                    rune::Color::TRANSPARENT
-                                },
-                            )
-                    }))
+                    col()
+                        .gap(8.0)
+                        .children(opts.into_iter().enumerate().map(|(oi, opt)| {
+                            let picked_val = opt.clone();
+                            let corr = correct_zh.clone();
+                            let is_picked =
+                                s.graded_listening.choice_selected.as_deref() == Some(&opt);
+                            Button::new(opt)
+                                .key(format!("gl-choice-{oi}"))
+                                .block(true)
+                                .on_press(move |st: &mut AppState| {
+                                    st.graded_listening.choice_selected = Some(picked_val.clone());
+                                    if picked_val == corr {
+                                        st.graded_listening
+                                            .line_status
+                                            .insert(active_idx, SegmentPracticeStatus::Passed);
+                                        st.messages.success("选对了！");
+                                    } else {
+                                        st.messages.warning("再听一遍试试");
+                                    }
+                                })
+                                .build(ui)
+                                .border(
+                                    1.0,
+                                    if is_picked {
+                                        theme.primary.base
+                                    } else {
+                                        rune::Color::TRANSPARENT
+                                    },
+                                )
+                        }))
                 }
                 ListeningDrillKind::Cloze => {
                     let (masked, _) = graded_listening_cloze_mask(&target_line.text);
-                    let live_error_ranges = if is_failed
-                        && !s.graded_listening.dictation_edit.text.trim().is_empty()
-                    {
-                        let target = resolve_graded_listening_target(
-                            ListeningDrillKind::Cloze,
-                            &target_line.text,
-                            &s.graded_listening.dictation_edit.text,
-                        );
-                        compare_dictation(&target, &s.graded_listening.dictation_edit.text)
-                            .wrong_actual_ranges
-                    } else {
-                        Vec::new()
-                    };
+                    let live_error_ranges =
+                        if is_failed && !s.graded_listening.dictation_edit.text.trim().is_empty() {
+                            let target = resolve_graded_listening_target(
+                                ListeningDrillKind::Cloze,
+                                &target_line.text,
+                                &s.graded_listening.dictation_edit.text,
+                            );
+                            compare_dictation(&target, &s.graded_listening.dictation_edit.text)
+                                .wrong_actual_ranges
+                        } else {
+                            Vec::new()
+                        };
                     let submit_unit = unit_for_submit.clone();
                     col()
                         .gap(10.0)
@@ -453,14 +462,16 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         )
                 }
                 ListeningDrillKind::ShortDictation | ListeningDrillKind::FullDictation => {
-                    let live_error_ranges = if is_failed
-                        && !s.graded_listening.dictation_edit.text.trim().is_empty()
-                    {
-                        compare_dictation(&target_line.text, &s.graded_listening.dictation_edit.text)
+                    let live_error_ranges =
+                        if is_failed && !s.graded_listening.dictation_edit.text.trim().is_empty() {
+                            compare_dictation(
+                                &target_line.text,
+                                &s.graded_listening.dictation_edit.text,
+                            )
                             .wrong_actual_ranges
-                    } else {
-                        Vec::new()
-                    };
+                        } else {
+                            Vec::new()
+                        };
                     let submit_unit = unit_for_submit.clone();
                     col()
                         .gap(10.0)
@@ -543,20 +554,27 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             el()
         };
 
-        col().w_full().gap(16.0).child(controls).child(drill_panel).children(line_rows)
+        col()
+            .w_full()
+            .gap(16.0)
+            .child(controls)
+            .child(drill_panel)
+            .children(line_rows)
     } else {
-        col().w_full().gap(16.0).child(controls).child(empty_block(
-            ui,
-            "暂无内置听力单元",
-            None,
-        ))
+        col()
+            .w_full()
+            .gap(16.0)
+            .child(controls)
+            .child(empty_block(ui, "暂无内置听力单元", None))
     };
 
     page(
         ui,
         Some("专项练 · 混合有声精听".to_owned()),
         "阶梯精听",
-        Some("无需先导入 MP3/SRT：基于内置课程与本地/缓存 TTS 随点随听，听错自动入库复习".to_owned()),
+        Some(
+            "无需先导入 MP3/SRT：基于内置课程与本地/缓存 TTS 随点随听，听错自动入库复习".to_owned(),
+        ),
         None,
         body,
     )

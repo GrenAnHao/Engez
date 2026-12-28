@@ -5,7 +5,8 @@ use antd_rune::icons;
 use antd_rune::prelude::*;
 use english_ai::ConfigValueSource;
 use english_core::{
-    CefrLevel, TtsMode, WordFamiliarity, compute_activity_heatmap, compute_shadowing_summary,
+    CefrLevel, TtsMode, WordFamiliarity, compute_activity_heatmap_with_boundary,
+    compute_shadowing_summary_with_boundary,
 };
 use rune::{El, col, el, row, text};
 
@@ -72,15 +73,18 @@ fn render_overview(s: &AppState, ui: &UiCtx) -> El {
     let unresolved_count = s.mistakes.iter().filter(|m| !m.resolved).count();
 
     let unit_progress_vec: Vec<_> = s.unit_progress.values().cloned().collect();
-    let heatmap = compute_activity_heatmap(
+    let day_boundary = s.current_day_boundary();
+    let heatmap = compute_activity_heatmap_with_boundary(
         now_ms,
         12,
         &s.reviews,
         &s.speaking_sessions,
         &s.shadowing_attempts,
         &unit_progress_vec,
+        day_boundary,
     );
-    let shadow_summary = compute_shadowing_summary(now_ms, &s.shadowing_attempts);
+    let shadow_summary =
+        compute_shadowing_summary_with_boundary(now_ms, &s.shadowing_attempts, day_boundary);
 
     let export_btn = Button::new("导出数据")
         .key("stats-export-btn")
@@ -174,9 +178,27 @@ fn render_overview(s: &AppState, ui: &UiCtx) -> El {
                 col()
                     .w_full()
                     .gap(12.0)
-                    .child(metric_bar(ui, "已掌握", known, total_tracked, theme.success.base))
-                    .child(metric_bar(ui, "学习中", learning, total_tracked, theme.warning.base))
-                    .child(metric_bar(ui, "已忽略", ignored, total_tracked, theme.color_text_tertiary)),
+                    .child(metric_bar(
+                        ui,
+                        "已掌握",
+                        known,
+                        total_tracked,
+                        theme.success.base,
+                    ))
+                    .child(metric_bar(
+                        ui,
+                        "学习中",
+                        learning,
+                        total_tracked,
+                        theme.warning.base,
+                    ))
+                    .child(metric_bar(
+                        ui,
+                        "已忽略",
+                        ignored,
+                        total_tracked,
+                        theme.color_text_tertiary,
+                    )),
             ),
         ui,
     );
@@ -260,9 +282,11 @@ fn render_overview(s: &AppState, ui: &UiCtx) -> El {
                                     .justify_between()
                                     .child(Text::new("48 音标掌握进度").build(ui))
                                     .child(
-                                        Text::new(format!("{mastered_phonemes} / {total_phonemes}"))
-                                            .secondary()
-                                            .build(ui),
+                                        Text::new(format!(
+                                            "{mastered_phonemes} / {total_phonemes}"
+                                        ))
+                                        .secondary()
+                                        .build(ui),
                                     ),
                             )
                             .child(
@@ -330,7 +354,12 @@ fn metric_bar(ui: &UiCtx, label: &str, count: usize, total: usize, color: rune::
                 .child(Text::new(label).build(ui))
                 .child(Text::new(format!("{count} 词")).secondary().build(ui)),
         )
-        .child(Progress::new(pct).stroke_color(color).show_info(false).build(ui))
+        .child(
+            Progress::new(pct)
+                .stroke_color(color)
+                .show_info(false)
+                .build(ui),
+        )
 }
 
 fn render_settings(s: &AppState, ui: &UiCtx) -> El {
@@ -352,9 +381,32 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
     let wb_options: Vec<SelectOption> = s
         .wordbooks
         .iter()
-        .map(|w| SelectOption::new(w.id.clone(), format_wordbook_option_label(&w.title, &w.cefr_range)))
+        .map(|w| {
+            SelectOption::new(
+                w.id.clone(),
+                format_wordbook_option_label(&w.title, &w.cefr_range),
+            )
+        })
         .collect();
 
+    let rollover_label = s.profile.day_rollover_hour.clamp(0, 23).to_string();
+    let rollover_options: Vec<SelectOption> = (0..24)
+        .map(|h| {
+            SelectOption::new(
+                h.to_string(),
+                format!(
+                    "{h:02}:00{}",
+                    if h == 4 {
+                        "（默认凌晨切日）"
+                    } else if h == 0 {
+                        "（午夜切日）"
+                    } else {
+                        ""
+                    }
+                ),
+            )
+        })
+        .collect();
     let profile_card = elevated_card(
         Card::new()
             .key("set-profile-card")
@@ -435,6 +487,44 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                 }
                                 btn.build(ui)
                             })),
+                    )
+                    .child(
+                        row()
+                            .gap(10.0)
+                            .center_y()
+                            .child(
+                                Text::new(format!(
+                                    "期望记忆保持率：{:.0}%",
+                                    s.profile.desired_retention * 100.0
+                                ))
+                                .secondary()
+                                .build(ui),
+                            )
+                            .child(
+                                Slider::new(
+                                    "set-desired-retention",
+                                    s.profile.desired_retention as f32,
+                                )
+                                .range(0.75, 0.95)
+                                .step(0.01)
+                                .width(180.0)
+                                .on_change_complete::<AppState>(|st, v, _| {
+                                    st.set_desired_retention_preference(f64::from(v));
+                                })
+                                .build(ui),
+                            )
+                            .child(Text::new("切日时间：").secondary().build(ui))
+                            .child(
+                                Select::new("set-day-rollover-hour", rollover_options)
+                                    .value(Some(rollover_label.as_str()))
+                                    .width(200.0)
+                                    .on_choose::<AppState>(|st, val, _| {
+                                        if let Ok(h) = val.parse::<i32>() {
+                                            st.set_day_rollover_hour_preference(h);
+                                        }
+                                    })
+                                    .build(ui),
+                            ),
                     ),
             ),
         ui,
@@ -620,7 +710,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
         .collect();
     let tts_mode_key = match s.profile.tts_mode {
         TtsMode::OpenAi => "openai",
-        TtsMode::Local | TtsMode::Edge => "local",
+        TtsMode::Local => "local",
     };
 
     let tts_card = elevated_card(
@@ -657,7 +747,82 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                         })
                         .build(ui),
                     )
-                    .child(if en_voices.is_empty() {
+                    .child(if tts_mode_key == "openai" {
+                        const ONLINE_VOICES: &[(&str, &str)] = &[
+                            ("alloy", "alloy（默认均衡）"),
+                            ("ash", "ash（自然清晰）"),
+                            ("ballad", "ballad（柔和叙事）"),
+                            ("coral", "coral（温暖友好）"),
+                            ("echo", "echo（沉稳男声）"),
+                            ("fable", "fable（英式叙事）"),
+                            ("onyx", "onyx（低沉有力）"),
+                            ("nova", "nova（明亮活泼）"),
+                            ("sage", "sage（沉稳知性）"),
+                            ("shimmer", "shimmer（清亮女声）"),
+                            ("verse", "verse（多变表达）"),
+                        ];
+                        const ONLINE_MODELS: &[&str] = &["tts-1", "tts-1-hd", "gpt-4o-mini-tts"];
+                        let cur_voice = s.profile.openai_tts_voice.trim();
+                        let mut voice_options: Vec<SelectOption> = ONLINE_VOICES
+                            .iter()
+                            .map(|(id, label)| SelectOption::new(*id, *label))
+                            .collect();
+                        if !cur_voice.is_empty()
+                            && !ONLINE_VOICES.iter().any(|(id, _)| *id == cur_voice)
+                        {
+                            voice_options.insert(
+                                0,
+                                SelectOption::new(cur_voice, format!("{cur_voice}（自定义）")),
+                            );
+                        }
+                        let cur_model = s.profile.openai_tts_model.trim();
+                        let mut model_options: Vec<SelectOption> = ONLINE_MODELS
+                            .iter()
+                            .map(|m| SelectOption::new(*m, *m))
+                            .collect();
+                        if !cur_model.is_empty()
+                            && !ONLINE_MODELS.contains(&cur_model)
+                        {
+                            model_options.insert(
+                                0,
+                                SelectOption::new(cur_model, format!("{cur_model}（自定义）")),
+                            );
+                        }
+                        col()
+                            .w_full()
+                            .gap(10.0)
+                            .child(
+                                row()
+                                    .gap(10.0)
+                                    .center_y()
+                                    .child(Text::new("在线音色：").secondary().build(ui))
+                                    .child(
+                                        Select::new("set-openai-tts-voice", voice_options)
+                                            .value(Some(s.profile.openai_tts_voice.as_str()))
+                                            .width(240.0)
+                                            .on_choose::<AppState>(|st, val, _| {
+                                                st.set_openai_tts_voice_preference(val.to_owned());
+                                            })
+                                            .build(ui),
+                                    )
+                                    .child(Text::new("模型：").secondary().build(ui))
+                                    .child(
+                                        Select::new("set-openai-tts-model", model_options)
+                                            .value(Some(s.profile.openai_tts_model.as_str()))
+                                            .width(190.0)
+                                            .on_choose::<AppState>(|st, val, _| {
+                                                st.set_openai_tts_model_preference(val.to_owned());
+                                            })
+                                            .build(ui),
+                                    ),
+                            )
+                            .child(
+                                text("在线合成固定以 1.0× 生成，播放时按上方默认语速在本地变速一次；同一句同一音色与模型只缓存一份 MP3。首次播放需联网与对应接口的 /audio/speech 权限。")
+                                    .font(theme.font_sm())
+                                    .color(theme.color_text_secondary)
+                                    .wrap(),
+                            )
+                    } else if en_voices.is_empty() {
                         Alert::new("未检测到系统英文语音包。可在 Windows 设置 → 时间和语言 → 语音 中添加 English (US)，或切换到在线神经语音（/audio/speech）。")
                             .alert_type(AlertType::Warning)
                             .show_icon(true)
@@ -668,11 +833,11 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .center_y()
                             .child(Text::new("本地英文音色：").secondary().build(ui))
                             .child(
-                                Select::new("set-tts-voice", voice_opts)
-                                    .value(s.profile.tts_voice.as_deref())
+                                Select::new("set-local-tts-voice", voice_opts)
+                                    .value(s.profile.local_tts_voice.as_deref())
                                     .width(260.0)
                                     .on_choose::<AppState>(|st, val, _| {
-                                        st.set_tts_voice_preference(val.to_owned());
+                                        st.set_local_tts_voice_preference(val.to_owned());
                                     })
                                     .build(ui),
                             )
@@ -681,17 +846,25 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                         row()
                             .gap(10.0)
                             .center_y()
-                            .child(Text::new(format!("默认语速：{:.2}×", s.listening_rate)).secondary().build(ui))
+                            .child(Text::new(format!("TTS 语速：{:.2}×", s.profile.tts_rate)).secondary().build(ui))
                             .child(
-                                Slider::new("set-tts-rate", s.listening_rate)
+                                Slider::new("set-tts-rate", s.profile.tts_rate as f32)
                                     .range(0.5, 1.5)
                                     .step(0.05)
                                     .width(180.0)
                                     .on_change::<AppState>(|st, v, _| {
-                                        st.set_listening_rate(v);
+                                        st.set_tts_rate(v);
                                     })
                                     .on_change_complete::<AppState>(|st, v, _| {
                                         st.commit_tts_rate_preference(v);
+                                    })
+                                    .build(ui),
+                            )
+                            .child(
+                                Button::new("试听")
+                                    .size(ComponentSize::Small)
+                                    .on_press(|st: &mut AppState| {
+                                        st.speak_english("Nice to meet you.");
                                     })
                                     .build(ui),
                             ),
@@ -724,13 +897,19 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
         AsyncStatus::Idle => None,
         AsyncStatus::Loading(tip) => Some(Spin::new().spinning(true).tip(tip).build(ui)),
         AsyncStatus::Ready(res) => Some(
-            Alert::new(format!("连接测试成功：模型 {}（耗时 {} ms）", res.model, res.latency_ms))
-                .key("set-ai-test-ok")
-                .alert_type(AlertType::Success)
-                .show_icon(true)
-                .build(ui),
+            Alert::new(format!(
+                "连接测试成功：模型 {}（耗时 {} ms）",
+                res.model, res.latency_ms
+            ))
+            .key("set-ai-test-ok")
+            .alert_type(AlertType::Success)
+            .show_icon(true)
+            .build(ui),
         ),
-        AsyncStatus::Error { message, retryable: _ } => Some(
+        AsyncStatus::Error {
+            message,
+            retryable: _,
+        } => Some(
             Alert::new(message)
                 .key("set-ai-test-err")
                 .alert_type(AlertType::Error)
@@ -739,7 +918,12 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
         ),
     };
 
-    let cur_base = s.settings_draft.base_url_edit.text.trim().trim_end_matches('/');
+    let cur_base = s
+        .settings_draft
+        .base_url_edit
+        .text
+        .trim()
+        .trim_end_matches('/');
     let cur_model = s.settings_draft.model_edit.text.trim();
     let preset_buttons = english_ai::PROVIDER_PRESETS.iter().map(|preset| {
         let is_active = cur_base == preset.base_url && cur_model == preset.model;
@@ -772,10 +956,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .w_full()
                             .center_y()
                             .gap(12.0)
-                            .child(
-                                el().w(200.0)
-                                    .child(Text::new("常用预设").build(ui)),
-                            )
+                            .child(el().w(200.0).child(Text::new("常用预设").build(ui)))
                             .child(
                                 Flex::new()
                                     .wrap(true)
@@ -789,7 +970,9 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                         "接口 Base URL",
                         src.base_url,
                         Input::new("set-ai-url", &s.settings_draft.base_url_edit)
-                            .placeholder("https://api.deepseek.com/v1（可填任意 OpenAI Chat 兼容地址）")
+                            .placeholder(
+                                "https://api.deepseek.com/v1（可填任意 OpenAI Chat 兼容地址）",
+                            )
                             .width(420.0)
                             .on_edit(|st: &mut AppState| &mut st.settings_draft.base_url_edit)
                             .build(ui),
@@ -803,7 +986,9 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                 "Chat 接口路径",
                                 src.chat_path,
                                 Input::new("set-ai-chat-path", &s.settings_draft.chat_path_edit)
-                                    .placeholder("/chat/completions（或填完整 https://... 接口地址）")
+                                    .placeholder(
+                                        "/chat/completions（或填完整 https://... 接口地址）",
+                                    )
                                     .width(420.0)
                                     .on_edit(|st: &mut AppState| {
                                         &mut st.settings_draft.chat_path_edit
@@ -811,16 +996,12 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                     .build(ui),
                             ))
                             .child(
-                                row()
-                                    .w_full()
-                                    .gap(12.0)
-                                    .child(el().w(200.0))
-                                    .child(
-                                        text(format!("实际请求地址：{resolved_chat_url}"))
-                                            .font(theme.font_sm())
-                                            .color(theme.color_text_secondary)
-                                            .wrap(),
-                                    ),
+                                row().w_full().gap(12.0).child(el().w(200.0)).child(
+                                    text(format!("实际请求地址：{resolved_chat_url}"))
+                                        .font(theme.font_sm())
+                                        .color(theme.color_text_secondary)
+                                        .wrap(),
+                                ),
                             ),
                     )
                     .child(config_field(
@@ -866,19 +1047,87 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                         Input::new("set-whisper-bin", &s.settings_draft.whisper_cpp_bin_edit)
                             .placeholder("留空则使用远端 Whisper API")
                             .width(420.0)
-                            .on_edit(|st: &mut AppState| &mut st.settings_draft.whisper_cpp_bin_edit)
+                            .on_edit(|st: &mut AppState| {
+                                &mut st.settings_draft.whisper_cpp_bin_edit
+                            })
                             .build(ui),
                     ))
                     .child(config_field(
                         ui,
                         "本地 whisper 模型路径（可选）",
                         src.whisper_cpp_model,
-                        Input::new("set-whisper-cpp-model", &s.settings_draft.whisper_cpp_model_edit)
-                            .placeholder("例如：ggml-base.en.bin（配合本地 whisper.cpp 使用）")
-                            .width(420.0)
-                            .on_edit(|st: &mut AppState| &mut st.settings_draft.whisper_cpp_model_edit)
-                            .build(ui),
+                        Input::new(
+                            "set-whisper-cpp-model",
+                            &s.settings_draft.whisper_cpp_model_edit,
+                        )
+                        .placeholder("例如：ggml-base.en.bin（配合本地 whisper.cpp 使用）")
+                        .width(420.0)
+                        .on_edit(|st: &mut AppState| &mut st.settings_draft.whisper_cpp_model_edit)
+                        .build(ui),
                     ))
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(8.0)
+                            .child(
+                                row()
+                                    .gap(8.0)
+                                    .center_y()
+                                    .child(
+                                        Button::new(if s.asr_installing {
+                                            "正在安装离线转写..."
+                                        } else if s.ai_config.whisper_cpp_bin.is_some() {
+                                            "重新下载/修复离线转写组件"
+                                        } else {
+                                            "一键下载离线转写组件"
+                                        })
+                                        .key("set-download-offline-asr")
+                                        .primary()
+                                        .disabled(s.asr_installing)
+                                        .on_press(|st: &mut AppState| {
+                                            st.download_and_install_offline_asr();
+                                        })
+                                        .build(ui),
+                                    )
+                                    .child(
+                                        Button::new("取消下载")
+                                            .key("set-cancel-offline-asr")
+                                            .disabled(!s.asr_installing)
+                                            .on_press(|st: &mut AppState| {
+                                                st.cancel_offline_asr_install();
+                                            })
+                                            .build(ui),
+                                    ),
+                            )
+                            .children(s.asr_installing.then(|| {
+                                Progress::new(s.asr_install_pct).show_info(true).build(ui)
+                            }))
+                            .children(s.asr_install_stage.as_deref().map(|stage| {
+                                text(stage)
+                                    .font(theme.font_sm())
+                                    .color(theme.color_text_secondary)
+                                    .wrap()
+                            }))
+                            .children(s.asr_install_notice.as_ref().map(|(ok, msg)| {
+                                Alert::new(msg)
+                                    .key("set-asr-install-notice")
+                                    .alert_type(if *ok {
+                                        AlertType::Success
+                                    } else {
+                                        AlertType::Warning
+                                    })
+                                    .show_icon(true)
+                                    .build(ui)
+                            }))
+                            .child(
+                                text(
+                                    "自动下载经 SHA-256 校验的官方 whisper.cpp（v1.9.2）与 ggml-base.en.bin（约 148 MB）到 assets/asr/ 并立即生效，离线转写无需 API Key。机器路径只写入 config.toml，绝不入库或进入备份；模型安装阶段失败不会破坏旧模型或修改配置路径。",
+                                )
+                                .font(theme.font_sm())
+                                .color(theme.color_text_secondary)
+                                .wrap(),
+                            ),
+                    )
                     .child(config_field(
                         ui,
                         "超时秒数",
@@ -887,6 +1136,21 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .width(120.0)
                             .on_edit(|st: &mut AppState| &mut st.settings_draft.timeout_secs_edit)
                             .build(ui),
+                    ))
+                    .child(config_field(
+                        ui,
+                        "本地转写超时秒数",
+                        src.whisper_timeout_secs,
+                        Input::new(
+                            "set-whisper-timeout",
+                            &s.settings_draft.whisper_timeout_secs_edit,
+                        )
+                        .placeholder("默认 180，本地 CPU 推理可调大")
+                        .width(220.0)
+                        .on_edit(|st: &mut AppState| {
+                            &mut st.settings_draft.whisper_timeout_secs_edit
+                        })
+                        .build(ui),
                     ))
                     .child(
                         row()
@@ -947,6 +1211,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
         _ => None,
     };
 
+    let logs_dir_label = s.logger.log_dir().display().to_string();
     let path_rows = col()
         .w_full()
         .gap(4.0)
@@ -985,6 +1250,14 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
             .font(theme.font_sm())
             .color(theme.color_text_secondary)
             .wrap(),
+        )
+        .child(
+            text(format!(
+                "本地滚动诊断日志目录 (logs/)：{logs_dir_label}（最多保留 4 个滚动日志文件，自动脱敏 API Key）"
+            ))
+            .font(theme.font_sm())
+            .color(theme.color_text_secondary)
+            .wrap(),
         );
 
     let export_card = elevated_card(
@@ -997,62 +1270,94 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                     .gap(12.0)
                     .child(path_rows)
                     .child(
-                        row()
+                        col()
                             .w_full()
-                            .justify_between()
-                            .center_y()
-                            .gap(16.0)
+                            .gap(10.0)
                             .child(
-                                el().grow(1.0).min_w(0.0).child(
-                                    Paragraph::new(
-                                        "仅导出你的个人学习记录、词态、进度、错题、定制课与素材，自动剥离静态内置词典/课程、本机路径与 AI API Key。",
-                                    )
-                                    .secondary()
-                                    .build(ui),
-                                ),
+                                Paragraph::new(
+                                    "JSON 仅含个人学习记录且剥离内置静态数据、本机绝对路径与 AI Key；完整 ZIP 额外打包 user/audio/ 下全部个人音频文件。恢复时会在写库前自动生成 .pre-import.bak 快照，保留较新的本机记录，且绝不覆盖本地已存在的同名音频文件。",
+                                )
+                                .secondary()
+                                .build(ui),
                             )
                             .child(
-                                el().shrink_by(0.0).child(
-                                    row()
-                                        .gap(8.0)
-                                        .center_y()
-                                        .child(
-                                            Button::new("清理 TTS 缓存")
-                                                .key("set-clear-tts-cache")
-                                                .on_press(|st: &mut AppState| st.clear_tts_cache())
-                                                .build(ui),
-                                        )
-                                        .child(
-                                            FilePicker::new("set-import-backup-picker")
-                                                .label("从 JSON 备份恢复")
-                                                .allowed_extensions(["json"])
-                                                .show_selected(false)
-                                                .on_change::<AppState>(|st, paths, _| {
-                                                    if let Some(first) = paths.first() {
+                                row()
+                                    .gap(8.0)
+                                    .center_y()
+                                    .child(
+                                        Button::new("导出个人数据备份（JSON）")
+                                            .key("set-export-btn")
+                                            .primary()
+                                            .icon(&icons::DOWNLOAD)
+                                            .on_press_tx(|st: &mut AppState, tx| {
+                                                let host = Rc::clone(&st.host);
+                                                let opts = FileDialogOptions::new()
+                                                    .title("导出个人学习数据备份 (JSON)")
+                                                    .file_name("english-studio-user-data.json")
+                                                    .filter(FileFilter::new("JSON", ["json"]));
+                                                if let Some(path) = host.save_file(&opts) {
+                                                    st.export_user_data_to_path(path);
+                                                }
+                                                let _ = tx;
+                                            })
+                                            .build(ui),
+                                    )
+                                    .child(
+                                        Button::new("导出完整 ZIP（含音频）")
+                                            .key("set-export-zip-btn")
+                                            .icon(&icons::DOWNLOAD)
+                                            .disabled(matches!(
+                                                s.export_status,
+                                                AsyncStatus::Loading(_)
+                                            ))
+                                            .on_press_tx(|st: &mut AppState, tx| {
+                                                let host = Rc::clone(&st.host);
+                                                let opts = FileDialogOptions::new()
+                                                    .title("导出完整备份（JSON + 个人音频 ZIP）")
+                                                    .file_name("english-studio-full-backup.zip")
+                                                    .filter(FileFilter::new("ZIP", ["zip"]));
+                                                if let Some(path) = host.save_file(&opts) {
+                                                    st.export_user_data_zip_to_path(path);
+                                                }
+                                                let _ = tx;
+                                            })
+                                            .build(ui),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .gap(8.0)
+                                    .center_y()
+                                    .child(
+                                        FilePicker::new("set-import-backup-picker")
+                                            .label("从 JSON / ZIP 备份恢复")
+                                            .allowed_extensions(["json", "zip"])
+                                            .show_selected(false)
+                                            .on_change::<AppState>(|st, paths, _| {
+                                                if let Some(first) = paths.first() {
+                                                    let is_zip = first
+                                                        .extension()
+                                                        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+                                                    if is_zip {
+                                                        st.import_backup_zip_from_path(first.clone());
+                                                    } else {
                                                         st.import_backup_from_path(first.clone());
                                                     }
-                                                })
-                                                .build(ui),
-                                        )
-                                        .child(
-                                            Button::new("导出个人数据备份（JSON）")
-                                                .key("set-export-btn")
-                                                .primary()
-                                                .icon(&icons::DOWNLOAD)
-                                                .on_press_tx(|st: &mut AppState, tx| {
-                                                    let host = Rc::clone(&st.host);
-                                                    let opts = FileDialogOptions::new()
-                                                        .title("导出个人学习数据备份 (JSON)")
-                                                        .file_name("english-studio-user-data.json")
-                                                        .filter(FileFilter::new("JSON", ["json"]));
-                                                    if let Some(path) = host.save_file(&opts) {
-                                                        st.export_user_data_to_path(path);
-                                                    }
-                                                    let _ = tx;
-                                                })
-                                                .build(ui),
-                                        ),
-                                ),
+                                                }
+                                            })
+                                            .build(ui),
+                                    )
+                                    .child(
+                                        Button::new(if s.tts_cache_clearing {
+                                            "正在清理缓存..."
+                                        } else {
+                                            "清理 TTS 缓存"
+                                        })
+                                        .key("set-clear-tts-cache")
+                                        .disabled(s.tts_cache_clearing)
+                                        .on_press(|st: &mut AppState| st.clear_tts_cache())
+                                        .build(ui),
+                                    ),
                             ),
                     )
                     .children(import_feedback)
@@ -1094,9 +1399,10 @@ fn config_field(ui: &UiCtx, label: &str, source: ConfigValueSource, control: El)
                     .gap(6.0)
                     .center_y()
                     .child(Text::new(label).build(ui))
-                    .children((source == ConfigValueSource::Env).then(|| {
-                        Tag::new(source.label_zh()).color(badge_color).build(ui)
-                    })),
+                    .children(
+                        (source == ConfigValueSource::Env)
+                            .then(|| Tag::new(source.label_zh()).color(badge_color).build(ui)),
+                    ),
             ),
         )
         .child(control)

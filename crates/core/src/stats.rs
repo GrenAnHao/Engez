@@ -1,3 +1,4 @@
+use crate::day_boundary::DayBoundary;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
@@ -30,6 +31,12 @@ pub fn utc_day_start_ms(date: NaiveDate) -> i64 {
 }
 
 /// Pure aggregation over `reviews`, `mistakes`, and `speaking_sessions` (no extra DB tables).
+/// Integer percentage `(num * 100) / den`, returning `empty_default` when `den == 0`.
+/// Uses `checked_div` so division-by-zero is handled explicitly in one place.
+pub fn percent_ratio(num: usize, den: usize, empty_default: usize) -> usize {
+    (num * 100).checked_div(den).unwrap_or(empty_default)
+}
+
 pub fn compute_study_stats(
     now_ms: i64,
     cards: &[Card],
@@ -38,7 +45,31 @@ pub fn compute_study_stats(
     speaking_sessions: &[SpeakingSession],
     session_durations_ms: &HashMap<Uuid, i64>,
 ) -> StudyStats {
-    let today = utc_date_from_ms(now_ms).unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
+    compute_study_stats_with_boundary(
+        now_ms,
+        cards,
+        reviews,
+        mistakes,
+        speaking_sessions,
+        session_durations_ms,
+        DayBoundary::UTC,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Pure aggregation over independent domain slices plus DayBoundary config.
+pub fn compute_study_stats_with_boundary(
+    now_ms: i64,
+    cards: &[Card],
+    reviews: &[Review],
+    mistakes: &[Mistake],
+    speaking_sessions: &[SpeakingSession],
+    session_durations_ms: &HashMap<Uuid, i64>,
+
+    boundary: DayBoundary,
+) -> StudyStats {
+    let today = boundary
+        .date_from_ms(now_ms)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
     let week_start = today - chrono::Duration::days(6);
 
     let card_types: HashMap<Uuid, CardType> = cards.iter().map(|c| (c.id, c.card_type)).collect();
@@ -48,7 +79,7 @@ pub fn compute_study_stats(
     let mut reviews_this_week = 0usize;
 
     for r in reviews {
-        if let Some(day) = utc_date_from_ms(r.reviewed_at) {
+        if let Some(day) = boundary.date_from_ms(r.reviewed_at) {
             active_days.insert(day);
             if day == today {
                 reviews_today += 1;
@@ -79,12 +110,13 @@ pub fn compute_study_stats(
     let mut speaking_sessions_today = 0usize;
     let mut speaking_duration_ms_today = 0i64;
     for s in speaking_sessions {
-        if let Some(day) = utc_date_from_ms(s.created_at) {
+        if let Some(day) = boundary.date_from_ms(s.created_at) {
             active_days.insert(day);
             if day == today {
                 speaking_sessions_today += 1;
                 if let Some(&dur) = session_durations_ms.get(&s.id) {
-                    speaking_duration_ms_today = speaking_duration_ms_today.saturating_add(dur.max(0));
+                    speaking_duration_ms_today =
+                        speaking_duration_ms_today.saturating_add(dur.max(0));
                 }
             }
         }
@@ -160,9 +192,31 @@ pub fn compute_activity_heatmap(
     shadowing_attempts: &[ShadowingAttempt],
     unit_progress: &[UnitProgress],
 ) -> ActivityHeatmap {
+    compute_activity_heatmap_with_boundary(
+        now_ms,
+        weeks,
+        reviews,
+        speaking_sessions,
+        shadowing_attempts,
+        unit_progress,
+        DayBoundary::UTC,
+    )
+}
+
+pub fn compute_activity_heatmap_with_boundary(
+    now_ms: i64,
+    weeks: usize,
+    reviews: &[Review],
+    speaking_sessions: &[SpeakingSession],
+    shadowing_attempts: &[ShadowingAttempt],
+    unit_progress: &[UnitProgress],
+
+    boundary: DayBoundary,
+) -> ActivityHeatmap {
     let weeks = weeks.max(1);
-    let today =
-        utc_date_from_ms(now_ms).unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
+    let today = boundary
+        .date_from_ms(now_ms)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
     let current_week_monday =
         today - chrono::Duration::days(i64::from(today.weekday().num_days_from_monday()));
     let start_date =
@@ -172,21 +226,21 @@ pub fn compute_activity_heatmap(
     let in_window = |d: NaiveDate| d >= start_date && d <= today;
 
     for r in reviews {
-        if let Some(d) = utc_date_from_ms(r.reviewed_at)
+        if let Some(d) = boundary.date_from_ms(r.reviewed_at)
             && in_window(d)
         {
             buckets.entry(d).or_default().0 += 1;
         }
     }
     for s in speaking_sessions {
-        if let Some(d) = utc_date_from_ms(s.created_at)
+        if let Some(d) = boundary.date_from_ms(s.created_at)
             && in_window(d)
         {
             buckets.entry(d).or_default().1 += 1;
         }
     }
     for a in shadowing_attempts {
-        if let Some(d) = utc_date_from_ms(a.created_at)
+        if let Some(d) = boundary.date_from_ms(a.created_at)
             && in_window(d)
         {
             buckets.entry(d).or_default().2 += 1;
@@ -198,7 +252,7 @@ pub fn compute_activity_heatmap(
         }
         let ts = up.completed_at.unwrap_or(up.updated_at);
         if ts > 0
-            && let Some(d) = utc_date_from_ms(ts)
+            && let Some(d) = boundary.date_from_ms(ts)
             && in_window(d)
         {
             buckets.entry(d).or_default().3 += 1;
@@ -276,8 +330,18 @@ pub fn compute_shadowing_summary(
     now_ms: i64,
     attempts: &[ShadowingAttempt],
 ) -> ShadowingGrowthSummary {
-    let today =
-        utc_date_from_ms(now_ms).unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
+    compute_shadowing_summary_with_boundary(now_ms, attempts, DayBoundary::UTC)
+}
+
+pub fn compute_shadowing_summary_with_boundary(
+    now_ms: i64,
+    attempts: &[ShadowingAttempt],
+
+    boundary: DayBoundary,
+) -> ShadowingGrowthSummary {
+    let today = boundary
+        .date_from_ms(now_ms)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
     let week_start = today - chrono::Duration::days(6);
 
     let mut attempts_last_7_days = 0usize;
@@ -288,7 +352,7 @@ pub fn compute_shadowing_summary(
     let mut voiced_count = 0usize;
 
     for a in attempts {
-        if let Some(d) = utc_date_from_ms(a.created_at)
+        if let Some(d) = boundary.date_from_ms(a.created_at)
             && d >= week_start
             && d <= today
         {
@@ -310,8 +374,8 @@ pub fn compute_shadowing_summary(
 
     let avg_contour_score = (scored_attempts > 0)
         .then(|| ((score_sum as f64) / (scored_attempts as f64)).round() as u32);
-    let avg_voiced_ratio_pct = (voiced_count > 0)
-        .then(|| ((voiced_sum / voiced_count as f64) * 100.0).round() as u32);
+    let avg_voiced_ratio_pct =
+        (voiced_count > 0).then(|| ((voiced_sum / voiced_count as f64) * 100.0).round() as u32);
 
     ShadowingGrowthSummary {
         total_attempts: attempts.len(),
@@ -350,9 +414,34 @@ pub fn compute_daily_goal_progress(
     unit_progress: &[UnitProgress],
     word_states: &[UserWordState],
 ) -> DailyGoalProgress {
-    let today =
-        utc_date_from_ms(now_ms).unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
-    let is_today = |ts_ms: i64| ts_ms > 0 && utc_date_from_ms(ts_ms) == Some(today);
+    compute_daily_goal_progress_with_boundary(
+        now_ms,
+        profile,
+        reviews,
+        speaking_sessions,
+        shadowing_attempts,
+        unit_progress,
+        word_states,
+        DayBoundary::UTC,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Pure aggregation over independent domain slices plus DayBoundary config.
+pub fn compute_daily_goal_progress_with_boundary(
+    now_ms: i64,
+    profile: &LearnerProfile,
+    reviews: &[Review],
+    speaking_sessions: &[SpeakingSession],
+    shadowing_attempts: &[ShadowingAttempt],
+    unit_progress: &[UnitProgress],
+    word_states: &[UserWordState],
+
+    boundary: DayBoundary,
+) -> DailyGoalProgress {
+    let today = boundary
+        .date_from_ms(now_ms)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
+    let is_today = |ts_ms: i64| ts_ms > 0 && boundary.date_from_ms(ts_ms) == Some(today);
 
     let mut reviews_today = 0usize;
     let mut review_ms_sum = 0i64;
@@ -399,7 +488,8 @@ pub fn compute_daily_goal_progress(
         .filter(|ws| ws.state != WordFamiliarity::New && is_today(ws.updated_at))
         .count();
     let target_new_words = profile.daily_new_words.max(1) as u32;
-    let words_pct = (words_practiced_today as f32 / target_new_words as f32 * 100.0).clamp(0.0, 100.0);
+    let words_pct =
+        (words_practiced_today as f32 / target_new_words as f32 * 100.0).clamp(0.0, 100.0);
 
     let overall_pct = ((minutes_pct + words_pct) * 0.5).clamp(0.0, 100.0);
     let goal_reached = minutes_pct >= 100.0 && words_pct >= 100.0;
@@ -568,10 +658,22 @@ mod tests {
         assert_eq!(stats.reviews_today, 1);
         assert_eq!(stats.reviews_this_week, 3);
         assert_eq!(stats.reviews_by_card_type.get(&CardType::Word), Some(&2));
-        assert_eq!(stats.reviews_by_card_type.get(&CardType::Listening), Some(&1));
-        assert_eq!(stats.unresolved_mistakes_by_error_type.get("grammar"), Some(&1));
-        assert_eq!(stats.unresolved_mistakes_by_error_type.get("unspecified"), Some(&1));
-        assert_eq!(stats.unresolved_mistakes_by_error_type.get("collocation"), None);
+        assert_eq!(
+            stats.reviews_by_card_type.get(&CardType::Listening),
+            Some(&1)
+        );
+        assert_eq!(
+            stats.unresolved_mistakes_by_error_type.get("grammar"),
+            Some(&1)
+        );
+        assert_eq!(
+            stats.unresolved_mistakes_by_error_type.get("unspecified"),
+            Some(&1)
+        );
+        assert_eq!(
+            stats.unresolved_mistakes_by_error_type.get("collocation"),
+            None
+        );
         assert_eq!(stats.speaking_sessions_today, 1);
         assert_eq!(stats.speaking_duration_ms_today, 5_200);
     }

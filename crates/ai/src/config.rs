@@ -10,6 +10,7 @@ pub const DEFAULT_CHAT_PATH: &str = "/chat/completions";
 pub const DEFAULT_MODEL: &str = "deepseek-chat";
 pub const DEFAULT_WHISPER_MODEL: &str = "whisper-1";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_WHISPER_TIMEOUT_SECS: u64 = 180;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderPreset {
@@ -89,9 +90,8 @@ pub fn resolve_chat_url(base_url: &str, chat_path: &str) -> String {
 
     let (path_part, _) = base.split_once('?').unwrap_or((base, ""));
     let path_trimmed = path_part.trim_end_matches('/');
-    let is_default_chat_path = chat_path.is_empty()
-        || chat_path == "/chat/completions"
-        || chat_path == "chat/completions";
+    let is_default_chat_path =
+        chat_path.is_empty() || chat_path == "/chat/completions" || chat_path == "chat/completions";
     if path_trimmed.ends_with("/chat/completions") && is_default_chat_path {
         return base.to_owned();
     }
@@ -192,6 +192,7 @@ pub struct AiConfigSources {
     pub whisper_cpp_bin: ConfigValueSource,
     pub whisper_cpp_model: ConfigValueSource,
     pub timeout_secs: ConfigValueSource,
+    pub whisper_timeout_secs: ConfigValueSource,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -210,6 +211,7 @@ struct AiFileSection {
     whisper_cpp_bin: Option<PathBuf>,
     whisper_cpp_model: Option<PathBuf>,
     timeout_secs: Option<u64>,
+    whisper_timeout_secs: Option<u64>,
 }
 
 /// External AI/ASR configuration loaded from environment variables or a local TOML file.
@@ -224,6 +226,7 @@ pub struct AiConfig {
     pub whisper_cpp_bin: Option<PathBuf>,
     pub whisper_cpp_model: Option<PathBuf>,
     pub timeout_secs: u64,
+    pub whisper_timeout_secs: u64,
 }
 
 impl Default for AiConfig {
@@ -237,6 +240,7 @@ impl Default for AiConfig {
             whisper_cpp_bin: None,
             whisper_cpp_model: None,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
+            whisper_timeout_secs: DEFAULT_WHISPER_TIMEOUT_SECS,
         }
     }
 }
@@ -301,8 +305,11 @@ impl AiConfig {
             file_cfg.whisper_model,
             DEFAULT_WHISPER_MODEL,
         );
-        let (whisper_cpp_bin, whisper_cpp_bin_src) =
-            resolve_path(&env_lookup, "ENGLISH_STUDIO_WHISPER_BIN", file_cfg.whisper_cpp_bin);
+        let (whisper_cpp_bin, whisper_cpp_bin_src) = resolve_path(
+            &env_lookup,
+            "ENGLISH_STUDIO_WHISPER_BIN",
+            file_cfg.whisper_cpp_bin,
+        );
         let (whisper_cpp_model, whisper_cpp_model_src) = resolve_path(
             &env_lookup,
             "ENGLISH_STUDIO_WHISPER_MODEL_PATH",
@@ -312,6 +319,13 @@ impl AiConfig {
             &env_lookup,
             "ENGLISH_STUDIO_AI_TIMEOUT_SECS",
             file_cfg.timeout_secs,
+            DEFAULT_TIMEOUT_SECS,
+        );
+        let (whisper_timeout_secs, whisper_timeout_src) = resolve_timeout(
+            &env_lookup,
+            "ENGLISH_STUDIO_WHISPER_TIMEOUT_SECS",
+            file_cfg.whisper_timeout_secs,
+            DEFAULT_WHISPER_TIMEOUT_SECS,
         );
 
         let cfg = Self {
@@ -323,6 +337,7 @@ impl AiConfig {
             whisper_cpp_bin,
             whisper_cpp_model,
             timeout_secs,
+            whisper_timeout_secs,
         };
         let sources = AiConfigSources {
             base_url: base_url_src,
@@ -333,6 +348,7 @@ impl AiConfig {
             whisper_cpp_bin: whisper_cpp_bin_src,
             whisper_cpp_model: whisper_cpp_model_src,
             timeout_secs: timeout_src,
+            whisper_timeout_secs: whisper_timeout_src,
         };
         (cfg, sources)
     }
@@ -417,6 +433,10 @@ impl AiConfig {
             "timeout_secs".to_owned(),
             Value::Integer(self.timeout_secs.max(1) as i64),
         );
+        ai.insert(
+            "whisper_timeout_secs".to_owned(),
+            Value::Integer(self.whisper_timeout_secs.max(1) as i64),
+        );
 
         root.insert("ai".to_owned(), Value::Table(ai));
         let rendered = toml::to_string_pretty(&Value::Table(root))
@@ -441,7 +461,10 @@ fn resolve_string(
             return (val, ConfigValueSource::Env);
         }
     }
-    if let Some(val) = file_val.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+    if let Some(val) = file_val
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
         return (val, ConfigValueSource::File);
     }
     (default_val.to_owned(), ConfigValueSource::Default)
@@ -468,6 +491,7 @@ fn resolve_timeout(
     env_lookup: &impl Fn(&str) -> Option<String>,
     env_key: &str,
     file_val: Option<u64>,
+    default_secs: u64,
 ) -> (u64, ConfigValueSource) {
     if let Some(secs) = env_lookup(env_key)
         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -478,7 +502,7 @@ fn resolve_timeout(
     if let Some(secs) = file_val.filter(|&v| v > 0) {
         return (secs, ConfigValueSource::File);
     }
-    (DEFAULT_TIMEOUT_SECS, ConfigValueSource::Default)
+    (default_secs, ConfigValueSource::Default)
 }
 
 fn env_non_empty(key: &str) -> Option<String> {
@@ -486,4 +510,75 @@ fn env_non_empty(key: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+/// Patches ONLY `whisper_cpp_bin` and `whisper_cpp_model` in `[ai]` of `config.toml`, preserving
+/// every other key/section verbatim (`api_key`, `base_url`, `custom` keys, `[audio]`, etc.).
+/// Atomic replacement via sibling temp file and `.prev` backup rename (Windows-safe).
+pub fn patch_whisper_paths_in_config(config_path: &Path, bin: &Path, model: &Path) -> Result<()> {
+    let mut root: toml::map::Map<String, Value> = if config_path.is_file() {
+        let raw = std::fs::read_to_string(config_path)
+            .map_err(|e| AiError::Io(format!("failed to read config: {e}")))?;
+        toml::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| v.as_table().cloned())
+            .unwrap_or_default()
+    } else {
+        toml::map::Map::new()
+    };
+
+    let mut ai = root
+        .get("ai")
+        .and_then(Value::as_table)
+        .cloned()
+        .unwrap_or_default();
+    ai.insert(
+        "whisper_cpp_bin".to_owned(),
+        Value::String(bin.to_string_lossy().into_owned()),
+    );
+    ai.insert(
+        "whisper_cpp_model".to_owned(),
+        Value::String(model.to_string_lossy().into_owned()),
+    );
+    root.insert("ai".to_owned(), Value::Table(ai));
+
+    let rendered = toml::to_string_pretty(&Value::Table(root))
+        .map_err(|e| AiError::Io(format!("failed to serialize config: {e}")))?;
+    let parent = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| AiError::Io(format!("failed to create config dir: {e}")))?;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let tmp = config_path.with_file_name(format!(".config-tmp-{pid}-{stamp}.toml"));
+    let prev = config_path.with_file_name(format!(".config-prev-{pid}-{stamp}.toml"));
+
+    if let Err(e) = std::fs::write(&tmp, rendered.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(AiError::Io(format!("failed to write temp config: {e}")));
+    }
+
+    let had_old = config_path.exists();
+    if had_old && let Err(e) = std::fs::rename(config_path, &prev) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(AiError::Io(format!("failed to backup config.toml: {e}")));
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, config_path) {
+        if had_old {
+            let _ = std::fs::rename(&prev, config_path);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(AiError::Io(format!("failed to replace config.toml: {e}")));
+    }
+    if had_old {
+        let _ = std::fs::remove_file(&prev);
+    }
+    Ok(())
 }

@@ -250,7 +250,12 @@ impl AppState {
             .hybrid_audio
             .lock()
             .map_err(|e| e.to_string())
-            .and_then(|mut hybrid| hybrid.audio_mut().stop_recording().map_err(|e| e.to_string()));
+            .and_then(|mut hybrid| {
+                hybrid
+                    .audio_mut()
+                    .stop_recording()
+                    .map_err(|e| e.to_string())
+            });
         self.review_is_recording = false;
         self.review_recording_elapsed_ms = 0;
         self.recording_level = 0.0;
@@ -268,13 +273,23 @@ impl AppState {
             let tx = self.event_tx.clone();
             let waker = self.waker.clone();
             let path_for_task = path.clone();
+            let (asr_seq, asr_flag) = self.asr_review.begin();
             self.runtime.spawn(async move {
-                match ai.transcribe(&path_for_task).await {
-                    Ok(transcript) => {
+                match ai
+                    .transcribe_with_cancel(&path_for_task, Some(Arc::clone(&asr_flag)))
+                    .await
+                {
+                    Ok(transcript) if !asr_flag.load(std::sync::atomic::Ordering::SeqCst) => {
                         let _ = tx.send(AppEvent::ReviewVoiceTranscribed {
                             card_id,
                             audio_path: path_for_task,
                             transcript,
+                        });
+                    }
+                    Ok(_) | Err(english_ai::AiError::Cancelled) => {
+                        let _ = tx.send(AppEvent::AsrCancelled {
+                            scope: ErrorScope::Review,
+                            seq: asr_seq,
                         });
                     }
                     Err(err) => {
@@ -290,6 +305,7 @@ impl AppState {
                 }
             });
         } else {
+            self.asr_review.cancel();
             self.review_recall.voice_status = AsyncStatus::Idle;
             self.review_recall.attempt = Some(WarmupEvalOutcome::VoiceSelfCheck);
             self.review_answer_shown = true;

@@ -18,10 +18,7 @@ pub enum StorageError {
     Core(#[from] CoreError),
 
     #[error("invalid uuid in column {column}: {value}")]
-    InvalidUuid {
-        column: &'static str,
-        value: String,
-    },
+    InvalidUuid { column: &'static str, value: String },
 
     #[error("{entity} not found: {id}")]
     NotFound { entity: &'static str, id: String },
@@ -34,4 +31,10 @@ pub enum StorageError {
 
     #[error("invalid backup file: {0}")]
     InvalidBackup(String),
+
+    #[error("operation cancelled")]
+    Cancelled,
+
+    #[error("离线 ASR 安装包无效：{0}")]
+    InvalidAsrBundle(String),
 }

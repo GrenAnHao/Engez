@@ -4,6 +4,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::scheduler::DEFAULT_DESIRED_RETENTION;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum CefrLevel {
@@ -184,13 +185,48 @@ impl FromStr for LearnerGoal {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub const DEFAULT_OPENAI_TTS_VOICE: &str = "alloy";
+pub const DEFAULT_OPENAI_TTS_MODEL: &str = "tts-1";
+pub const DEFAULT_DAY_ROLLOVER_HOUR: i32 = 4;
+
+fn default_desired_retention() -> f64 {
+    DEFAULT_DESIRED_RETENTION
+}
+
+fn default_day_rollover_hour() -> i32 {
+    DEFAULT_DAY_ROLLOVER_HOUR
+}
+
+fn default_listening_material_rate() -> f64 {
+    1.0
+}
+
+fn default_openai_tts_voice() -> String {
+    DEFAULT_OPENAI_TTS_VOICE.to_owned()
+}
+
+fn default_openai_tts_model() -> String {
+    DEFAULT_OPENAI_TTS_MODEL.to_owned()
+}
+
+/// Speech synthesis engine. Legacy `edge` values from older databases or backups
+/// deserialize to `Local` (Edge-TTS was never implemented as a real provider).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TtsMode {
-    #[default]
-    Local,
     OpenAi,
-    Edge,
+    #[default]
+    #[serde(other)]
+    Local,
+}
+
+impl Serialize for TtsMode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
 }
 
 impl TtsMode {
@@ -198,7 +234,6 @@ impl TtsMode {
         match self {
             Self::Local => "local",
             Self::OpenAi => "openai",
-            Self::Edge => "edge",
         }
     }
 
@@ -206,7 +241,6 @@ impl TtsMode {
         match self {
             Self::Local => "本地系统语音（离线）",
             Self::OpenAi => "在线神经语音（/audio/speech）",
-            Self::Edge => "Edge 神经语音（可选）",
         }
     }
 }
@@ -222,9 +256,8 @@ impl FromStr for TtsMode {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "local" => Ok(Self::Local),
+            "local" | "edge" => Ok(Self::Local),
             "openai" => Ok(Self::OpenAi),
-            "edge" => Ok(Self::Edge),
             other => Err(CoreError::InvalidEnumValue {
                 kind: "tts_mode",
                 value: other.to_owned(),
@@ -243,12 +276,45 @@ pub struct LearnerProfile {
     pub placement_vocab_est: Option<i32>,
     pub onboarding_completed: bool,
     pub tts_mode: TtsMode,
-    pub tts_voice: Option<String>,
+    /// Local OS system voice identifier (never sent to OpenAI `/audio/speech`).
+    #[serde(default, alias = "tts_voice")]
+    pub local_tts_voice: Option<String>,
+    /// Online OpenAI-compatible `/audio/speech` voice name (never passed to local SAPI).
+    #[serde(default = "default_openai_tts_voice")]
+    pub openai_tts_voice: String,
+    /// Online OpenAI-compatible `/audio/speech` model name.
+    #[serde(default = "default_openai_tts_model")]
+    pub openai_tts_model: String,
     pub tts_rate: f64,
     pub external_ecdict_path: Option<String>,
     #[serde(default)]
     pub phonetics_onboarding_done: bool,
+    /// FSRS desired retention target (`0.90` default, applied to scheduling after validation).
+    #[serde(default = "default_desired_retention")]
+    pub desired_retention: f64,
+    /// Local hour at which a new study day begins (`4` = 04:00 local time, range 0..=23).
+    #[serde(default = "default_day_rollover_hour")]
+    pub day_rollover_hour: i32,
+    /// Playback rate for imported listening material audio segments (independent of TTS `tts_rate`).
+    #[serde(default = "default_listening_material_rate")]
+    pub listening_material_rate: f64,
     pub updated_at: i64,
+}
+
+impl LearnerProfile {
+    /// Validated `desired_retention` passed to FSRS (`0.5..=0.99` clamp; non-finite falls back to 0.90).
+    pub fn effective_desired_retention(&self) -> f64 {
+        if self.desired_retention.is_finite() {
+            self.desired_retention.clamp(0.5, 0.99)
+        } else {
+            DEFAULT_DESIRED_RETENTION
+        }
+    }
+
+    /// Clamped local day rollover hour in `0..=23`.
+    pub fn effective_day_rollover_hour(&self) -> u32 {
+        self.day_rollover_hour.clamp(0, 23) as u32
+    }
 }
 
 impl Default for LearnerProfile {
@@ -262,10 +328,15 @@ impl Default for LearnerProfile {
             placement_vocab_est: None,
             onboarding_completed: false,
             tts_mode: TtsMode::Local,
-            tts_voice: None,
+            local_tts_voice: None,
+            openai_tts_voice: default_openai_tts_voice(),
+            openai_tts_model: default_openai_tts_model(),
             tts_rate: 0.85,
             external_ecdict_path: None,
             phonetics_onboarding_done: false,
+            desired_retention: default_desired_retention(),
+            day_rollover_hour: default_day_rollover_hour(),
+            listening_material_rate: default_listening_material_rate(),
             updated_at: 0,
         }
     }
@@ -462,12 +533,8 @@ impl PlacementEngine {
             self.correct_count += 1;
             self.correct_streak += 1;
             self.wrong_streak = 0;
-            if self.correct_streak >= 1 && self.answered_count() <= 3 {
-                if let Some(next) = self.current_level.next() {
-                    self.current_level = next;
-                }
-                self.correct_streak = 0;
-            } else if self.correct_streak >= 2 {
+            if (self.correct_streak >= 1 && self.answered_count() <= 3) || self.correct_streak >= 2
+            {
                 if let Some(next) = self.current_level.next() {
                     self.current_level = next;
                 }
@@ -507,8 +574,7 @@ impl PlacementEngine {
         } else {
             CefrLevel::from_index(self.current_level.index().min(2))
         };
-        let est = (recommended_level.baseline_vocab_est() as f64
-            + (ratio - 0.5) * 600.0)
+        let est = (recommended_level.baseline_vocab_est() as f64 + (ratio - 0.5) * 600.0)
             .round()
             .max(250.0) as i32;
         PlacementResult {
@@ -609,7 +675,7 @@ mod tests {
         for goal in LearnerGoal::ALL {
             assert_eq!(LearnerGoal::from_str(goal.as_str()).unwrap(), goal);
         }
-        for mode in [TtsMode::Local, TtsMode::OpenAi, TtsMode::Edge] {
+        for mode in [TtsMode::Local, TtsMode::OpenAi] {
             assert_eq!(TtsMode::from_str(mode.as_str()).unwrap(), mode);
         }
         assert!(CefrLevel::from_str("Z9").is_err());
@@ -634,6 +700,54 @@ mod tests {
         let prof: LearnerProfile = serde_json::from_str(raw).unwrap();
         assert!(!prof.phonetics_onboarding_done);
         assert_eq!(prof.cefr_level, CefrLevel::A2);
+        assert_eq!(prof.local_tts_voice, None);
+        assert_eq!(prof.openai_tts_voice, "alloy");
+        assert_eq!(prof.openai_tts_model, "tts-1");
+    }
+
+    #[test]
+    fn legacy_edge_tts_mode_normalizes_to_local_in_serde_and_from_str() {
+        assert_eq!(TtsMode::from_str("edge").unwrap(), TtsMode::Local);
+        assert_eq!(TtsMode::from_str("LOCAL").unwrap(), TtsMode::Local);
+        assert!(TtsMode::from_str("unknown-engine").is_err());
+        let decoded: TtsMode = serde_json::from_str("\"edge\"").unwrap();
+        assert_eq!(decoded, TtsMode::Local);
+        let unknown: TtsMode = serde_json::from_str("\"future-mode\"").unwrap();
+        assert_eq!(unknown, TtsMode::Local);
+        assert_eq!(
+            serde_json::to_string(&TtsMode::OpenAi).unwrap(),
+            "\"openai\""
+        );
+    }
+
+    #[test]
+    fn learner_profile_legacy_tts_voice_maps_to_local_voice_and_round_trips() {
+        let raw = r#"{
+            "goals": ["daily"],
+            "cefr_level": "B1",
+            "daily_minutes": 20,
+            "active_wordbook_id": "b1-oxford",
+            "daily_new_words": 15,
+            "placement_vocab_est": null,
+            "onboarding_completed": true,
+            "tts_mode": "edge",
+            "tts_voice": "Microsoft David Desktop",
+            "tts_rate": 0.9,
+            "external_ecdict_path": null,
+            "updated_at": 123
+        }"#;
+        let prof: LearnerProfile = serde_json::from_str(raw).unwrap();
+        assert_eq!(prof.tts_mode, TtsMode::Local);
+        assert_eq!(
+            prof.local_tts_voice.as_deref(),
+            Some("Microsoft David Desktop")
+        );
+        assert_eq!(prof.openai_tts_voice, DEFAULT_OPENAI_TTS_VOICE);
+        assert_eq!(prof.openai_tts_model, DEFAULT_OPENAI_TTS_MODEL);
+        let serialized = serde_json::to_string(&prof).unwrap();
+        assert!(!serialized.contains("\"tts_voice\""));
+        let rt: LearnerProfile = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(rt, prof);
     }
 
     #[test]
@@ -665,5 +779,38 @@ mod tests {
             StageProfile::for_level(CefrLevel::C1).default_wordbook_title_zh,
             "雅思核心进阶（B2–C1）"
         );
+    }
+    #[test]
+    fn learner_profile_v6_fields_default_from_old_json_and_validate_values() {
+        let raw = r#"{
+            "goals": ["daily"],
+            "cefr_level": "A2",
+            "daily_minutes": 20,
+            "active_wordbook_id": "a2-daily",
+            "daily_new_words": 15,
+            "placement_vocab_est": null,
+            "onboarding_completed": true,
+            "tts_mode": "local",
+            "tts_rate": 0.85,
+            "external_ecdict_path": null,
+            "phonetics_onboarding_done": true,
+            "updated_at": 100
+        }"#;
+        let p: LearnerProfile = serde_json::from_str(raw).unwrap();
+        assert_eq!(p.desired_retention, 0.90);
+        assert_eq!(p.day_rollover_hour, 4);
+        assert_eq!(p.listening_material_rate, 1.0);
+        assert_eq!(p.effective_desired_retention(), 0.90);
+        assert_eq!(p.effective_day_rollover_hour(), 4);
+
+        let mut p2 = p.clone();
+        p2.desired_retention = 1.7;
+        assert_eq!(p2.effective_desired_retention(), 0.99);
+        p2.desired_retention = f64::NAN;
+        assert_eq!(p2.effective_desired_retention(), 0.90);
+        p2.day_rollover_hour = 99;
+        assert_eq!(p2.effective_day_rollover_hour(), 23);
+        p2.day_rollover_hour = -3;
+        assert_eq!(p2.effective_day_rollover_hour(), 0);
     }
 }

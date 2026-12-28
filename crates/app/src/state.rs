@@ -17,8 +17,8 @@ use english_core::{
     DictationDiff, Item, ItemKind, LearnerProfile, LexiconEntry, ListeningCardFront, Material,
     MaterialSourceType, Mistake, MistakeSource, PlacementQuestion, Review, RoleplayScenario,
     Segment, SpeakingSession, StudyStats, UnitProgress, UserWordState, WordFamiliarity, Wordbook,
-    build_daily_plan, compare_dictation, compute_study_stats, infer_card_type, parse_subtitles,
-    schedule, utc_date_from_ms, utc_day_start_ms, DEFAULT_DESIRED_RETENTION,
+    build_daily_plan, compare_dictation, compute_study_stats_with_boundary, infer_card_type,
+    parse_subtitles, schedule,
 };
 use english_storage::{ImportBackupReport, Storage, WordbookProgress, seeds};
 use rune::{FakeMicrophone, TextEdit, Tx, Waker};
@@ -171,9 +171,36 @@ pub struct PendingSpeakingRetry {
     pub existing_transcript: Option<String>,
 }
 
+/// Per-flow transcription slot combining monotonic request sequence and shared cancel flag.
+/// Superseding or cancelling a slot never lets a stale request reset newer loading state.
+#[derive(Debug, Default)]
+pub struct TranscribeSlot {
+    pub seq: u64,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl TranscribeSlot {
+    pub fn begin(&mut self) -> (u64, Arc<AtomicBool>) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.seq = self.seq.wrapping_add(1).max(1);
+        let flag = Arc::new(AtomicBool::new(false));
+        self.cancel = Arc::clone(&flag);
+        (self.seq, flag)
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_current(&self, seq: u64) -> bool {
+        self.seq == seq
+    }
+}
+
 pub struct AppState {
     // Core §8 fields (audio upgraded to HybridAudioPlayer for v2 offline+cached TTS)
     pub storage: Arc<Mutex<Storage>>,
+    pub logger: crate::logging::AppLogger,
     pub ai: Arc<AiClient>,
     pub hybrid_audio: Arc<Mutex<HybridAudioPlayer>>,
     pub plan: DailyPlan,
@@ -216,6 +243,13 @@ pub struct AppState {
     pub v1_upgrade_banner: bool,
     pub initial_route_resolved: bool,
     pub snapshot_seq: u64,
+    next_full_refresh_id: u64,
+    last_applied_full_refresh_id: u64,
+    next_cards_refresh_id: u64,
+    last_applied_cards_refresh_id: u64,
+    next_mistakes_refresh_id: u64,
+    last_applied_mistakes_refresh_id: u64,
+    pub profile_updated_seq_ms: i64,
     pub onboarding: OnboardingState,
 
     // v2 bundled read-only seeds & cached snapshots
@@ -233,7 +267,19 @@ pub struct AppState {
     pub ecdict_attached: bool,
     pub ecdict_entry_count: Option<usize>,
     pub ecdict_cancel_flag: Option<Arc<AtomicBool>>,
+    pub asr_installing: bool,
+    pub asr_install_pct: f32,
+    pub asr_install_stage: Option<String>,
+    pub asr_install_notice: Option<(bool, String)>,
+    pub asr_cancel_flag: Option<Arc<AtomicBool>>,
     pub lexicon_count: usize,
+    pub asr_speaking: TranscribeSlot,
+    pub asr_guided: TranscribeSlot,
+    pub asr_review: TranscribeSlot,
+    pub asr_roleplay: TranscribeSlot,
+    pub asr_shadowing: TranscribeSlot,
+    pub tts_cache_clearing: bool,
+    pub pending_deletions: usize,
 
     // v2 Learn roadmap & AI custom lesson generator
     pub roadmap_cefr_filter: Option<CefrLevel>,
@@ -330,7 +376,7 @@ pub struct AppState {
     pub listening_dictation_last_attempt: HashMap<Uuid, String>,
     pub listening_segment_status: HashMap<Uuid, SegmentPracticeStatus>,
     pub listening_loop: bool,
-    pub listening_rate: f32,
+    pub listening_material_rate: f32,
     pub listening_position_ms: u64,
     pub listening_duration_ms: u64,
     pub listening_is_playing: bool,
@@ -370,11 +416,7 @@ impl AppState {
         Self::build(paths, ai_config, ai_config_sources, host, Some(native_host))
     }
 
-    pub fn new_with_paths(
-        paths: AppPaths,
-        ai_config: AiConfig,
-        host: Rc<dyn DesktopHost>,
-    ) -> Self {
+    pub fn new_with_paths(paths: AppPaths, ai_config: AiConfig, host: Rc<dyn DesktopHost>) -> Self {
         let (_, sources) = AiConfig::load_with_sources(Some(&paths.config_path));
         Self::build(paths, ai_config, sources, host, None)
     }
@@ -394,6 +436,7 @@ impl AppState {
         }
     }
 
+    #[allow(clippy::arc_with_non_send_sync)] // Audio player stays on UI thread; Arc matches shared-handle field layout.
     fn build(
         paths: AppPaths,
         ai_config: AiConfig,
@@ -402,7 +445,8 @@ impl AppState {
         native_host: Option<Rc<RuneNativeHost<AppState>>>,
     ) -> Self {
         let _ = paths.migrate_legacy_layout_if_needed();
-        let storage = Storage::open(&paths.db_path).expect("failed to open sqlite database");
+        let storage = Storage::open_with_user_dir(&paths.db_path, &paths.user_dir)
+            .expect("failed to open sqlite database");
         storage.migrate().expect("failed to migrate sqlite schema");
         let ai = AiClient::from_config(ai_config.clone()).expect("failed to initialize AI client");
         let settings_draft = SettingsDraft::from_config(&ai_config);
@@ -423,8 +467,15 @@ impl AppState {
             .audio_mut()
             .set_input_device(selected_input_device_id.clone());
 
+        let logger_handle = crate::logging::AppLogger::open_default(paths.data_dir.join("logs"));
+        logger_handle.info(&format!(
+            "English Studio starting (version {}, schema v{})",
+            env!("CARGO_PKG_VERSION"),
+            english_storage::SCHEMA_VERSION
+        ));
         Self {
             storage: Arc::new(Mutex::new(storage)),
+            logger: logger_handle,
             ai: Arc::new(ai),
             hybrid_audio: Arc::new(Mutex::new(hybrid_audio)),
             plan: DailyPlan {
@@ -469,6 +520,13 @@ impl AppState {
             v1_upgrade_banner: false,
             initial_route_resolved: false,
             snapshot_seq: 0,
+            next_full_refresh_id: 0,
+            last_applied_full_refresh_id: 0,
+            next_cards_refresh_id: 0,
+            last_applied_cards_refresh_id: 0,
+            next_mistakes_refresh_id: 0,
+            last_applied_mistakes_refresh_id: 0,
+            profile_updated_seq_ms: 0,
             onboarding: OnboardingState::default(),
             placement_bank,
             builtin_lexicon,
@@ -484,7 +542,19 @@ impl AppState {
             ecdict_attached: false,
             ecdict_entry_count: None,
             ecdict_cancel_flag: None,
+            asr_installing: false,
+            asr_install_pct: 0.0,
+            asr_install_stage: None,
+            asr_install_notice: None,
+            asr_cancel_flag: None,
             lexicon_count: 0,
+            asr_speaking: TranscribeSlot::default(),
+            asr_guided: TranscribeSlot::default(),
+            asr_review: TranscribeSlot::default(),
+            asr_roleplay: TranscribeSlot::default(),
+            asr_shadowing: TranscribeSlot::default(),
+            tts_cache_clearing: false,
+            pending_deletions: 0,
             roadmap_cefr_filter: None,
             custom_unit_prompt_edit: TextEdit::default(),
             custom_unit_status: AsyncStatus::Idle,
@@ -513,7 +583,15 @@ impl AppState {
             mistakes: Vec::new(),
             speaking_sessions: Vec::new(),
             segments_by_material: HashMap::new(),
-            stats: compute_study_stats(now_ms, &[], &[], &[], &[], &HashMap::new()),
+            stats: compute_study_stats_with_boundary(
+                now_ms,
+                &[],
+                &[],
+                &[],
+                &[],
+                &HashMap::new(),
+                english_core::DayBoundary::UTC,
+            ),
             material_title_edit: TextEdit::default(),
             material_paste_edit: TextEdit::default(),
             active_material_id: None,
@@ -547,7 +625,7 @@ impl AppState {
             listening_dictation_last_attempt: HashMap::new(),
             listening_segment_status: HashMap::new(),
             listening_loop: false,
-            listening_rate: 1.0,
+            listening_material_rate: 1.0,
             listening_position_ms: 0,
             listening_duration_ms: 0,
             listening_is_playing: false,
@@ -766,7 +844,8 @@ impl AppState {
             self.review_recording_elapsed_ms = 0;
             self.recording_level = 0.0;
             self.recorder_starting = false;
-            self.messages.error(format!("无法启动麦克风录音：{err_msg}"));
+            self.messages
+                .error(format!("无法启动麦克风录音：{err_msg}"));
             dirty = true;
         } else if let Some((reason, saved_res)) = recorder_interrupted {
             self.speaking_is_recording = false;
@@ -837,6 +916,50 @@ impl AppState {
         }
     }
 
+    pub(crate) fn allocate_cards_refresh_id(&mut self) -> u64 {
+        self.next_cards_refresh_id = self.next_cards_refresh_id.saturating_add(1);
+        self.next_cards_refresh_id
+    }
+
+    pub(crate) fn allocate_mistakes_refresh_id(&mut self) -> u64 {
+        self.next_mistakes_refresh_id = self.next_mistakes_refresh_id.saturating_add(1);
+        self.next_mistakes_refresh_id
+    }
+
+    fn allocate_full_refresh_id(&mut self) -> u64 {
+        self.next_full_refresh_id = self.next_full_refresh_id.saturating_add(1);
+        self.next_full_refresh_id
+    }
+
+    /// Invariant: `review_queue` never contains cards missing from `self.cards`, and `current_review`
+    /// stays consistent with `review_queue` after pruning stale entries.
+    fn prune_review_queue_to_existing_cards(&mut self) {
+        if self.review_queue.is_empty() {
+            if self.current_review.is_some() {
+                self.current_review = None;
+                self.review_recall.challenge = None;
+                self.review_answer_shown = false;
+            }
+            return;
+        }
+        let valid_ids: std::collections::HashSet<uuid::Uuid> =
+            self.cards.iter().map(|c| c.id).collect();
+        self.review_queue.retain(|c| valid_ids.contains(&c.id));
+        let current_missing = self
+            .current_review
+            .as_ref()
+            .is_some_and(|cur| !self.review_queue.iter().any(|c| c.id == cur.id));
+        if current_missing {
+            self.current_review = self.review_queue.first().cloned();
+            self.review_answer_shown = false;
+            if self.current_review.is_some() {
+                self.refresh_review_challenge();
+            } else {
+                self.review_recall.challenge = None;
+            }
+        }
+    }
+
     /// Test helper: drains all currently queued async events without needing a `Tx`.
     pub fn drain_events(&mut self) -> usize {
         let mut count = 0;
@@ -850,6 +973,13 @@ impl AppState {
     fn apply_event(&mut self, ev: AppEvent) {
         match ev {
             AppEvent::SnapshotLoaded(snap) => {
+                if snap.refresh_id < self.last_applied_full_refresh_id {
+                    // Out-of-order stale snapshot: do not overwrite state, but count delivery for
+                    // callers awaiting completion counts (`snapshot_seq`).
+                    self.snapshot_seq = self.snapshot_seq.saturating_add(1);
+                    return;
+                }
+                self.last_applied_full_refresh_id = snap.refresh_id;
                 self.loading_hint = None;
                 self.materials = snap.materials;
                 self.items = snap.items;
@@ -884,27 +1014,43 @@ impl AppState {
                 }
 
                 if let Some(prof) = snap.profile {
-                    self.onboarding_completed = prof.onboarding_completed;
-                    let stage = english_core::StageProfile::for_level(prof.cefr_level);
-                    let level_changed = prof.cefr_level != self.profile.cefr_level;
-                    let voice_changed = prof.tts_voice != self.profile.tts_voice;
-                    if self.roadmap_cefr_filter.is_none() {
-                        self.roadmap_cefr_filter = Some(prof.cefr_level);
-                    }
-                    if !self.initial_route_resolved || level_changed {
-                        self.graded_reader_show_translation = stage.show_translation_default;
-                        self.graded_listening.drill_mode = stage.listening_drill;
-                        self.listening_rate = prof.tts_rate.clamp(0.5, 1.5) as f32;
-                        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-                            hybrid.set_rate(prof.tts_rate.clamp(0.5, 1.5));
-                        }
-                    }
-                    if (!self.initial_route_resolved || voice_changed)
-                        && let Ok(mut hybrid) = self.hybrid_audio.lock()
+                    // A background snapshot may have read learner_profile before newer async profile
+                    // saves committed. Never roll back in-memory profile with an older snapshot row.
+                    if prof.updated_at >= self.profile_updated_seq_ms
+                        && prof.updated_at >= self.profile.updated_at
                     {
-                        hybrid.tts_mut().set_voice(prof.tts_voice.clone());
+                        self.profile_updated_seq_ms =
+                            self.profile_updated_seq_ms.max(prof.updated_at);
+                        self.onboarding_completed = prof.onboarding_completed;
+                        let stage = english_core::StageProfile::for_level(prof.cefr_level);
+                        let level_changed = prof.cefr_level != self.profile.cefr_level;
+                        let voice_changed = prof.local_tts_voice != self.profile.local_tts_voice;
+                        if self.roadmap_cefr_filter.is_none() {
+                            self.roadmap_cefr_filter = Some(prof.cefr_level);
+                        }
+                        let tts_rate = prof.tts_rate.clamp(0.5, 1.5);
+                        let material_rate = prof.listening_material_rate.clamp(0.5, 1.5);
+                        let tts_rate_changed = (self.profile.tts_rate - tts_rate).abs() > 1e-4;
+                        if !self.initial_route_resolved || level_changed {
+                            self.graded_reader_show_translation = stage.show_translation_default;
+                            self.graded_listening.drill_mode = stage.listening_drill;
+                            self.listening_material_rate = material_rate as f32;
+                            if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+                                hybrid.audio_mut().set_rate(material_rate);
+                            }
+                        }
+                        if (!self.initial_route_resolved || tts_rate_changed)
+                            && let Ok(mut hybrid) = self.hybrid_audio.lock()
+                        {
+                            hybrid.tts_mut().set_rate(tts_rate);
+                        }
+                        if (!self.initial_route_resolved || voice_changed)
+                            && let Ok(mut hybrid) = self.hybrid_audio.lock()
+                        {
+                            hybrid.tts_mut().set_voice(prof.local_tts_voice.clone());
+                        }
+                        self.profile = prof;
                     }
-                    self.profile = prof;
                 } else {
                     self.onboarding_completed = false;
                 }
@@ -958,16 +1104,24 @@ impl AppState {
                     self.speaking_target_text = first_prompt.text.clone();
                 }
                 if !self.speaking_seed_attempted
-                    && !self.items.iter().any(|i| i.kind == ItemKind::SpeakingPrompt)
+                    && !self
+                        .items
+                        .iter()
+                        .any(|i| i.kind == ItemKind::SpeakingPrompt)
                 {
                     self.speaking_seed_attempted = true;
                     self.seed_speaking_prompts();
                 }
                 self.rebuild_review_queue_if_idle();
                 self.sync_wordbook_quiz_for_current();
+                self.prune_review_queue_to_existing_cards();
                 self.snapshot_seq = self.snapshot_seq.saturating_add(1);
             }
             AppEvent::CardsAndStatsRefreshed(snap) => {
+                if snap.refresh_id < self.last_applied_cards_refresh_id {
+                    return;
+                }
+                self.last_applied_cards_refresh_id = snap.refresh_id;
                 self.items = snap.items;
                 self.cards = snap.cards;
                 self.card_counts_by_item = snap.card_counts_by_item;
@@ -987,8 +1141,13 @@ impl AppState {
                     self.speaking_target_text = first_prompt.text.clone();
                 }
                 self.rebuild_review_queue_if_idle();
+                self.prune_review_queue_to_existing_cards();
             }
             AppEvent::MistakesRefreshed(snap) => {
+                if snap.refresh_id < self.last_applied_mistakes_refresh_id {
+                    return;
+                }
+                self.last_applied_mistakes_refresh_id = snap.refresh_id;
                 self.mistakes = snap.mistakes;
                 self.items = snap.items;
                 self.cards = snap.cards;
@@ -996,6 +1155,7 @@ impl AppState {
                 self.plan = snap.plan;
                 self.stats = snap.stats;
                 self.rebuild_review_queue_if_idle();
+                self.prune_review_queue_to_existing_cards();
             }
             AppEvent::MaterialCreated(mat) => {
                 self.loading_hint = None;
@@ -1011,7 +1171,8 @@ impl AppState {
                 material_id,
                 segments,
             } => {
-                self.segments_by_material.insert(material_id, segments.clone());
+                self.segments_by_material
+                    .insert(material_id, segments.clone());
                 if self.listening_material_id == Some(material_id) {
                     self.listening_segments = segments;
                 }
@@ -1139,7 +1300,8 @@ impl AppState {
             } => {
                 self.listening_segment_status
                     .insert(segment_id, SegmentPracticeStatus::Failed(diff));
-                self.messages.warning("听写有误，已自动生成 listening 复习卡片");
+                self.messages
+                    .warning("听写有误，已自动生成 listening 复习卡片");
                 self.refresh_cards_and_stats();
             }
             AppEvent::SpeakingPromptsSeeded(count) => {
@@ -1171,8 +1333,7 @@ impl AppState {
                 if let Some(pending) = &mut self.pending_speaking_retry {
                     pending.existing_transcript = Some(transcript);
                 }
-                self.speaking_status =
-                    AsyncStatus::Loading("正在分析口语表达与语法...".to_owned());
+                self.speaking_status = AsyncStatus::Loading("正在分析口语表达与语法...".to_owned());
             }
             AppEvent::SpeakingFeedbackReady { session, feedback } => {
                 self.speaking_selected_item_id = Some(session.item_id);
@@ -1197,14 +1358,41 @@ impl AppState {
                 self.refresh_mistakes_and_cards();
             }
             AppEvent::DataExported(path) => {
+                self.logger
+                    .info(&format!("JSON backup exported to {}", path.display()));
                 self.export_status = AsyncStatus::Ready(path.clone());
                 self.messages
                     .success(format!("数据已导出至 {}", path.display()));
             }
             AppEvent::BackupImported(report) => {
                 let summary = report.summary_zh();
+                self.logger
+                    .info(&format!("JSON backup imported: {summary}"));
                 self.import_status = AsyncStatus::Ready(report);
                 self.messages.success(format!("备份恢复完成：{summary}"));
+                self.refresh_all();
+            }
+            AppEvent::ZipBackupExported { path, audio_files } => {
+                self.logger.info(&format!(
+                    "ZIP backup exported ({} audio files) to {}",
+                    audio_files,
+                    path.display()
+                ));
+                self.export_status = AsyncStatus::Ready(path);
+                self.messages.success(format!(
+                    "完整 ZIP 备份已导出（含 {audio_files} 个个人音频文件）"
+                ));
+            }
+            AppEvent::ZipBackupImported {
+                report,
+                extracted_audio,
+                skipped_audio,
+            } => {
+                self.logger.info(&format!("ZIP backup imported: extracted_audio={extracted_audio}, skipped_audio={skipped_audio}, records={}", report.summary_zh()));
+                self.import_status = AsyncStatus::Ready(report);
+                self.messages.success(format!(
+                    "ZIP 备份恢复完成：新增 {extracted_audio} 个音频文件、跳过已存在 {skipped_audio} 个；本机较新记录已保留"
+                ));
                 self.refresh_all();
             }
             AppEvent::ProfileSaved {
@@ -1212,10 +1400,18 @@ impl AppState {
                 toast,
                 refresh,
             } => {
-                self.onboarding_completed = profile.onboarding_completed;
-                self.v1_upgrade_banner = false;
-                self.roadmap_cefr_filter = Some(profile.cefr_level);
-                self.profile = profile;
+                // Never overwrite profile fields with a stale save completion (save_learner_profile_opts
+                // already mirrored the newest dispatched profile with monotonic `updated_at`).
+                if profile.updated_at >= self.profile.updated_at {
+                    self.profile_updated_seq_ms =
+                        self.profile_updated_seq_ms.max(profile.updated_at);
+                    self.onboarding_completed = profile.onboarding_completed;
+                    self.v1_upgrade_banner = false;
+                    self.roadmap_cefr_filter = Some(profile.cefr_level);
+                    self.profile = profile;
+                }
+                // Keyed toast updates in place (never stacks), and each refresh still runs; snapshot
+                // delivery is guarded by its own monotonic refresh_id.
                 if let Some(msg) = toast {
                     self.toast_keyed("profile-saved", NoticeKind::Success, msg);
                 }
@@ -1244,7 +1440,8 @@ impl AppState {
                 created_new,
                 word_state,
             } => {
-                self.word_states.insert(word_state.lemma.clone(), word_state);
+                self.word_states
+                    .insert(word_state.lemma.clone(), word_state);
                 if created_new {
                     self.toast_keyed(
                         "word-review",
@@ -1280,7 +1477,9 @@ impl AppState {
                     gs.words_added_count += created_count;
                 }
                 let msg = if created_count > 0 && existing_count > 0 {
-                    format!("「{unit_title}」已新增 {created_count} 张核心词组卡片（{existing_count} 张已在队列中）")
+                    format!(
+                        "「{unit_title}」已新增 {created_count} 张核心词组卡片（{existing_count} 张已在队列中）"
+                    )
                 } else if created_count > 0 {
                     format!("「{unit_title}」已将 {created_count} 个核心词组全部加入 FSRS 复习")
                 } else {
@@ -1385,6 +1584,15 @@ impl AppState {
                 entry_count,
                 message,
             } => {
+                if message.contains("失败") {
+                    self.logger.warn(&format!(
+                        "ECDICT status (failure) attached={attached}: {message}"
+                    ));
+                } else {
+                    self.logger.info(&format!(
+                        "ECDICT status attached={attached} entries={entry_count:?}: {message}"
+                    ));
+                }
                 self.ecdict_cancel_flag = None;
                 self.settings_draft.ecdict_downloading = false;
                 self.settings_draft.ecdict_download_stage = None;
@@ -1419,7 +1627,7 @@ impl AppState {
                 text,
                 line_idx,
             } => {
-                let rate = f64::from(self.listening_rate).clamp(0.5, 1.5);
+                let rate = self.profile.tts_rate.clamp(0.5, 1.5);
                 if let Ok(mut hybrid) = self.hybrid_audio.lock() {
                     hybrid.set_rate(rate);
                     let _ = hybrid.play_text_or_cache_with_line(&text, Some(&path), line_idx);
@@ -1432,9 +1640,11 @@ impl AppState {
                 reason,
                 line_idx,
             } => {
+                self.logger
+                    .warn(&format!("TTS fallback to local: {reason}"));
                 self.tts_state.notice = Some(reason.clone());
                 self.toast_keyed("tts-fallback", NoticeKind::Warning, reason);
-                let rate = f64::from(self.listening_rate).clamp(0.5, 1.5);
+                let rate = self.profile.tts_rate.clamp(0.5, 1.5);
                 self.speak_local_now(&text, rate, line_idx);
             }
             AppEvent::MistakeQueueReady { cards } => {
@@ -1460,7 +1670,10 @@ impl AppState {
             } => {
                 self.apply_review_voice_transcript(card_id, audio_path, transcript);
             }
-            AppEvent::GuidedSpeakingTranscribed { unit_id, transcript } => {
+            AppEvent::GuidedSpeakingTranscribed {
+                unit_id,
+                transcript,
+            } => {
                 self.apply_guided_speaking_transcript(unit_id, transcript);
             }
             AppEvent::GuidedSpeakingFeedbackReady { unit_id, feedback } => {
@@ -1537,6 +1750,39 @@ impl AppState {
                 self.shadowing.recent_attempts.insert(0, attempt);
                 self.shadowing.recent_attempts.truncate(12);
             }
+            AppEvent::TtsCacheCleared(res) => {
+                self.on_tts_cache_cleared(res);
+            }
+            AppEvent::AsrCancelled { scope, seq } => {
+                self.apply_asr_cancelled(scope, seq);
+            }
+            AppEvent::ShadowingAsrSoftFallback {
+                attempt_id,
+                seq,
+                message,
+            } => {
+                self.apply_shadowing_asr_soft_fallback(attempt_id, seq, message);
+            }
+            AppEvent::ShadowingAsrFailed {
+                attempt_id,
+                seq,
+                message,
+            } => {
+                self.apply_shadowing_asr_failed(attempt_id, seq, message);
+            }
+            AppEvent::UserRecordsDeleted(summary) => {
+                self.apply_user_records_deleted(summary);
+            }
+            AppEvent::UserRecordDeleteFailed {
+                scope,
+                message,
+                retryable,
+            } => {
+                self.logger.warn(&format!(
+                    "User record deletion failed ({scope:?}, retryable={retryable}): {message}"
+                ));
+                self.apply_user_record_delete_failed(scope, message, retryable);
+            }
             AppEvent::QuickDictReady {
                 request_seq,
                 result,
@@ -1556,11 +1802,61 @@ impl AppState {
                     }
                 }
             }
+            AppEvent::AsrInstallProgress { percent, stage } => {
+                self.asr_installing = true;
+                self.asr_install_pct = percent.clamp(0.0, 99.0);
+                self.asr_install_stage = Some(stage);
+            }
+            AppEvent::AsrInstallFinished {
+                ok,
+                cancelled,
+                message,
+                bin_path,
+                model_path,
+            } => {
+                self.asr_installing = false;
+                self.asr_install_pct = if ok { 100.0 } else { 0.0 };
+                self.asr_install_stage = None;
+                self.asr_cancel_flag = None;
+                self.asr_install_notice = Some((ok, message.clone()));
+                if ok {
+                    if let (Some(bin), Some(model)) = (bin_path, model_path) {
+                        let mut cfg_for_reload = self.ai_config.clone();
+                        cfg_for_reload.whisper_cpp_bin = Some(bin.clone());
+                        cfg_for_reload.whisper_cpp_model = Some(model.clone());
+                        let (cfg, sources) =
+                            AiConfig::load_with_sources(Some(&self.paths.config_path));
+                        if let Ok(client) = AiClient::from_config(cfg.clone()) {
+                            self.ai = Arc::new(client);
+                        }
+                        self.settings_draft.whisper_cpp_bin_edit =
+                            TextEdit::new(bin.to_string_lossy().into_owned());
+                        self.settings_draft.whisper_cpp_model_edit =
+                            TextEdit::new(model.to_string_lossy().into_owned());
+                        self.ai_config = cfg;
+                        self.ai_config_sources = sources;
+                    }
+                    self.logger
+                        .info(&format!("Offline ASR install succeeded: {message}"));
+                    self.messages.success(message.clone());
+                } else if cancelled {
+                    self.logger
+                        .info(&format!("Offline ASR install cancelled: {message}"));
+                    self.messages.warning(message.clone());
+                } else {
+                    self.logger
+                        .warn(&format!("Offline ASR install failed: {message}"));
+                    self.messages.error(message.clone());
+                }
+            }
             AppEvent::Error {
                 scope,
                 message,
                 retryable,
             } => {
+                self.logger.error(&format!(
+                    "App error ({scope:?}, retryable={retryable}): {message}"
+                ));
                 self.loading_hint = None;
                 self.shadowing.analysis_loading = false;
                 if scope == ErrorScope::Guided
@@ -1643,11 +1939,13 @@ impl AppState {
         let legacy_ecdict_path = self.paths.legacy_ecdict_path();
         let default_ecdict_path = self.paths.default_ecdict_path();
         let tx = self.event_tx.clone();
+        let refresh_id = self.allocate_full_refresh_id();
         let waker = self.waker.clone();
         if !self.initial_route_resolved {
             self.loading_hint = Some("正在加载数据...".to_owned());
         }
 
+        let day_boundary = self.current_day_boundary();
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<AppSnapshot, String> {
                 let mut st = storage.lock().map_err(|e| e.to_string())?;
@@ -1689,7 +1987,9 @@ impl AppState {
                 }
                 let ecdict_attached = st.has_external_ecdict();
                 let ecdict_entry_count = st.external_ecdict_count();
-                let lexicon_count = st.total_builtin_lexicon_count().map_err(|e| e.to_string())?;
+                let lexicon_count = st
+                    .total_builtin_lexicon_count()
+                    .map_err(|e| e.to_string())?;
 
                 let materials = st.list_materials().map_err(|e| e.to_string())?;
                 let items = st.list_items(None, None).map_err(|e| e.to_string())?;
@@ -1736,18 +2036,14 @@ impl AppState {
                     .into_iter()
                     .map(|ws| (ws.lemma.clone(), ws))
                     .collect();
-                let dialogue_sessions = st
-                    .list_dialogue_sessions()
-                    .map_err(|e| e.to_string())?;
+                let dialogue_sessions = st.list_dialogue_sessions().map_err(|e| e.to_string())?;
                 let phoneme_progress = st
                     .list_phoneme_progress()
                     .map_err(|e| e.to_string())?
                     .into_iter()
                     .map(|p| (p.phoneme_id.clone(), p))
                     .collect();
-                let phoneme_confusions = st
-                    .list_phoneme_confusions()
-                    .map_err(|e| e.to_string())?;
+                let phoneme_confusions = st.list_phoneme_confusions().map_err(|e| e.to_string())?;
                 let phonetics_diagnostics = st
                     .list_phonetics_diagnostics(10)
                     .map_err(|e| e.to_string())?;
@@ -1773,9 +2069,7 @@ impl AppState {
                 let due_cards = st.due_cards(now_ms, 50).map_err(|e| e.to_string())?;
                 let new_cards = st.new_cards(20).map_err(|e| e.to_string())?;
 
-                let today_start = utc_date_from_ms(now_ms)
-                    .map(utc_day_start_ms)
-                    .unwrap_or(0);
+                let today_start = day_boundary.day_start_ms_for_ts(now_ms);
                 let completed_speaking_item_ids_today: HashSet<Uuid> = speaking_sessions
                     .iter()
                     .filter(|s| s.created_at >= today_start)
@@ -1790,7 +2084,8 @@ impl AppState {
                 let completed_segment_ids: HashSet<Uuid> = cards
                     .iter()
                     .filter(|c| {
-                        c.card_type == CardType::Listening && reviewed_card_ids_today.contains(&c.id)
+                        c.card_type == CardType::Listening
+                            && reviewed_card_ids_today.contains(&c.id)
                     })
                     .filter_map(|c| ListeningCardFront::from_json(&c.front).ok()?.segment_id)
                     .collect();
@@ -1818,16 +2113,18 @@ impl AppState {
                         session_durations_ms.insert(s.id, dur);
                     }
                 }
-                let stats = compute_study_stats(
+                let stats = compute_study_stats_with_boundary(
                     now_ms,
                     &cards,
                     &reviews,
                     &mistakes,
                     &speaking_sessions,
                     &session_durations_ms,
+                    day_boundary,
                 );
 
                 Ok(AppSnapshot {
+                    refresh_id,
                     materials,
                     items,
                     cards,
@@ -2308,6 +2605,9 @@ impl AppState {
     }
 
     pub fn navigate(&mut self, route: NavRoute) {
+        if self.route != route {
+            self.asr_shadowing.cancel();
+        }
         if self.route != route
             && (self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording
                 || self.speaking_is_recording
@@ -2454,7 +2754,12 @@ impl AppState {
         }
         let elapsed_ms = (self.review_recall.card_started_at_ms > 0)
             .then(|| (now_ms - self.review_recall.card_started_at_ms).max(0));
-        let outcome = match schedule(&card, rating, now_ms, DEFAULT_DESIRED_RETENTION) {
+        let outcome = match schedule(
+            &card,
+            rating,
+            now_ms,
+            self.profile.effective_desired_retention(),
+        ) {
             Ok(out) => out,
             Err(e) => {
                 self.last_error = Some((ErrorScope::Review, e.to_string(), false));
@@ -2839,14 +3144,12 @@ impl AppState {
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             let audio = hybrid.audio_mut();
             let need_load = audio.current_path() != Some(path.as_path());
-            if need_load
-                && let Err(e) = audio.load_audio(&path)
-            {
+            if need_load && let Err(e) = audio.load_audio(&path) {
                 self.last_error = Some((ErrorScope::Listening, e.to_string(), false));
                 self.messages.error(e.to_string());
                 return;
             }
-            audio.set_rate(f64::from(self.listening_rate));
+            audio.set_rate(f64::from(self.listening_material_rate));
             audio.play_segment(
                 seg.start_ms.max(0) as u64,
                 seg.end_ms.max(0) as u64,
@@ -2870,12 +3173,38 @@ impl AppState {
         }
     }
 
-    pub fn set_listening_rate(&mut self, rate: f32) {
+    /// Local day boundary for study stats, streak, heatmap, daily goal, and mistake cross-day rules.
+    pub fn current_day_boundary(&self) -> english_core::DayBoundary {
+        let offset_secs = chrono::Local::now().offset().local_minus_utc();
+        english_core::DayBoundary::new(offset_secs, self.profile.effective_day_rollover_hour())
+    }
+
+    /// Adjusts listening material playback rate only (never modifies TTS rate).
+    pub fn set_listening_material_rate(&mut self, rate: f32) {
         let clamped = rate.clamp(0.5, 1.5);
-        self.listening_rate = clamped;
+        self.listening_material_rate = clamped;
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.set_rate(f64::from(clamped));
+            hybrid.audio_mut().set_rate(f64::from(clamped));
         }
+    }
+
+    pub fn commit_listening_material_rate_preference(&mut self, rate: f32) {
+        let rounded = (rate.clamp(0.5, 1.5) * 100.0).round() / 100.0;
+        self.set_listening_material_rate(rounded);
+        let rounded_f64 = f64::from(rounded);
+        if (self.profile.listening_material_rate - rounded_f64).abs() < 1e-4 {
+            return;
+        }
+        let mut prof = self.profile.clone();
+        prof.listening_material_rate = rounded_f64;
+        prof.updated_at = now_utc_ms();
+        self.profile.listening_material_rate = rounded_f64;
+        self.save_learner_profile_opts(
+            prof,
+            false,
+            Some(format!("已保存听力材料语速 {:.2}×", rounded_f64)),
+            false,
+        );
     }
 
     pub fn set_listening_loop(&mut self, looping: bool) {
@@ -3033,7 +3362,7 @@ impl AppState {
                 let mut hybrid = self.hybrid_audio.lock().map_err(|e| e.to_string())?;
                 let audio = hybrid.audio_mut();
                 audio.load_audio(&path).map_err(|e| e.to_string())?;
-                audio.set_rate(f64::from(self.listening_rate));
+                audio.set_rate(f64::from(self.listening_material_rate));
                 audio.play_segment(slice.start_ms, slice.end_ms, false);
                 self.listening_is_playing = true;
                 return Ok(());
@@ -3283,12 +3612,11 @@ impl AppState {
                     if let Ok(mut hybrid) = self.hybrid_audio.lock() {
                         let audio = hybrid.audio_mut();
                         if let Err(e) = audio.load_audio(&path) {
-                            self.last_error =
-                                Some((ErrorScope::Speaking, e.to_string(), false));
+                            self.last_error = Some((ErrorScope::Speaking, e.to_string(), false));
                             self.messages.error(e.to_string());
                             return;
                         }
-                        audio.set_rate(f64::from(self.listening_rate));
+                        audio.set_rate(f64::from(self.listening_material_rate));
                         audio.play_segment(
                             seg.start_ms.max(0) as u64,
                             seg.end_ms.max(0) as u64,
@@ -3366,7 +3694,10 @@ impl AppState {
     pub fn stop_speaking_recording(&mut self) -> Result<PathBuf, String> {
         let path = {
             let mut hybrid = self.hybrid_audio.lock().map_err(|e| e.to_string())?;
-            hybrid.audio_mut().stop_recording().map_err(|e| e.to_string())?
+            hybrid
+                .audio_mut()
+                .stop_recording()
+                .map_err(|e| e.to_string())?
         };
         self.speaking_is_recording = false;
         self.speaking_last_audio_path = Some(path.clone());
@@ -3396,6 +3727,7 @@ impl AppState {
         };
         self.speaking_status = AsyncStatus::Loading(tip.to_owned());
 
+        let (asr_seq, asr_flag) = self.asr_speaking.begin();
         let ai = Arc::clone(&self.ai);
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
@@ -3404,8 +3736,11 @@ impl AppState {
         self.runtime.spawn(async move {
             let transcript = match existing_transcript {
                 Some(t) => t,
-                None => match ai.transcribe(&audio_path).await {
-                    Ok(t) => {
+                None => match ai
+                    .transcribe_with_cancel(&audio_path, Some(Arc::clone(&asr_flag)))
+                    .await
+                {
+                    Ok(t) if !asr_flag.load(Ordering::SeqCst) => {
                         let _ = tx.send(AppEvent::SpeakingTranscribed {
                             audio_path: audio_path.clone(),
                             transcript: t.clone(),
@@ -3414,6 +3749,16 @@ impl AppState {
                             w();
                         }
                         t
+                    }
+                    Ok(_) | Err(english_ai::AiError::Cancelled) => {
+                        let _ = tx.send(AppEvent::AsrCancelled {
+                            scope: ErrorScope::Speaking,
+                            seq: asr_seq,
+                        });
+                        if let Some(w) = waker {
+                            w();
+                        }
+                        return;
                     }
                     Err(err) => {
                         let _ = tx.send(AppEvent::Error {
@@ -3448,47 +3793,48 @@ impl AppState {
             let feedback_for_db = feedback.clone();
             let transcript_for_db = transcript.clone();
             let audio_str = audio_path.to_string_lossy().into_owned();
-            let persist = tokio::task::spawn_blocking(move || -> Result<SpeakingSession, String> {
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                let now_ms = now_utc_ms();
-                let resolved_item_id = match item_id {
-                    Some(id) => id,
-                    None => {
-                        if let Some(existing) = st
-                            .find_item_by_text(ItemKind::SpeakingPrompt, &target_text)
-                            .map_err(|e| e.to_string())?
-                        {
-                            existing.id
-                        } else {
-                            let new_item = Item {
-                                id: Uuid::new_v4(),
-                                kind: ItemKind::SpeakingPrompt,
-                                text: target_text,
-                                translation: None,
-                                note: None,
-                                source_material_id: None,
-                                source_segment_id: None,
-                                tags: Some("speaking".to_owned()),
-                                created_at: now_ms,
-                            };
-                            st.insert_item(&new_item).map_err(|e| e.to_string())?;
-                            new_item.id
+            let persist =
+                tokio::task::spawn_blocking(move || -> Result<SpeakingSession, String> {
+                    let st = storage.lock().map_err(|e| e.to_string())?;
+                    let now_ms = now_utc_ms();
+                    let resolved_item_id = match item_id {
+                        Some(id) => id,
+                        None => {
+                            if let Some(existing) = st
+                                .find_item_by_text(ItemKind::SpeakingPrompt, &target_text)
+                                .map_err(|e| e.to_string())?
+                            {
+                                existing.id
+                            } else {
+                                let new_item = Item {
+                                    id: Uuid::new_v4(),
+                                    kind: ItemKind::SpeakingPrompt,
+                                    text: target_text,
+                                    translation: None,
+                                    note: None,
+                                    source_material_id: None,
+                                    source_segment_id: None,
+                                    tags: Some("speaking".to_owned()),
+                                    created_at: now_ms,
+                                };
+                                st.insert_item(&new_item).map_err(|e| e.to_string())?;
+                                new_item.id
+                            }
                         }
-                    }
-                };
-                let session = SpeakingSession {
-                    id: Uuid::new_v4(),
-                    item_id: resolved_item_id,
-                    audio_path: audio_str,
-                    transcript: Some(transcript_for_db),
-                    feedback_json: serde_json::to_string(&feedback_for_db).ok(),
-                    created_at: now_ms,
-                };
-                st.insert_speaking_session(&session)
-                    .map_err(|e| e.to_string())?;
-                Ok(session)
-            })
-            .await;
+                    };
+                    let session = SpeakingSession {
+                        id: Uuid::new_v4(),
+                        item_id: resolved_item_id,
+                        audio_path: audio_str,
+                        transcript: Some(transcript_for_db),
+                        feedback_json: serde_json::to_string(&feedback_for_db).ok(),
+                        created_at: now_ms,
+                    };
+                    st.insert_speaking_session(&session)
+                        .map_err(|e| e.to_string())?;
+                    Ok(session)
+                })
+                .await;
 
             match persist {
                 Ok(Ok(session)) => {
@@ -3550,90 +3896,87 @@ impl AppState {
         let waker = self.waker.clone();
 
         self.runtime.spawn(async move {
-            let res =
-                tokio::task::spawn_blocking(move || -> Result<(usize, bool), String> {
-                    let st = storage.lock().map_err(|e| e.to_string())?;
-                    let now_ms = now_utc_ms();
-                    for issue in &issues {
-                        let (source, error_tag) =
-                            crate::state_mistakes::classify_speaking_issue_source(
-                                &issue.error_type,
-                            );
-                        let mistake = crate::state_mistakes::new_mistake(
-                            issue.original.clone(),
-                            issue.corrected.clone(),
-                            Some(issue.error_type.clone()),
-                            source,
-                            material_id,
-                            Some(error_tag.to_owned()),
-                            None,
-                            None,
-                            now_ms,
-                        );
-                        st.record_or_bump_mistake(&mistake)
-                            .map_err(|e| e.to_string())?;
-                    }
-                    let mut card_created = false;
-                    if create_card {
-                        let item_id = match selected_item_id {
-                            Some(id) => id,
-                            None => {
-                                let text = if target_text.trim().is_empty() {
-                                    issues[0].corrected.clone()
-                                } else {
-                                    target_text.clone()
-                                };
-                                if let Some(existing) = st
-                                    .find_item_by_text(ItemKind::SpeakingPrompt, &text)
-                                    .map_err(|e| e.to_string())?
-                                {
-                                    existing.id
-                                } else {
-                                    let item = Item {
-                                        id: Uuid::new_v4(),
-                                        kind: ItemKind::SpeakingPrompt,
-                                        text,
-                                        translation: None,
-                                        note: None,
-                                        source_material_id: material_id,
-                                        source_segment_id: None,
-                                        tags: Some("speaking".to_owned()),
-                                        created_at: now_ms,
-                                    };
-                                    st.insert_item(&item).map_err(|e| e.to_string())?;
-                                    item.id
-                                }
-                            }
-                        };
-                        let summary = issues
-                            .iter()
-                            .map(|i| format!("{} → {}", i.original, i.corrected))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let card = Card {
-                            id: Uuid::new_v4(),
-                            item_id,
-                            card_type: CardType::Speaking,
-                            front: if target_text.trim().is_empty() {
-                                issues[0].original.clone()
+            let res = tokio::task::spawn_blocking(move || -> Result<(usize, bool), String> {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                let now_ms = now_utc_ms();
+                for issue in &issues {
+                    let (source, error_tag) =
+                        crate::state_mistakes::classify_speaking_issue_source(&issue.error_type);
+                    let mistake = crate::state_mistakes::new_mistake(
+                        issue.original.clone(),
+                        issue.corrected.clone(),
+                        Some(issue.error_type.clone()),
+                        source,
+                        material_id,
+                        Some(error_tag.to_owned()),
+                        None,
+                        None,
+                        now_ms,
+                    );
+                    st.record_or_bump_mistake(&mistake)
+                        .map_err(|e| e.to_string())?;
+                }
+                let mut card_created = false;
+                if create_card {
+                    let item_id = match selected_item_id {
+                        Some(id) => id,
+                        None => {
+                            let text = if target_text.trim().is_empty() {
+                                issues[0].corrected.clone()
                             } else {
-                                target_text
-                            },
-                            back: summary,
-                            due: now_ms,
-                            stability: 0.0,
-                            difficulty: 0.0,
-                            reps: 0,
-                            lapses: 0,
-                            last_review: None,
-                            created_at: now_ms,
-                        };
-                        st.insert_card(&card).map_err(|e| e.to_string())?;
-                        card_created = true;
-                    }
-                    Ok((issues.len(), card_created))
-                })
-                .await;
+                                target_text.clone()
+                            };
+                            if let Some(existing) = st
+                                .find_item_by_text(ItemKind::SpeakingPrompt, &text)
+                                .map_err(|e| e.to_string())?
+                            {
+                                existing.id
+                            } else {
+                                let item = Item {
+                                    id: Uuid::new_v4(),
+                                    kind: ItemKind::SpeakingPrompt,
+                                    text,
+                                    translation: None,
+                                    note: None,
+                                    source_material_id: material_id,
+                                    source_segment_id: None,
+                                    tags: Some("speaking".to_owned()),
+                                    created_at: now_ms,
+                                };
+                                st.insert_item(&item).map_err(|e| e.to_string())?;
+                                item.id
+                            }
+                        }
+                    };
+                    let summary = issues
+                        .iter()
+                        .map(|i| format!("{} → {}", i.original, i.corrected))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let card = Card {
+                        id: Uuid::new_v4(),
+                        item_id,
+                        card_type: CardType::Speaking,
+                        front: if target_text.trim().is_empty() {
+                            issues[0].original.clone()
+                        } else {
+                            target_text
+                        },
+                        back: summary,
+                        due: now_ms,
+                        stability: 0.0,
+                        difficulty: 0.0,
+                        reps: 0,
+                        lapses: 0,
+                        last_review: None,
+                        created_at: now_ms,
+                    };
+                    st.insert_card(&card).map_err(|e| e.to_string())?;
+                    card_created = true;
+                }
+                Ok((issues.len(), card_created))
+            })
+            .await;
 
             match res {
                 Ok(Ok((mistake_count, card_created))) => {
@@ -3729,7 +4072,11 @@ impl AppState {
                 .hybrid_audio
                 .lock()
                 .map_err(|e| e.to_string())
-                .and_then(|mut h| h.audio_mut().start_recording(&out).map_err(|e| e.to_string()));
+                .and_then(|mut h| {
+                    h.audio_mut()
+                        .start_recording(&out)
+                        .map_err(|e| e.to_string())
+                });
             match res {
                 Ok(()) => {
                     self.review_is_recording = true;
@@ -3789,7 +4136,8 @@ impl AppState {
             let res = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
                 let json = {
                     let st = storage.lock().map_err(|e| e.to_string())?;
-                    st.export_all_json(now_utc_ms()).map_err(|e| e.to_string())?
+                    st.export_all_json(now_utc_ms())
+                        .map_err(|e| e.to_string())?
                 };
                 if let Some(parent) = out_path.parent()
                     && !parent.as_os_str().is_empty()
@@ -3824,6 +4172,12 @@ impl AppState {
                 w();
             }
         });
+    }
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

@@ -111,10 +111,7 @@ fn is_safe_mp3_name(name: &str) -> bool {
         return false;
     }
     let stem = name.trim_end_matches(".mp3");
-    !stem.is_empty()
-        && stem
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    !stem.is_empty() && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn extract_manifest_marker(manifest_json: &str) -> Option<String> {

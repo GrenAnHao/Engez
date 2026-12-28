@@ -19,7 +19,12 @@ fn builds_shell_for_every_route_and_inline_panel_state() {
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
     let theme = state.theme();
-    let ui = UiCtx::new(theme, state.locale.clone(), state.store.clone(), Rc::clone(&state.host));
+    let ui = UiCtx::new(
+        theme,
+        state.locale.clone(),
+        state.store.clone(),
+        Rc::clone(&state.host),
+    );
 
     for route in [
         NavRoute::Onboarding,
@@ -43,7 +48,11 @@ fn builds_shell_for_every_route_and_inline_panel_state() {
     }
 
     state.route = NavRoute::Library;
-    for tab in [LibraryTab::WordStates, LibraryTab::SavedItems, LibraryTab::Mistakes] {
+    for tab in [
+        LibraryTab::WordStates,
+        LibraryTab::SavedItems,
+        LibraryTab::Mistakes,
+    ] {
         state.library_tab = tab;
         let _ = build_shell(&state, &ui);
     }
@@ -66,13 +75,19 @@ fn builds_views_with_long_dynamic_copy_and_popover_phrases() {
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
     let theme = state.theme();
-    let ui = UiCtx::new(theme, state.locale.clone(), state.store.clone(), Rc::clone(&state.host));
+    let ui = UiCtx::new(
+        theme,
+        state.locale.clone(),
+        state.store.clone(),
+        Rc::clone(&state.host),
+    );
 
     let long_summary = "本课模拟跨时区团队在周会与差旅安排中的高频英语沟通：如何确认会议时间与日程变更、礼貌提出改期请求、说明航班延误后的衔接方案，以及在地铁换乘和酒店入住时清楚表达需求。重点复习 please 的拼写、No, thank you. 的标点与常见礼貌回应方式，并在真实情景中练习自然停顿、语调变化与完整句型表达。";
     let unit = CurriculumUnit {
         id: "ai-long-unit".to_owned(),
         slug: "ai-long-unit".to_owned(),
-        title: "Weekly Product Review & Travel Schedule Coordination in Real Everyday Work (A1)".to_owned(),
+        title: "Weekly Product Review & Travel Schedule Coordination in Real Everyday Work (A1)"
+            .to_owned(),
         cefr: CefrLevel::A1,
         goal_tag: "daily".to_owned(),
         ord: 1,
@@ -113,12 +128,19 @@ fn builds_views_with_long_dynamic_copy_and_popover_phrases() {
         lemma: "station".to_owned(),
         phonetic: Some("/ˈsteɪʃn/".to_owned()),
         pos: Some("n.".to_owned()),
-        zh_meaning: "车站；地铁站；电台；岗位；驻地；在某处安置或驻扎（含非常长的补充释义用于验证换行）".to_owned(),
+        zh_meaning:
+            "车站；地铁站；电台；岗位；驻地；在某处安置或驻扎（含非常长的补充释义用于验证换行）"
+                .to_owned(),
         en_brief: Some("a regular stopping place on a public transportation route".to_owned()),
         cefr: Some(CefrLevel::A1),
         freq_rank: Some(42),
-        example_en: Some("Walk straight ahead and the nearest subway station is right around the corner.".to_owned()),
+        example_en: Some(
+            "Walk straight ahead and the nearest subway station is right around the corner."
+                .to_owned(),
+        ),
         example_zh: Some("一直往前走，最近的地铁站就在拐角处。".to_owned()),
+        tag: None,
+        exchange: None,
     });
     state.reader_lookup_popover = Some(WordLookupState {
         surface: "station".to_owned(),
@@ -133,12 +155,36 @@ fn builds_views_with_long_dynamic_copy_and_popover_phrases() {
 
     for (route, lib_tab, growth_tab) in [
         (NavRoute::Learn, LibraryTab::WordStates, GrowthTab::Overview),
-        (NavRoute::Practice(PracticeTab::GradedReader), LibraryTab::WordStates, GrowthTab::Overview),
-        (NavRoute::GuidedSession, LibraryTab::WordStates, GrowthTab::Overview),
-        (NavRoute::Library, LibraryTab::WordStates, GrowthTab::Overview),
-        (NavRoute::Practice(PracticeTab::Wordbook), LibraryTab::WordStates, GrowthTab::Overview),
-        (NavRoute::GrowthSettings, LibraryTab::WordStates, GrowthTab::Settings),
-        (NavRoute::Practice(PracticeTab::Speaking), LibraryTab::WordStates, GrowthTab::Overview),
+        (
+            NavRoute::Practice(PracticeTab::GradedReader),
+            LibraryTab::WordStates,
+            GrowthTab::Overview,
+        ),
+        (
+            NavRoute::GuidedSession,
+            LibraryTab::WordStates,
+            GrowthTab::Overview,
+        ),
+        (
+            NavRoute::Library,
+            LibraryTab::WordStates,
+            GrowthTab::Overview,
+        ),
+        (
+            NavRoute::Practice(PracticeTab::Wordbook),
+            LibraryTab::WordStates,
+            GrowthTab::Overview,
+        ),
+        (
+            NavRoute::GrowthSettings,
+            LibraryTab::WordStates,
+            GrowthTab::Settings,
+        ),
+        (
+            NavRoute::Practice(PracticeTab::Speaking),
+            LibraryTab::WordStates,
+            GrowthTab::Overview,
+        ),
     ] {
         state.route = route;
         state.library_tab = lib_tab;
@@ -176,13 +222,25 @@ fn root_view_uses_rune_native_titlebar_insets_drag_and_focus() {
 
     assert!((find("main-titlebar").rect[3] - english_app::TITLEBAR_H).abs() < 0.5);
     assert!((find("main-titlebar/chrome-trailing-inset").rect[2] - 138.0).abs() < 0.5);
-    assert!(!els.iter().any(|e| !e.exiting && e.key.as_deref() == Some("main-titlebar/minimize")));
-    assert!(!els.iter().any(|e| !e.exiting && e.key.as_deref() == Some("main-titlebar/maximize")));
-    assert!(!els.iter().any(|e| !e.exiting && e.key.as_deref() == Some("main-titlebar/close")));
+    assert!(
+        !els.iter()
+            .any(|e| !e.exiting && e.key.as_deref() == Some("main-titlebar/minimize"))
+    );
+    assert!(
+        !els.iter()
+            .any(|e| !e.exiting && e.key.as_deref() == Some("main-titlebar/maximize"))
+    );
+    assert!(
+        !els.iter()
+            .any(|e| !e.exiting && e.key.as_deref() == Some("main-titlebar/close"))
+    );
     assert_eq!(find("main-window").border_color, None);
 
     let spacer_r = find("main-titlebar/drag-spacer").rect;
-    let (sx, sy) = (spacer_r[0] + spacer_r[2] * 0.5, spacer_r[1] + spacer_r[3] * 0.5);
+    let (sx, sy) = (
+        spacer_r[0] + spacer_r[2] * 0.5,
+        spacer_r[1] + spacer_r[3] * 0.5,
+    );
 
     rt.pointer_down(sx, sy);
     let drag_act = rt.take_titlebar_action().or_else(|| {
@@ -198,7 +256,10 @@ fn root_view_uses_rune_native_titlebar_insets_drag_and_focus() {
     rt.pointer_up(sx, sy);
     rt.frame(0.05);
     rt.pointer_down(sx, sy);
-    assert_eq!(rt.take_titlebar_action(), Some(rune::TitlebarAction::DoubleClick));
+    assert_eq!(
+        rt.take_titlebar_action(),
+        Some(rune::TitlebarAction::DoubleClick)
+    );
     rt.pointer_up(sx, sy);
 
     let active_bg = find("main-titlebar").fill;

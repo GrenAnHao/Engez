@@ -103,11 +103,13 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     .build(ui),
             )
             .child(
-                Button::new(if gs.session.current_step_idx + 2 == gs.session.steps.len() {
-                    "完成并查看总结"
-                } else {
-                    "下一步"
-                })
+                Button::new(
+                    if gs.session.current_step_idx + 2 == gs.session.steps.len() {
+                        "完成并查看总结"
+                    } else {
+                        "下一步"
+                    },
+                )
                 .key("guided-next-btn")
                 .primary()
                 .size(ComponentSize::Large)
@@ -158,7 +160,13 @@ fn render_warmup(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
 
 fn render_listen_read(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let all_lines: Vec<String> = gs.unit.payload.lines.iter().map(|l| l.text.clone()).collect();
+    let all_lines: Vec<String> = gs
+        .unit
+        .payload
+        .lines
+        .iter()
+        .map(|l| l.text.clone())
+        .collect();
     let lines_view = gs.unit.payload.lines.iter().enumerate().map(|(idx, line)| {
         render_clickable_line(
             s,
@@ -200,16 +208,19 @@ fn render_listen_read(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                                 .build(ui),
                         )
                         .child(
-                            text(format!("语速 {:.2}×", s.listening_rate))
+                            text(format!("材料语速 {:.2}×", s.listening_material_rate))
                                 .font(theme.font_sm())
                                 .color(theme.color_text_secondary),
                         )
                         .child(
-                            Slider::new("guided-rate-slider", s.listening_rate)
+                            Slider::new("guided-rate-slider", s.listening_material_rate)
                                 .range(0.5, 1.5)
                                 .step(0.05)
                                 .width(120.0)
-                                .on_change::<AppState>(|st, v, _| st.set_listening_rate(v))
+                                .on_change::<AppState>(|st, v, _| st.set_listening_material_rate(v))
+                                .on_change_complete::<AppState>(|st, v, _| {
+                                    st.commit_listening_material_rate_preference(v)
+                                })
                                 .build(ui),
                         ),
                 )
@@ -230,9 +241,11 @@ fn render_listen_read(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                 ),
         )
         .child(
-            Paragraph::new("提示：点击任意英文单词可离线查词并加入复习（蓝色=陌生 · 琥珀色=学习中）。")
-                .secondary()
-                .build(ui),
+            Paragraph::new(
+                "提示：点击任意英文单词可离线查词并加入复习（蓝色=陌生 · 琥珀色=学习中）。",
+            )
+            .secondary()
+            .build(ui),
         )
         .children(right_panel::render_ai_explain_card(s, ui))
         .children(lines_view)
@@ -308,9 +321,11 @@ fn render_vocab(gs: &GuidedSessionState, ui: &UiCtx) -> El {
                                 ),
                         )
                         .child(Paragraph::new(&kv.meaning).secondary().build(ui))
-                        .children(kv.note.as_deref().map(|n| {
-                            Paragraph::new(n).secondary().build(ui)
-                        }))
+                        .children(
+                            kv.note
+                                .as_deref()
+                                .map(|n| Paragraph::new(n).secondary().build(ui)),
+                        )
                         .child(
                             row()
                                 .gap(8.0)
@@ -386,7 +401,10 @@ fn render_drill(gs: &GuidedSessionState, ui: &UiCtx) -> El {
     let active_indices = gs.active_drill_indices();
     let total = active_indices.len();
     if total == 0 {
-        return Empty::new().simple(true).description("本单元暂无练习题").build(ui);
+        return Empty::new()
+            .simple(true)
+            .description("本单元暂无练习题")
+            .build(ui);
     }
     let idx = gs.exercise_idx.min(total - 1);
     let ex = &gs.unit.payload.exercises[active_indices[idx]];
@@ -394,26 +412,30 @@ fn render_drill(gs: &GuidedSessionState, ui: &UiCtx) -> El {
     let ex_id = ex.id.clone();
 
     let answer_ui = match ex.kind {
-        ExerciseKind::MultipleChoice => col()
-            .w_full()
-            .gap(10.0)
-            .children(ex.options.iter().enumerate().map(|(oi, opt)| {
-                let id_c = ex_id.clone();
-                let ans_c = opt.clone();
-                let is_picked = result.is_some_and(|r| r.user_answer == *opt);
-                let mut btn = Button::new(opt)
-                    .key(format!("guided-ex-{ex_id}-opt-{oi}"))
-                    .size(ComponentSize::Large)
-                    .block(true)
-                    .on_press(move |st: &mut AppState| st.guided_check_exercise(&id_c, ans_c.clone()));
-                if is_picked {
-                    btn = btn.primary();
-                }
-                btn.build(ui)
-            })),
+        ExerciseKind::MultipleChoice => {
+            col()
+                .w_full()
+                .gap(10.0)
+                .children(ex.options.iter().enumerate().map(|(oi, opt)| {
+                    let id_c = ex_id.clone();
+                    let ans_c = opt.clone();
+                    let is_picked = result.is_some_and(|r| r.user_answer == *opt);
+                    let mut btn = Button::new(opt)
+                        .key(format!("guided-ex-{ex_id}-opt-{oi}"))
+                        .size(ComponentSize::Large)
+                        .block(true)
+                        .on_press(move |st: &mut AppState| {
+                            st.guided_check_exercise(&id_c, ans_c.clone())
+                        });
+                    if is_picked {
+                        btn = btn.primary();
+                    }
+                    btn.build(ui)
+                }))
+        }
         ExerciseKind::Cloze | ExerciseKind::WordOrder | ExerciseKind::Dictation => {
-            let tiles_bank = (ex.kind == ExerciseKind::WordOrder && !ex.options.is_empty()).then(
-                || {
+            let tiles_bank =
+                (ex.kind == ExerciseKind::WordOrder && !ex.options.is_empty()).then(|| {
                     let tiles = shuffled_exercise_options(ex);
                     let picked_empty = gs.exercise_word_order_picked.is_empty();
                     let tile_buttons = tiles.into_iter().enumerate().map(|(ti, word)| {
@@ -438,9 +460,11 @@ fn render_drill(gs: &GuidedSessionState, ui: &UiCtx) -> El {
                                 .gap(12.0)
                                 .child(
                                     el().grow(1.0).min_w(0.0).child(
-                                        Paragraph::new("点击词块按顺序组句，也可直接在下方输入框编辑")
-                                            .secondary()
-                                            .build(ui),
+                                        Paragraph::new(
+                                            "点击词块按顺序组句，也可直接在下方输入框编辑",
+                                        )
+                                        .secondary()
+                                        .build(ui),
                                     ),
                                 )
                                 .child(
@@ -476,37 +500,41 @@ fn render_drill(gs: &GuidedSessionState, ui: &UiCtx) -> El {
                                 .children(tile_buttons)
                                 .build(ui),
                         )
-                },
-            );
-
-            let cloze_chips = (ex.kind == ExerciseKind::Cloze && !ex.options.is_empty()).then(|| {
-                let chips = shuffled_exercise_options(ex);
-                let chip_buttons = chips.into_iter().enumerate().map(|(ci, opt)| {
-                    let id_c = ex_id.clone();
-                    let opt_c = opt.clone();
-                    let is_picked = result.is_some_and(|r| r.user_answer == opt);
-                    let mut btn = Button::new(opt)
-                        .key(format!("guided-ex-{ex_id}-cloze-{ci}"))
-                        .on_press(move |st: &mut AppState| {
-                            st.guided_drill_select_cloze_option(&id_c, opt_c.clone());
-                        });
-                    if is_picked {
-                        btn = btn.primary();
-                    }
-                    btn.build(ui)
                 });
-                col()
-                    .w_full()
-                    .gap(8.0)
-                    .child(Text::new("点击词卡快速填入，或直接输入").secondary().build(ui))
-                    .child(
-                        Flex::new()
-                            .wrap(true)
-                            .gap(FlexGap::Px(8.0))
-                            .children(chip_buttons)
-                            .build(ui),
-                    )
-            });
+
+            let cloze_chips =
+                (ex.kind == ExerciseKind::Cloze && !ex.options.is_empty()).then(|| {
+                    let chips = shuffled_exercise_options(ex);
+                    let chip_buttons = chips.into_iter().enumerate().map(|(ci, opt)| {
+                        let id_c = ex_id.clone();
+                        let opt_c = opt.clone();
+                        let is_picked = result.is_some_and(|r| r.user_answer == opt);
+                        let mut btn = Button::new(opt)
+                            .key(format!("guided-ex-{ex_id}-cloze-{ci}"))
+                            .on_press(move |st: &mut AppState| {
+                                st.guided_drill_select_cloze_option(&id_c, opt_c.clone());
+                            });
+                        if is_picked {
+                            btn = btn.primary();
+                        }
+                        btn.build(ui)
+                    });
+                    col()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            Text::new("点击词卡快速填入，或直接输入")
+                                .secondary()
+                                .build(ui),
+                        )
+                        .child(
+                            Flex::new()
+                                .wrap(true)
+                                .gap(FlexGap::Px(8.0))
+                                .children(chip_buttons)
+                                .build(ui),
+                        )
+                });
 
             let live_error_ranges = if result.is_some_and(|r| !r.passed)
                 && !gs.exercise_input_edit.text.trim().is_empty()
@@ -682,7 +710,10 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
         .get(gs.speaking_idx)
         .or_else(|| gs.unit.payload.speaking_prompts.first())
     else {
-        return Empty::new().simple(true).description("本单元暂无口语提示").build(ui);
+        return Empty::new()
+            .simple(true)
+            .description("本单元暂无口语提示")
+            .build(ui);
     };
 
     let hint_kind = english_core::StageProfile::for_level(gs.unit.cefr).speaking_hint;
@@ -691,10 +722,12 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
             .alert_type(AlertType::Info)
             .show_icon(true)
             .build(ui),
-        SpeakingHintLevel::KeyPhrases => Alert::new(format!("关键词提示：{}", sp.keywords_a2.join(" · ")))
-            .alert_type(AlertType::Info)
-            .show_icon(true)
-            .build(ui),
+        SpeakingHintLevel::KeyPhrases => {
+            Alert::new(format!("关键词提示：{}", sp.keywords_a2.join(" · ")))
+                .alert_type(AlertType::Info)
+                .show_icon(true)
+                .build(ui)
+        }
         SpeakingHintLevel::OnDemandHint => Alert::new(format!("表达思路：{}", sp.hint_b1))
             .alert_type(AlertType::Info)
             .show_icon(true)
@@ -780,39 +813,36 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                         .on_press(move |st: &mut AppState| st.speak_english(&prompt_en))
                         .build(ui),
                 )
-                .child(
-                    {
-                        let mut rec_btn = Button::new(if s.speaking_is_recording {
-                            "停止录音"
-                        } else {
-                            "录音作答"
-                        })
-                        .key("guided-speak-rec")
-                        .danger(s.speaking_is_recording)
-                        .icon(&icons::AUDIO)
-                        .on_press(|st: &mut AppState| st.guided_speaking_toggle_recording());
-                        if !s.speaking_is_recording {
-                            rec_btn = rec_btn.primary();
-                        }
-                        rec_btn.build(ui)
-                    },
-                )
+                .child({
+                    let mut rec_btn = Button::new(if s.speaking_is_recording {
+                        "停止录音"
+                    } else {
+                        "录音作答"
+                    })
+                    .key("guided-speak-rec")
+                    .danger(s.speaking_is_recording)
+                    .icon(&icons::AUDIO)
+                    .on_press(|st: &mut AppState| st.guided_speaking_toggle_recording());
+                    if !s.speaking_is_recording {
+                        rec_btn = rec_btn.primary();
+                    }
+                    rec_btn.build(ui)
+                })
                 .children(gs.speaking_last_audio_path.clone().map(|p| {
                     Button::new("回放录音")
                         .key("guided-speak-replay")
                         .on_press(move |st: &mut AppState| {
-                            let play_res = st
-                                .hybrid_audio
-                                .lock()
-                                .map_err(|e| e.to_string())
-                                .and_then(|mut hybrid| {
-                                    hybrid
-                                        .audio_mut()
-                                        .load_audio(&p)
-                                        .map_err(|e| e.to_string())?;
-                                    hybrid.audio_mut().play();
-                                    Ok(())
-                                });
+                            let play_res =
+                                st.hybrid_audio.lock().map_err(|e| e.to_string()).and_then(
+                                    |mut hybrid| {
+                                        hybrid
+                                            .audio_mut()
+                                            .load_audio(&p)
+                                            .map_err(|e| e.to_string())?;
+                                        hybrid.audio_mut().play();
+                                        Ok(())
+                                    },
+                                );
                             match play_res {
                                 Ok(()) => {
                                     st.listening_is_playing = true;
@@ -843,7 +873,11 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                 .rows(3)
                 .placeholder("录音后自动转写（如已配置 ASR），或直接输入你的英文回答...")
                 .on_edit(|st: &mut AppState| {
-                    &mut st.guided.as_mut().expect("guided active").speaking_user_edit
+                    &mut st
+                        .guided
+                        .as_mut()
+                        .expect("guided active")
+                        .speaking_user_edit
                 })
                 .build(ui),
         )
@@ -881,10 +915,18 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
             };
             let mut tags = row().gap(6.0).center_y();
             for kw in &chk.matched_keywords {
-                tags = tags.child(Tag::new(format!("✓ {kw}")).color(TagColor::Success).build(ui));
+                tags = tags.child(
+                    Tag::new(format!("✓ {kw}"))
+                        .color(TagColor::Success)
+                        .build(ui),
+                );
             }
             for kw in &chk.missing_keywords {
-                tags = tags.child(Tag::new(format!("待补: {kw}")).color(TagColor::Warning).build(ui));
+                tags = tags.child(
+                    Tag::new(format!("待补: {kw}"))
+                        .color(TagColor::Warning)
+                        .build(ui),
+                );
             }
             col()
                 .w_full()

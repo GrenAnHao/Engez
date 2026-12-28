@@ -211,7 +211,9 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             Some(
                 Button::new("前往听力导入")
                     .key("today-go-listening")
-                    .on_press(|st: &mut AppState| st.open_practice(crate::state::PracticeTab::Listening))
+                    .on_press(|st: &mut AppState| {
+                        st.open_practice(crate::state::PracticeTab::Listening)
+                    })
                     .build(ui),
             ),
         )
@@ -260,15 +262,11 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                     .min_w(0.0)
                                     .gap(6.0)
                                     .child(
-                                        row()
-                                            .gap(8.0)
-                                            .center_y()
-                                            .child(time_pill)
-                                            .child(
-                                                text(mat_title)
-                                                    .font(theme.font_sm())
-                                                    .color(theme.color_text_tertiary),
-                                            ),
+                                        row().gap(8.0).center_y().child(time_pill).child(
+                                            text(mat_title)
+                                                .font(theme.font_sm())
+                                                .color(theme.color_text_tertiary),
+                                        ),
                                     )
                                     .child(
                                         text(&seg.text)
@@ -286,8 +284,8 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                     })
                                     .build(ui),
                             );
-                        let sep = (idx + 1 < len)
-                            .then(|| el().w_full().h(1.0).fill(theme.color_split));
+                        let sep =
+                            (idx + 1 < len).then(|| el().w_full().h(1.0).fill(theme.color_split));
                         std::iter::once(item_el).chain(sep)
                     }),
             )
@@ -300,7 +298,9 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             Some(
                 Button::new("前往口语")
                     .key("today-go-speaking")
-                    .on_press(|st: &mut AppState| st.open_practice(crate::state::PracticeTab::Speaking))
+                    .on_press(|st: &mut AppState| {
+                        st.open_practice(crate::state::PracticeTab::Speaking)
+                    })
                     .build(ui),
             ),
         )
@@ -326,15 +326,12 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                             .center_y()
                             .gap(12.0)
                             .child(
-                                col()
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .child(
-                                        text(&item.text)
-                                            .font(theme.font_base())
-                                            .color(theme.color_text)
-                                            .wrap(),
-                                    ),
+                                col().grow(1.0).min_w(0.0).child(
+                                    text(&item.text)
+                                        .font(theme.font_base())
+                                        .color(theme.color_text)
+                                        .wrap(),
+                                ),
                             )
                             .child(
                                 Button::new("去跟读")
@@ -345,8 +342,8 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                     })
                                     .build(ui),
                             );
-                        let sep = (idx + 1 < len)
-                            .then(|| el().w_full().h(1.0).fill(theme.color_split));
+                        let sep =
+                            (idx + 1 < len).then(|| el().w_full().h(1.0).fill(theme.color_split));
                         std::iter::once(item_el).chain(sep)
                     }),
             )

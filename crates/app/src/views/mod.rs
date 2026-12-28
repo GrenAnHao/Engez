@@ -45,13 +45,8 @@ pub fn root_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let theme = s.theme().with_viewport(win_w);
     configure_cx(cx, &theme);
 
-    let ui_ctx = UiCtx::new(
-        theme,
-        s.locale.clone(),
-        s.store.clone(),
-        Rc::clone(&s.host),
-    )
-    .with_rune_window_titlebar_height(cx, TITLEBAR_H);
+    let ui_ctx = UiCtx::new(theme, s.locale.clone(), s.store.clone(), Rc::clone(&s.host))
+        .with_rune_window_titlebar_height(cx, TITLEBAR_H);
     let ui = &ui_ctx;
 
     s.messages
@@ -68,11 +63,7 @@ pub fn build_shell(s: &AppState, ui: &UiCtx) -> El {
     build_shell_with_width(s, ui, 1360.0)
 }
 
-pub fn build_shell_with_width(
-    s: &AppState,
-    ui: &UiCtx,
-    window_width: f32,
-) -> El {
+pub fn build_shell_with_width(s: &AppState, ui: &UiCtx, window_width: f32) -> El {
     let theme = ui.theme();
     let canvas_bg = hex(0xF6F7FA);
     let distraction_free = matches!(s.route, NavRoute::Onboarding | NavRoute::GuidedSession);
@@ -333,15 +324,11 @@ pub fn build_shell_with_width(
                 .build(ui),
         );
 
-    let brand = row()
-        .gap(8.0)
-        .center_y()
-        .child(brand_badge)
-        .child(
-            text("English Studio")
-                .font(TextStyle::new(14.0, 600.0).lh(20.0))
-                .color(theme.color_text),
-        );
+    let brand = row().gap(8.0).center_y().child(brand_badge).child(
+        text("English Studio")
+            .font(TextStyle::new(14.0, 600.0).lh(20.0))
+            .color(theme.color_text),
+    );
 
     let mut title_bar = TitleBar::new("main-titlebar")
         .title(brand)
@@ -352,7 +339,12 @@ pub fn build_shell_with_width(
                 .key("titlebar-loading-indicator")
                 .gap(6.0)
                 .center_y()
-                .child(Spin::new().size(ComponentSize::Small).spinning(true).build(ui))
+                .child(
+                    Spin::new()
+                        .size(ComponentSize::Small)
+                        .spinning(true)
+                        .build(ui),
+                )
                 .child(
                     text(hint)
                         .font(theme.font_sm())

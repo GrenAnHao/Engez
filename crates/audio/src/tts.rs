@@ -144,11 +144,7 @@ impl TtsEngine {
         self.speak_with_line(text, None)
     }
 
-    pub fn speak_with_line(
-        &mut self,
-        text: &str,
-        line_idx: Option<usize>,
-    ) -> Result<UtteranceId> {
+    pub fn speak_with_line(&mut self, text: &str, line_idx: Option<usize>) -> Result<UtteranceId> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err(AudioError::SpeechFailed("empty utterance text".to_owned()));

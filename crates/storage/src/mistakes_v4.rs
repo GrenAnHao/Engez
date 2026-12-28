@@ -2,12 +2,14 @@ use std::str::FromStr;
 
 use english_core::{
     Mistake, RemediationDrillKind, ShadowingAttempt, ShadowingSourceKind,
-    apply_remediation_transition, mistake_dedup_key,
+    apply_remediation_transition_with_date, mistake_dedup_key,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-use crate::{ImportBackupReport, Result, Storage, StorageError, parse_mistake, parse_uuid, map_mistake_raw};
+use crate::{
+    ImportBackupReport, Result, Storage, StorageError, map_mistake_raw, parse_mistake, parse_uuid,
+};
 
 impl Storage {
     /// Inserts a mistake or merges into an existing unresolved mistake sharing the same
@@ -19,11 +21,7 @@ impl Storage {
         } else {
             m.created_at
         };
-        let target_key = mistake_dedup_key(
-            m.source,
-            &m.corrected,
-            m.phoneme_pair_key.as_deref(),
-        );
+        let target_key = mistake_dedup_key(m.source, &m.corrected, m.phoneme_pair_key.as_deref());
 
         let unresolved = self.unresolved_mistakes()?;
         if let Some(mut existing) = unresolved.into_iter().find(|ex| {
@@ -129,11 +127,34 @@ impl Storage {
         drill_kind: RemediationDrillKind,
         now_ms: i64,
     ) -> Result<(Mistake, bool)> {
-        let existing = self.get_mistake(id)?.ok_or_else(|| StorageError::NotFound {
-            entity: "mistake",
-            id: id.to_string(),
-        })?;
-        let (updated, incremented) = apply_remediation_transition(&existing, passed, drill_kind, now_ms);
+        self.record_mistake_remediation_with_boundary(
+            id,
+            passed,
+            drill_kind,
+            now_ms,
+            english_core::DayBoundary::UTC,
+        )
+    }
+
+    /// Boundary-aware variant: uses local study-day date from `boundary` for `last_practiced_day`.
+    pub fn record_mistake_remediation_with_boundary(
+        &self,
+        id: Uuid,
+        passed: bool,
+        drill_kind: RemediationDrillKind,
+        now_ms: i64,
+        boundary: english_core::DayBoundary,
+    ) -> Result<(Mistake, bool)> {
+        let existing = self
+            .get_mistake(id)?
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "mistake",
+                id: id.to_string(),
+            })?;
+        let today_date = boundary.date_or_epoch_from_ms(now_ms);
+        let (updated, incremented) = apply_remediation_transition_with_date(
+            &existing, passed, drill_kind, now_ms, today_date,
+        );
         self.conn.execute(
             "UPDATE mistakes
              SET resolved = ?2, occurrence_count = ?3, correct_streak = ?4,
@@ -164,10 +185,10 @@ impl Storage {
                 a.id.to_string(),
                 a.source_kind.as_str(),
                 a.target_text,
-                a.ref_audio_path,
+                a.ref_audio_path.as_deref().map(|p| self.to_stored_audio(p)),
                 a.ref_start_ms,
                 a.ref_end_ms,
-                a.user_audio_path,
+                self.to_stored_audio(&a.user_audio_path),
                 a.contour_score,
                 a.duration_ratio.map(f64::from),
                 a.voiced_ratio.map(f64::from),
@@ -190,7 +211,10 @@ impl Storage {
         let rows = stmt
             .query_map(params![lim], |row| Ok(map_shadowing_raw(row)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.into_iter().map(parse_shadowing).collect()
+        rows.into_iter()
+            .map(parse_shadowing)
+            .map(|r| r.map(|a| self.display_shadowing(a)))
+            .collect()
     }
 
     pub fn list_all_shadowing_attempts(&self) -> Result<Vec<ShadowingAttempt>> {
@@ -203,7 +227,10 @@ impl Storage {
         let rows = stmt
             .query_map([], |row| Ok(map_shadowing_raw(row)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.into_iter().map(parse_shadowing).collect()
+        rows.into_iter()
+            .map(parse_shadowing)
+            .map(|r| r.map(|a| self.display_shadowing(a)))
+            .collect()
     }
 
     pub fn delete_shadowing_attempt(&self, id: Uuid) -> Result<()> {
@@ -256,13 +283,12 @@ fn map_shadowing_raw(row: &rusqlite::Row<'_>) -> ShadowingRaw {
 }
 
 fn parse_shadowing(r: ShadowingRaw) -> Result<ShadowingAttempt> {
-    let missed_words: Vec<String> = r
-        .11
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(serde_json::from_str)
-        .transpose()?
-        .unwrap_or_default();
+    let missed_words: Vec<String> =
+        r.11.as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
     Ok(ShadowingAttempt {
         id: parse_uuid("shadowing_attempts.id", &r.0)?,
         source_kind: ShadowingSourceKind::from_str(&r.1)?,
@@ -295,6 +321,7 @@ pub(crate) fn query_all_shadowing_attempts(conn: &Connection) -> Result<Vec<Shad
 
 pub(crate) fn upsert_shadowing_backup_rows(
     conn: &Connection,
+    user_dir: &std::path::Path,
     attempts: &[ShadowingAttempt],
     report: &mut ImportBackupReport,
 ) -> Result<()> {
@@ -307,7 +334,7 @@ pub(crate) fn upsert_shadowing_backup_rows(
          ON CONFLICT(id) DO UPDATE SET
             source_kind = excluded.source_kind,
             target_text = excluded.target_text,
-            ref_audio_path = excluded.ref_audio_path,
+            ref_audio_path = COALESCE(excluded.ref_audio_path, shadowing_attempts.ref_audio_path),
             ref_start_ms = excluded.ref_start_ms,
             ref_end_ms = excluded.ref_end_ms,
             user_audio_path = excluded.user_audio_path,
@@ -317,16 +344,26 @@ pub(crate) fn upsert_shadowing_backup_rows(
             transcript = excluded.transcript,
             missed_words_json = excluded.missed_words_json",
     )?;
+    let mut existing_user =
+        conn.prepare("SELECT user_audio_path FROM shadowing_attempts WHERE id = ?1")?;
     for a in attempts {
+        let local_user: Option<String> = existing_user
+            .query_row(params![a.id.to_string()], |r| r.get(0))
+            .optional()?;
+        let cand_user = crate::backup::normalize_incoming_opt(user_dir, Some(&a.user_audio_path));
+        let merged_user =
+            crate::backup::merge_audio_path(user_dir, local_user.as_deref(), cand_user.as_deref())
+                .unwrap_or_default();
+        let cand_ref = crate::backup::normalize_incoming_opt(user_dir, a.ref_audio_path.as_deref());
         let missed_json = serde_json::to_string(&a.missed_words)?;
         stmt.execute(params![
             a.id.to_string(),
             a.source_kind.as_str(),
             a.target_text,
-            a.ref_audio_path,
+            cand_ref,
             a.ref_start_ms,
             a.ref_end_ms,
-            a.user_audio_path,
+            merged_user,
             a.contour_score,
             a.duration_ratio.map(f64::from),
             a.voiced_ratio.map(f64::from),

@@ -1,6 +1,7 @@
-/// SQLite schema version 4: preserves all v1 (7), v2 (9), and v3 (3) tables, rebuilds
-/// `mistakes` with 7 sources and attribution/remediation columns, and adds `shadowing_attempts`.
-pub const SCHEMA_VERSION: u32 = 4;
+/// SQLite schema version 5: keeps all 20 tables from v4, adds online TTS voice/model columns
+/// on `learner_profile` (default `'alloy'` / `'tts-1'`), and normalizes legacy `tts_mode = 'edge'`
+/// rows to `'local'`.
+pub const SCHEMA_VERSION: u32 = 6;
 
 pub const MIGRATION_SQL_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS materials (

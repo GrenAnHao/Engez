@@ -104,20 +104,118 @@ fn expand_single_contraction<'a>(word: &str, other_words: &[&str]) -> Option<[&'
         "they'll" => ["they", "will"],
         "it'll" => ["it", "will"],
         "let's" => ["let", "us"],
-        "i'd" => ["i", if other_words.contains(&"had") { "had" } else { "would" }],
-        "you'd" => ["you", if other_words.contains(&"had") { "had" } else { "would" }],
-        "he'd" => ["he", if other_words.contains(&"had") { "had" } else { "would" }],
-        "she'd" => ["she", if other_words.contains(&"had") { "had" } else { "would" }],
-        "we'd" => ["we", if other_words.contains(&"had") { "had" } else { "would" }],
-        "they'd" => ["they", if other_words.contains(&"had") { "had" } else { "would" }],
-        "it's" => ["it", if other_words.contains(&"has") { "has" } else { "is" }],
-        "that's" => ["that", if other_words.contains(&"has") { "has" } else { "is" }],
-        "there's" => ["there", if other_words.contains(&"has") { "has" } else { "is" }],
-        "what's" => ["what", if other_words.contains(&"has") { "has" } else { "is" }],
-        "where's" => ["where", if other_words.contains(&"has") { "has" } else { "is" }],
-        "who's" => ["who", if other_words.contains(&"has") { "has" } else { "is" }],
-        "he's" => ["he", if other_words.contains(&"has") { "has" } else { "is" }],
-        "she's" => ["she", if other_words.contains(&"has") { "has" } else { "is" }],
+        "i'd" => [
+            "i",
+            if other_words.contains(&"had") {
+                "had"
+            } else {
+                "would"
+            },
+        ],
+        "you'd" => [
+            "you",
+            if other_words.contains(&"had") {
+                "had"
+            } else {
+                "would"
+            },
+        ],
+        "he'd" => [
+            "he",
+            if other_words.contains(&"had") {
+                "had"
+            } else {
+                "would"
+            },
+        ],
+        "she'd" => [
+            "she",
+            if other_words.contains(&"had") {
+                "had"
+            } else {
+                "would"
+            },
+        ],
+        "we'd" => [
+            "we",
+            if other_words.contains(&"had") {
+                "had"
+            } else {
+                "would"
+            },
+        ],
+        "they'd" => [
+            "they",
+            if other_words.contains(&"had") {
+                "had"
+            } else {
+                "would"
+            },
+        ],
+        "it's" => [
+            "it",
+            if other_words.contains(&"has") {
+                "has"
+            } else {
+                "is"
+            },
+        ],
+        "that's" => [
+            "that",
+            if other_words.contains(&"has") {
+                "has"
+            } else {
+                "is"
+            },
+        ],
+        "there's" => [
+            "there",
+            if other_words.contains(&"has") {
+                "has"
+            } else {
+                "is"
+            },
+        ],
+        "what's" => [
+            "what",
+            if other_words.contains(&"has") {
+                "has"
+            } else {
+                "is"
+            },
+        ],
+        "where's" => [
+            "where",
+            if other_words.contains(&"has") {
+                "has"
+            } else {
+                "is"
+            },
+        ],
+        "who's" => [
+            "who",
+            if other_words.contains(&"has") {
+                "has"
+            } else {
+                "is"
+            },
+        ],
+        "he's" => [
+            "he",
+            if other_words.contains(&"has") {
+                "has"
+            } else {
+                "is"
+            },
+        ],
+        "she's" => [
+            "she",
+            if other_words.contains(&"has") {
+                "has"
+            } else {
+                "is"
+            },
+        ],
         _ => return None,
     };
     Some(pair)
@@ -278,7 +376,13 @@ mod tests {
         assert!(compare_dictation("I'd like a latte.", "I would like a latte.").passed);
         assert!(compare_dictation("Don't worry.", "Do not worry.").passed);
         assert!(compare_dictation("She's gone.", "She is gone.").passed);
-        assert!(compare_dictation("She's has? No, she's arrived.", "She has has? No, she has arrived.").passed);
+        assert!(
+            compare_dictation(
+                "She's has? No, she's arrived.",
+                "She has has? No, she has arrived."
+            )
+            .passed
+        );
 
         let actual = "I would like a cold latte.";
         let diff = compare_dictation("I'd like a hot latte.", actual);

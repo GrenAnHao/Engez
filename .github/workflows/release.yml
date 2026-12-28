@@ -12,6 +12,7 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 90
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,11 +23,63 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Verify release tag format and synchronize workspace version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ref = "${{ github.ref }}"
+          $manifestPath = (Resolve-Path "Cargo.toml").Path
+          $raw = [System.IO.File]::ReadAllText($manifestPath)
+          if ($ref.StartsWith("refs/tags/v")) {
+            $tag = "${{ github.ref_name }}"
+            if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+              throw "Release tag must match vMAJOR.MINOR.PATCH (optional -prerelease suffix), got: $tag"
+            }
+            $version = $tag.Substring(1)
+          } else {
+            $m = [regex]::Match($raw, '(?m)^version = "([^"]+)"')
+            if (-not $m.Success) { throw "Could not read workspace version from Cargo.toml" }
+            $version = $m.Groups[1].Value
+            Write-Host "Manual dispatch: using Cargo.toml version $version"
+          }
+
+          $rx = [System.Text.RegularExpressions.Regex]::new('(?m)^version = "[^"]+"')
+          $updated = $rx.Replace($raw, "version = `"$version`"", 1)
+          if ($updated -eq $raw -and $raw -notmatch "(?m)^version = `"$version`"$") {
+            throw "Failed to update version in Cargo.toml"
+          }
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText($manifestPath, $updated, $utf8NoBom)
+          Write-Host "Workspace version for release build: $version"
+          $coreVersion = ($version -split '-')[0]
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "core_version=$coreVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        id: release_version
+
       - name: Run workspace tests
         run: cargo test --workspace
 
       - name: Build release binary
         run: cargo build --release -p english-app
+
+      - name: Verify Windows exe version metadata (FileVersion / ProductVersion)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = "target/release/english-studio.exe"
+          if (-not (Test-Path $exe)) { throw "Release executable missing: $exe" }
+          $item = Get-Item $exe
+          if ($item.Length -le 0) { throw "Release executable is empty" }
+          $vi = $item.VersionInfo
+          $expectedCore = "${{ steps.release_version.outputs.core_version }}"
+          $expectedFile = "$expectedCore.0"
+          Write-Host "exe FileVersion=$($vi.FileVersion) ProductVersion=$($vi.ProductVersion) expected ProductVersion=$expectedCore"
+          if ([string]::IsNullOrWhiteSpace($vi.ProductVersion) -or -not $vi.ProductVersion.StartsWith($expectedCore)) {
+            throw "ProductVersion ($($vi.ProductVersion)) does not match release version $expectedCore"
+          }
+          if ([string]::IsNullOrWhiteSpace($vi.FileVersion) -or -not $vi.FileVersion.StartsWith($expectedFile)) {
+            throw "FileVersion ($($vi.FileVersion)) does not match $expectedFile"
+          }
 
       - name: Package Windows release archive
         shell: pwsh
@@ -47,6 +100,10 @@ jobs:
           }
           $zipPath = "dist/Engez-windows-x64.zip"
           Compress-Archive -Path "$outDir/*" -DestinationPath $zipPath -Force
+          $zipItem = Get-Item $zipPath
+          if ($zipItem.Length -lt 1MB) {
+            throw "Release archive suspiciously small ($($zipItem.Length) bytes)"
+          }
           $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
           "$hash  Engez-windows-x64.zip" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii
 

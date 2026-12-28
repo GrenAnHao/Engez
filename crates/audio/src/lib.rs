@@ -7,10 +7,10 @@ pub mod tts;
 
 use std::path::{Path, PathBuf};
 
+pub use rune::{AudioInputDevice, RecorderState};
 use rune::{
     FakeMicrophone, Player, PlayerState, RecordFormat, Recorder, Speech, SpeechOptions, Waker,
 };
-pub use rune::{AudioInputDevice, RecorderState};
 use thiserror::Error;
 
 pub use analysis::{
@@ -82,7 +82,9 @@ pub fn is_likely_virtual_microphone(name: &str) -> bool {
         "blackhole",
         "soundflower",
     ];
-    PATTERNS.iter().any(|p| lower.contains(p) || name.contains(p))
+    PATTERNS
+        .iter()
+        .any(|p| lower.contains(p) || name.contains(p))
 }
 
 /// Lightweight playback and recording controller wrapping Rune's `Player` and `Recorder`.
@@ -306,7 +308,11 @@ impl AudioController {
         self.start_recording_inner(out_path, None)
     }
 
-    pub fn start_recording_with_fake(&mut self, out_path: &Path, mic: FakeMicrophone) -> Result<()> {
+    pub fn start_recording_with_fake(
+        &mut self,
+        out_path: &Path,
+        mic: FakeMicrophone,
+    ) -> Result<()> {
         self.start_recording_inner(out_path, Some(mic))
     }
 
@@ -400,7 +406,10 @@ impl AudioController {
     /// `Recording`; treating `Starting` as inactive would abort the UI state prematurely.
     pub fn is_recording(&self) -> bool {
         self.recorder.as_ref().is_some_and(|r| {
-            matches!(r.state(), RecorderState::Starting | RecorderState::Recording)
+            matches!(
+                r.state(),
+                RecorderState::Starting | RecorderState::Recording
+            )
         })
     }
 

@@ -56,7 +56,10 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         col().w(820.0).gap(20.0).child(elevated_card_pad(
             Card::new()
                 .key("review-card-box")
-                .title(format!("{}卡片 · 主动回忆", card_type_label(card.card_type)))
+                .title(format!(
+                    "{}卡片 · 主动回忆",
+                    card_type_label(card.card_type)
+                ))
                 .child(body),
             28.0,
             ui,

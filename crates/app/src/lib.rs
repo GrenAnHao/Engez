@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 
+pub mod asr_manager;
 pub mod ecdict_manager;
 pub mod events;
+pub mod logging;
 pub mod paths;
 pub mod refresh;
 pub mod review_engine;
 pub mod shortcuts;
 pub mod state;
+pub mod state_deletion;
 pub mod state_mistakes;
 pub mod state_phonetics;
 pub mod state_quick_dict;

@@ -51,7 +51,10 @@ fn wait_for_events(state: &mut AppState, expected_min: usize) {
             std::thread::sleep(Duration::from_millis(15));
         }
     }
-    assert!(seen >= expected_min, "expected >= {expected_min} events, got {seen}");
+    assert!(
+        seen >= expected_min,
+        "expected >= {expected_min} events, got {seen}"
+    );
 }
 
 #[test]
@@ -87,7 +90,7 @@ fn phase2_listening_import_dictation_and_review_card_playback() {
     assert!(!state.hybrid_audio.lock().unwrap().audio().is_playing());
 
     // Rate slider updates AudioController cleanly.
-    state.set_listening_rate(0.75);
+    state.set_listening_material_rate(0.75);
     assert!((state.hybrid_audio.lock().unwrap().audio().rate() - 0.75).abs() < 1e-6);
 
     // 2. Dictate 10 sentences (8 exact, 2 intentionally wrong).
@@ -136,14 +139,30 @@ fn phase2_listening_import_dictation_and_review_card_playback() {
     // 3. Open Review Queue and trigger listening card playback.
     state.start_review_queue();
     assert_eq!(state.review_queue.len(), 2);
-    assert_eq!(state.current_review.as_ref().unwrap().card_type, CardType::Listening);
+    assert_eq!(
+        state.current_review.as_ref().unwrap().card_type,
+        CardType::Listening
+    );
     state.play_review_listening_card().unwrap();
     assert!(state.hybrid_audio.lock().unwrap().audio().is_playing());
-    assert!(state.hybrid_audio.lock().unwrap().audio().segment_bounds().is_some());
+    assert!(
+        state
+            .hybrid_audio
+            .lock()
+            .unwrap()
+            .audio()
+            .segment_bounds()
+            .is_some()
+    );
 
     // Render smoke check for listening & review views.
     let theme = state.theme();
-    let ui = UiCtx::new(theme, state.locale.clone(), state.store.clone(), Rc::clone(&state.host));
+    let ui = UiCtx::new(
+        theme,
+        state.locale.clone(),
+        state.store.clone(),
+        Rc::clone(&state.host),
+    );
     state.route = NavRoute::Practice(english_app::PracticeTab::MyMaterials);
     state.my_materials_tab = english_app::state::MyMaterialsTab::Listening;
     let first_failed_seg = segs[2].id;

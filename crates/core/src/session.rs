@@ -191,11 +191,9 @@ pub fn evaluate_speaking_response(
     }
 
     let total_kw = matched_keywords.len() + missing_keywords.len();
-    let coverage_pct = if total_kw == 0 {
-        if word_count >= 3 { 100 } else { 0 }
-    } else {
-        ((matched_keywords.len() * 100) / total_kw) as u8
-    };
+    let empty_pct = if word_count >= 3 { 100 } else { 0 };
+    let coverage_pct =
+        crate::stats::percent_ratio(matched_keywords.len(), total_kw, empty_pct) as u8;
     let passed = word_count >= 3 && (total_kw == 0 || !matched_keywords.is_empty());
 
     SpeakingPromptCheck {
@@ -207,8 +205,13 @@ pub fn evaluate_speaking_response(
     }
 }
 
-/// Selects the next recommended unit prioritizing the learner's active CEFR level,
-/// preferred goals, and in-progress/not-started status.
+/// Selects the next recommended unit for the learner.
+///
+/// Priority order among not-completed units:
+/// 1. `far_band` (`0` when `level_dist <= 1`, `1` when more than 1 CEFR level away) — units within
+///    one level of the learner's CEFR always come before far-away units.
+/// 2. Within that band, `goal_rank` (preferred goal match first) beats `level_dist`.
+/// 3. `in_progress_rank` (`InProgress` before `NotStarted`), then `level_dist`, then `u.ord`.
 pub fn select_next_recommended_unit<'a>(
     units: &'a [CurriculumUnit],
     progress: &[UnitProgress],
@@ -231,9 +234,10 @@ pub fn select_next_recommended_unit<'a>(
         .filter(|u| stage_of(&u.id) != UnitStage::Completed)
         .min_by_key(|u| {
             let level_dist = (u.cefr.index() as i32 - profile.cefr_level.index() as i32).abs();
-            let in_progress_rank = i32::from(stage_of(&u.id) != UnitStage::InProgress);
+            let far_band = i32::from(level_dist > 1);
             let goal_rank = i32::from(!goal_match(&u.goal_tag));
-            (level_dist, in_progress_rank, goal_rank, u.ord)
+            let in_progress_rank = i32::from(stage_of(&u.id) != UnitStage::InProgress);
+            (far_band, goal_rank, in_progress_rank, level_dist, u.ord)
         })
         .or_else(|| units.iter().find(|u| u.cefr == profile.cefr_level))
         .or_else(|| units.first())
@@ -356,9 +360,11 @@ mod tests {
             completed_at: Some(10),
             updated_at: 10,
         }];
-        let mut profile = LearnerProfile::default();
-        profile.cefr_level = CefrLevel::B1;
-        profile.goals = vec![crate::profile::LearnerGoal::Career];
+        let profile = LearnerProfile {
+            cefr_level: CefrLevel::B1,
+            goals: vec![crate::profile::LearnerGoal::Career],
+            ..LearnerProfile::default()
+        };
 
         let pick = select_next_recommended_unit(&units, &progress, &profile).unwrap();
         assert_eq!(pick.id, "b1-2");
@@ -435,16 +441,89 @@ mod tests {
         assert_eq!(good.coverage_pct, 100);
         assert!(good.missing_keywords.is_empty());
 
-        let partial = evaluate_speaking_response(
-            "I want a small hot latte.",
-            &kws,
-            "",
-        );
+        let partial = evaluate_speaking_response("I want a small hot latte.", &kws, "");
         assert!(partial.passed);
         assert_eq!(partial.matched_keywords, vec!["small"]);
         assert_eq!(partial.missing_keywords, vec!["please", "pay by card"]);
 
         let too_short = evaluate_speaking_response("small please", &kws, "");
         assert!(!too_short.passed);
+    }
+    #[test]
+    fn goal_match_beats_level_dist_within_one_level_tolerance_both_directions() {
+        // B1 career learner: exact-level non-goal daily unit (ord 1) vs one-level-away goal career unit (ord 5).
+        let u_same_non_goal = dummy_unit("b1-daily", CefrLevel::B1, "daily", 1);
+        let u_above_goal = dummy_unit("b2-career", CefrLevel::B2, "career", 5);
+        let u_below_goal = dummy_unit("a2-career", CefrLevel::A2, "career", 6);
+        let profile = LearnerProfile {
+            cefr_level: CefrLevel::B1,
+            goals: vec![crate::profile::LearnerGoal::Career],
+            ..LearnerProfile::default()
+        };
+        let units_up = vec![u_same_non_goal.clone(), u_above_goal.clone()];
+        let pick_up = select_next_recommended_unit(&units_up, &[], &profile).unwrap();
+        assert_eq!(
+            pick_up.id, "b2-career",
+            "B2 goal match beats B1 non-goal within tolerance"
+        );
+
+        let units_down = vec![u_same_non_goal, u_below_goal];
+        let pick_down = select_next_recommended_unit(&units_down, &[], &profile).unwrap();
+        assert_eq!(
+            pick_down.id, "a2-career",
+            "A2 goal match beats B1 non-goal within tolerance"
+        );
+    }
+
+    #[test]
+    fn far_band_prevents_jumping_two_levels_and_in_progress_breaks_goal_ties() {
+        // B1 career learner: A1 career (dist 2, far_band=1) must lose to B2 daily (dist 1, far_band=0) and B1 daily (dist 0).
+        let a1_far_goal = dummy_unit("a1-career-far", CefrLevel::A1, "career", 1);
+        let b2_near_non_goal = dummy_unit("b2-daily-near", CefrLevel::B2, "daily", 2);
+        let profile = LearnerProfile {
+            cefr_level: CefrLevel::B1,
+            goals: vec![crate::profile::LearnerGoal::Career],
+            ..LearnerProfile::default()
+        };
+        let units_far = vec![a1_far_goal.clone(), b2_near_non_goal.clone()];
+        let pick_far = select_next_recommended_unit(&units_far, &[], &profile).unwrap();
+        assert_eq!(
+            pick_far.id, "b2-daily-near",
+            "dist-1 non-goal beats dist-2 goal because far_band dominates"
+        );
+
+        // Tie-break within goal-matching band: InProgress wins over NotStarted even if ord is larger.
+        let b1_goal_started = dummy_unit("b1-career-started", CefrLevel::B1, "career", 9);
+        let b1_goal_fresh = dummy_unit("b1-career-fresh", CefrLevel::B1, "career", 1);
+        let progress = vec![UnitProgress {
+            unit_id: "b1-career-started".into(),
+            stage: UnitStage::InProgress,
+            best_score: Some(40),
+            last_step_idx: 2,
+            completed_at: None,
+            updated_at: 100,
+        }];
+        let units_tie = vec![b1_goal_fresh, b1_goal_started];
+        let pick_tie = select_next_recommended_unit(&units_tie, &progress, &profile).unwrap();
+        assert_eq!(
+            pick_tie.id, "b1-career-started",
+            "InProgress beats NotStarted on equal goal & band"
+        );
+
+        // Completed goal-matching unit is skipped.
+        let mut progress_completed = progress.clone();
+        progress_completed[0].stage = UnitStage::Completed;
+        let b1_goal_fresh2 = dummy_unit("b1-career-fresh", CefrLevel::B1, "career", 1);
+        let units_comp = vec![b1_goal_started_from_id(), b1_goal_fresh2];
+        let pick_comp =
+            select_next_recommended_unit(&units_comp, &progress_completed, &profile).unwrap();
+        assert_eq!(
+            pick_comp.id, "b1-career-fresh",
+            "Completed units skipped even if InProgress tiebreaker previously favored them"
+        );
+    }
+
+    fn b1_goal_started_from_id() -> CurriculumUnit {
+        dummy_unit("b1-career-started", CefrLevel::B1, "career", 9)
     }
 }

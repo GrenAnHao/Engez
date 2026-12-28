@@ -35,6 +35,25 @@ pub fn render_item_detail_card(s: &AppState, ui: &UiCtx) -> Option<El> {
                 .icon(&icons::CLOSE)
                 .on_press(|st: &mut AppState| st.selected_vocab_item_id = None)
                 .build(ui),
+        )
+        .child(
+            antd_rune::feedback::Popconfirm::uncontrolled(
+                format!("vocab-delete-item-pop-{}", item.id),
+                format!("删除该词条及 {count} 张卡片？"),
+                Button::new("删除词条")
+                    .key(format!("vocab-delete-item-btn-{}", item.id))
+                    .size(ComponentSize::Small)
+                    .text_btn()
+                    .danger(true)
+                    .build(ui),
+            )
+            .description("将级联删除该词条、下属复习卡片与复习记录，操作不可撤销。")
+            .ok_text("删除")
+            .cancel_text("取消")
+            .ok_danger(true)
+            .disabled(s.pending_deletions > 0)
+            .on_confirm(move |st: &mut AppState, _tx| st.request_delete_vocab_item(item_id))
+            .build(ui),
         );
 
     let left_col = col()
@@ -101,6 +120,52 @@ pub fn render_item_detail_card(s: &AppState, ui: &UiCtx) -> Option<El> {
                     .build(ui),
             ),
         );
+
+    let mut item_cards: Vec<&english_core::Card> =
+        s.cards.iter().filter(|c| c.item_id == item_id).collect();
+    item_cards.sort_by_key(|c| c.created_at);
+    let cards_list = if item_cards.is_empty() {
+        col()
+    } else {
+        let mut c = col().w_full().gap(6.0);
+        for card in item_cards {
+            let cid = card.id;
+            let preview: String = card.front.chars().take(36).collect();
+            c = c.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        Text::new(format!("{} · {}", card.card_type.as_str(), preview))
+                            .secondary()
+                            .build(ui),
+                    )
+                    .child(
+                        antd_rune::feedback::Popconfirm::uncontrolled(
+                            format!("vocab-delete-card-pop-{}", cid),
+                            "删除这张复习卡片？",
+                            Button::new("删除")
+                                .key(format!("vocab-delete-card-btn-{}", cid))
+                                .size(ComponentSize::Small)
+                                .text_btn()
+                                .danger(true)
+                                .build(ui),
+                        )
+                        .description("同时删除该卡的复习记录，保留词条本身。")
+                        .ok_text("删除")
+                        .cancel_text("取消")
+                        .ok_danger(true)
+                        .disabled(s.pending_deletions > 0)
+                        .on_confirm(move |st: &mut AppState, _tx| st.request_delete_card(cid))
+                        .build(ui),
+                    ),
+            );
+        }
+        c
+    };
+    let right_col = right_col.child(cards_list);
 
     Some(elevated_card(
         Card::new()
@@ -187,10 +252,16 @@ pub fn render_ai_explain_card(s: &AppState, ui: &UiCtx) -> Option<El> {
                                 .key("ai-word-title")
                                 .strong(true)
                                 .copyable_default()
-                                .map_part(TypographyPart::Text, |node, t| node.font(t.font_lg_strong()))
+                                .map_part(TypographyPart::Text, |node, t| {
+                                    node.font(t.font_lg_strong())
+                                })
                                 .build(ui),
                         )
-                        .children(data.phonetic.as_deref().map(|p| Text::new(p).secondary().build(ui)))
+                        .children(
+                            data.phonetic
+                                .as_deref()
+                                .map(|p| Text::new(p).secondary().build(ui)),
+                        )
                         .child(
                             Button::new("朗读")
                                 .key("ai-word-tts")
@@ -201,7 +272,11 @@ pub fn render_ai_explain_card(s: &AppState, ui: &UiCtx) -> Option<El> {
                                 .build(ui),
                         ),
                 )
-                .child(Paragraph::new(format!("语境：{context}")).secondary().build(ui));
+                .child(
+                    Paragraph::new(format!("语境：{context}"))
+                        .secondary()
+                        .build(ui),
+                );
 
             if !data.meanings.is_empty() {
                 block = block.child(Text::new("释义").strong(true).build(ui));
@@ -345,7 +420,11 @@ pub fn render_ai_explain_card(s: &AppState, ui: &UiCtx) -> Option<El> {
                 .w_full()
                 .justify_between()
                 .center_y()
-                .child(Text::new("编辑后保存为卡片（不自动入库）").strong(true).build(ui))
+                .child(
+                    Text::new("编辑后保存为卡片（不自动入库）")
+                        .strong(true)
+                        .build(ui),
+                )
                 .child(
                     Select::new(
                         "draft-card-type",
@@ -482,7 +561,9 @@ pub fn render_speaking_feedback_card(s: &AppState, ui: &UiCtx) -> Option<El> {
                                             .copyable_default()
                                             .build(ui),
                                     )
-                                    .child(Paragraph::new(&issue.explanation).secondary().build(ui)),
+                                    .child(
+                                        Paragraph::new(&issue.explanation).secondary().build(ui),
+                                    ),
                             ),
                         theme,
                     )

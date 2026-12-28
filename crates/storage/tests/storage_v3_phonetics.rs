@@ -33,7 +33,10 @@ fn phonetics_seeds_validate_and_generate_real_minimal_pairs() {
         .iter()
         .filter(|p| p.category == english_core::PhonemeCategory::Cluster)
         .count();
-    assert_eq!((mono_count, diph_count, cons_count, cluster_count), (12, 8, 24, 4));
+    assert_eq!(
+        (mono_count, diph_count, cons_count, cluster_count),
+        (12, 8, 24, 4)
+    );
 
     for ph in &phonemes {
         assert!(!ph.ipa_us.trim().is_empty());
@@ -55,7 +58,10 @@ fn phonetics_seeds_validate_and_generate_real_minimal_pairs() {
         for pair in &pk.pairs {
             assert!(ids.contains(pair.phoneme_a.as_str()));
             assert!(ids.contains(pair.phoneme_b.as_str()));
-            let key = (pair.word_a.to_ascii_lowercase(), pair.word_b.to_ascii_lowercase());
+            let key = (
+                pair.word_a.to_ascii_lowercase(),
+                pair.word_b.to_ascii_lowercase(),
+            );
             assert!(seen.insert(key), "duplicate pair in {}", pk.id);
         }
     }
@@ -66,21 +72,26 @@ fn phonetics_seeds_validate_and_generate_real_minimal_pairs() {
     let mut lex_map: HashMap<String, english_core::LexiconEntry> =
         seeds::extended_lexicon().clone();
     for entry in seeds::load_builtin_lexicon().unwrap() {
-        lex_map.entry(entry.lemma.to_ascii_lowercase()).or_insert(entry);
+        lex_map
+            .entry(entry.lemma.to_ascii_lowercase())
+            .or_insert(entry);
     }
 
     let ih_iy = generate_minimal_pairs("ih", "iy", cmu, &lex_map, 20);
     assert!(
-        ih_iy.iter().any(|p| p.word_a == "ship" && p.word_b == "sheep"
-            || p.word_a == "sheep" && p.word_b == "ship"),
+        ih_iy
+            .iter()
+            .any(|p| p.word_a == "ship" && p.word_b == "sheep"
+                || p.word_a == "sheep" && p.word_b == "ship"),
         "expected ship/sheep in generated pairs: {:?}",
         ih_iy.iter().take(10).collect::<Vec<_>>()
     );
 
     let th_s = generate_minimal_pairs("th", "s", cmu, &lex_map, 20);
     assert!(
-        th_s.iter().any(|p| p.word_a == "think" && p.word_b == "sink"
-            || p.word_a == "sink" && p.word_b == "think"),
+        th_s.iter()
+            .any(|p| p.word_a == "think" && p.word_b == "sink"
+                || p.word_a == "sink" && p.word_b == "think"),
         "expected think/sink in generated pairs: {:?}",
         th_s.iter().take(10).collect::<Vec<_>>()
     );
@@ -93,7 +104,7 @@ fn fresh_v3_migration_and_phonetics_crud_work() {
     let st = Storage::open(&db_path).unwrap();
     st.migrate().unwrap();
     assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
-    assert!(SCHEMA_VERSION >= 3);
+    assert!(st.schema_version().unwrap() >= 3);
     // Re-running migrate is idempotent.
     st.migrate().unwrap();
     assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
@@ -107,10 +118,15 @@ fn fresh_v3_migration_and_phonetics_crud_work() {
         placement_vocab_est: Some(450),
         onboarding_completed: true,
         tts_mode: TtsMode::Local,
-        tts_voice: None,
+        local_tts_voice: None,
+        openai_tts_voice: "alloy".to_owned(),
+        openai_tts_model: "tts-1".to_owned(),
         tts_rate: 0.75,
         external_ecdict_path: None,
         phonetics_onboarding_done: false,
+        desired_retention: 0.9,
+        day_rollover_hour: 4,
+        listening_material_rate: 1.0,
         updated_at: 100,
     };
     st.upsert_learner_profile(&profile).unwrap();
@@ -127,7 +143,9 @@ fn fresh_v3_migration_and_phonetics_crud_work() {
     assert_eq!(play.status, PhonemeMasteryStatus::Learning);
 
     // 1 wrong + 4 correct => 4/5 = 80% => promoted to Mastered!
-    let (_, _, c_wrong) = st.record_phoneme_drill_outcome("th", "s", false, 301).unwrap();
+    let (_, _, c_wrong) = st
+        .record_phoneme_drill_outcome("th", "s", false, 301)
+        .unwrap();
     assert_eq!(c_wrong.pair_key, "s|th");
     assert_eq!(c_wrong.wrong, 1);
     assert_eq!(c_wrong.streak, 0);

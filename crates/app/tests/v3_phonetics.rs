@@ -190,7 +190,15 @@ fn phonetics_shortcuts_and_beginner_onboarding_behave_cleanly() {
     };
     assert!(state.handle_global_key(&ev(Key::Text(" ".to_owned())), &mut tx));
     assert!(state.handle_global_key(&ev(Key::Text("1".to_owned())), &mut tx));
-    assert!(state.phonetics.session.as_ref().unwrap().last_feedback.is_some());
+    assert!(
+        state
+            .phonetics
+            .session
+            .as_ref()
+            .unwrap()
+            .last_feedback
+            .is_some()
+    );
     assert!(!state.handle_global_key(&ev(Key::Text("2".to_owned())), &mut tx));
     assert!(state.handle_global_key(&ev(Key::Text("r".to_owned())), &mut tx));
     assert!(state.handle_global_key(&ev(Key::Enter), &mut tx));

@@ -68,16 +68,14 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         .child(header)
         .children(v1_banner)
         .child(elevated_card_pad(
-            Card::new()
-                .key("onboarding-card")
-                .child(
-                    col()
-                        .w_full()
-                        .gap(24.0)
-                        .child(steps)
-                        .child(Divider::new().build(ui))
-                        .child(step_body),
-                ),
+            Card::new().key("onboarding-card").child(
+                col()
+                    .w_full()
+                    .gap(24.0)
+                    .child(steps)
+                    .child(Divider::new().build(ui))
+                    .child(step_body),
+            ),
             28.0,
             ui,
         ))
@@ -190,7 +188,11 @@ fn render_level_step(s: &AppState, ui: &UiCtx) -> El {
             SegmentedOption::new("self", "自选水平"),
             SegmentedOption::new("test", "10 题自适应定级测验"),
         ],
-        if s.onboarding.mode_test { "test" } else { "self" },
+        if s.onboarding.mode_test {
+            "test"
+        } else {
+            "self"
+        },
     )
     .on_change::<AppState>(|st, val, _| {
         if val == "test" {
@@ -205,7 +207,8 @@ fn render_level_step(s: &AppState, ui: &UiCtx) -> El {
         let level_cards = CefrLevel::ALL.into_iter().map(|lvl| {
             let selected = s.onboarding.selected_cefr == lvl;
             let stage = StageProfile::for_level(lvl);
-            let card = soft_shadow(
+
+            soft_shadow(
                 el().key(format!("ob-cefr-{}", lvl.as_str()))
                     .w_full()
                     .radius(10.0)
@@ -273,8 +276,7 @@ fn render_level_step(s: &AppState, ui: &UiCtx) -> El {
                             })),
                     ),
                 theme,
-            );
-            card
+            )
         });
         col().w_full().gap(10.0).children(level_cards).child(
             el().key("ob-phonetics-opt-in")
@@ -337,11 +339,7 @@ fn render_level_step(s: &AppState, ui: &UiCtx) -> El {
                 ),
         )
     } else if let Some(ref res) = s.onboarding.placement_result {
-        let accuracy = if res.total_questions == 0 {
-            0
-        } else {
-            (res.correct_count * 100) / res.total_questions
-        };
+        let accuracy = english_core::percent_ratio(res.correct_count, res.total_questions, 0);
         ResultView::new(
             ResultStatus::Success,
             format!("推荐起点：{}", res.recommended_level.label_zh()),
@@ -351,42 +349,42 @@ fn render_level_step(s: &AppState, ui: &UiCtx) -> El {
             "答对 {}/{} 题（正确率 {accuracy}%）· 估算词汇量约 {} 词",
             res.correct_count, res.total_questions, res.estimated_vocab
         ))
-            .extra(
-                row()
-                    .gap(10.0)
-                    .child(
-                        Button::new("重测一次")
-                            .key("ob-retest-btn")
-                            .on_press(|st: &mut AppState| {
-                                st.start_placement_test(st.onboarding.retest_only);
-                            })
-                            .build(ui),
-                    )
-                    .child(
-                        Button::new("顺手做 5 题发音难点快测（30 秒）")
-                            .key("ob-placement-phonetics-diag")
-                            .on_press(|st: &mut AppState| {
-                                st.onboarding.start_with_phonetics = true;
+        .extra(
+            row()
+                .gap(10.0)
+                .child(
+                    Button::new("重测一次")
+                        .key("ob-retest-btn")
+                        .on_press(|st: &mut AppState| {
+                            st.start_placement_test(st.onboarding.retest_only);
+                        })
+                        .build(ui),
+                )
+                .child(
+                    Button::new("顺手做 5 题发音难点快测（30 秒）")
+                        .key("ob-placement-phonetics-diag")
+                        .on_press(|st: &mut AppState| {
+                            st.onboarding.start_with_phonetics = true;
+                            st.complete_onboarding();
+                            st.start_phonetics_diagnostic(false);
+                        })
+                        .build(ui),
+                )
+                .child(
+                    Button::new("采纳该水平")
+                        .key("ob-accept-result")
+                        .primary()
+                        .on_press(|st: &mut AppState| {
+                            if st.onboarding.retest_only {
                                 st.complete_onboarding();
-                                st.start_phonetics_diagnostic(false);
-                            })
-                            .build(ui),
-                    )
-                    .child(
-                        Button::new("采纳该水平")
-                            .key("ob-accept-result")
-                            .primary()
-                            .on_press(|st: &mut AppState| {
-                                if st.onboarding.retest_only {
-                                    st.complete_onboarding();
-                                } else {
-                                    st.onboarding.step = 2;
-                                }
-                            })
-                            .build(ui),
-                    ),
-            )
-            .build(ui)
+                            } else {
+                                st.onboarding.step = 2;
+                            }
+                        })
+                        .build(ui),
+                ),
+        )
+        .build(ui)
     } else if let Some(q) = s
         .onboarding
         .placement_engine
@@ -468,7 +466,10 @@ fn render_level_step(s: &AppState, ui: &UiCtx) -> El {
             }))
             .child(col().w_full().gap(10.0).children(opts))
     } else {
-        Empty::new().simple(true).description("定级题库未就绪").build(ui)
+        Empty::new()
+            .simple(true)
+            .description("定级题库未就绪")
+            .build(ui)
     };
 
     col()

@@ -193,8 +193,16 @@ fn seed_demo_data() {
 
     // 4. 2 unresolved mistakes
     for (orig, corr, et) in [
-        ("I go to office yesterday", "I went to the office yesterday", "grammar"),
-        ("make a big discuss", "have a long discussion", "collocation"),
+        (
+            "I go to office yesterday",
+            "I went to the office yesterday",
+            "grammar",
+        ),
+        (
+            "make a big discuss",
+            "have a long discussion",
+            "collocation",
+        ),
     ] {
         st.insert_mistake(&Mistake {
             id: Uuid::new_v4(),

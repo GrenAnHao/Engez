@@ -147,11 +147,11 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             )
             .children(lines)
     } else {
-        col().w_full().gap(14.0).child(toolbar).child(empty_block(
-            ui,
-            "暂无内置精读单元",
-            None,
-        ))
+        col()
+            .w_full()
+            .gap(14.0)
+            .child(toolbar)
+            .child(empty_block(ui, "暂无内置精读单元", None))
     };
 
     page(

@@ -161,10 +161,7 @@ pub const fn item_kind_label(kind: ItemKind) -> &'static str {
 /// Formats a wordbook selector label without duplicating a CEFR level suffix that is
 /// already embedded in `title` (e.g. `"日常基础词书（A2）"` + `"A2"` stays `"日常基础词书（A2）"`).
 pub fn format_wordbook_option_label(title: &str, cefr_range: &str) -> String {
-    let norm = |s: &str| {
-        s.replace(['–', '—', '－'], "-")
-            .to_ascii_lowercase()
-    };
+    let norm = |s: &str| s.replace(['–', '—', '－'], "-").to_ascii_lowercase();
     let cefr_trimmed = cefr_range.trim();
     if cefr_trimmed.is_empty() || norm(title).contains(&norm(cefr_trimmed)) {
         title.to_owned()
@@ -262,7 +259,11 @@ pub fn render_microphone_selector(
         })
         .flatten();
 
-    col().w_full().gap(8.0).child(controls).children(virtual_banner)
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(controls)
+        .children(virtual_banner)
 }
 
 fn filter_valid_ranges(source: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
@@ -403,7 +404,10 @@ pub fn render_wavy_diff_panel(
     let mut summary = if summary_parts.is_empty() {
         "（已自动忽略大小写与标点差异）".to_owned()
     } else {
-        format!("{}（已自动忽略大小写与标点差异）", summary_parts.join(" · "))
+        format!(
+            "{}（已自动忽略大小写与标点差异）",
+            summary_parts.join(" · ")
+        )
     };
     if let Some(exp) = explanation.map(str::trim).filter(|s| !s.is_empty()) {
         summary.push_str(&format!(" · {exp}"));
@@ -529,13 +533,7 @@ pub fn render_recording_level_meter(ui: &UiCtx, level: f32, elapsed_ms: u64) -> 
                                 .font(theme.font_strong())
                                 .color(theme.error.text),
                         )
-                        .child(
-                            row()
-                                .h(20.0)
-                                .gap(3.0)
-                                .center_y()
-                                .children(bars),
-                        ),
+                        .child(row().h(20.0).gap(3.0).center_y().children(bars)),
                 )
                 .child(
                     text(cue)

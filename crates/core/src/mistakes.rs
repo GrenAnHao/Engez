@@ -1,3 +1,4 @@
+use crate::day_boundary::DayBoundary;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
@@ -200,7 +201,15 @@ pub struct MistakeInsights {
 
 /// Aggregates rolling 7-UTC-day mistake insights weighted by `occurrence_count`.
 pub fn compute_mistake_insights(mistakes: &[Mistake], now_ms: i64) -> MistakeInsights {
-    let today = utc_date_from_ms(now_ms);
+    compute_mistake_insights_with_boundary(mistakes, now_ms, DayBoundary::UTC)
+}
+
+pub fn compute_mistake_insights_with_boundary(
+    mistakes: &[Mistake],
+    now_ms: i64,
+    boundary: DayBoundary,
+) -> MistakeInsights {
+    let today = boundary.date_from_ms(now_ms);
     let week_start = today.map(|d| d - Duration::days(6));
     let mut agg: BTreeMap<String, (u32, usize)> = BTreeMap::new();
     let mut unresolved_count = 0usize;
@@ -218,7 +227,7 @@ pub fn compute_mistake_insights(mistakes: &[Mistake], now_ms: i64) -> MistakeIns
         }
 
         let ts = m.updated_at.max(m.created_at);
-        let in_window = match (utc_date_from_ms(ts), week_start, today) {
+        let in_window = match (boundary.date_from_ms(ts), week_start, today) {
             (Some(day), Some(start), Some(end)) => day >= start && day <= end,
             _ => false,
         };
@@ -342,7 +351,10 @@ pub fn next_remediation_drill_kind(
         | Some(MistakeSource::Writing)
         | Some(MistakeSource::Grammar)
         | Some(MistakeSource::Pronunciation)
-        | None => &[RemediationDrillKind::Dictation, RemediationDrillKind::Choice],
+        | None => &[
+            RemediationDrillKind::Dictation,
+            RemediationDrillKind::Choice,
+        ],
     };
 
     if let Some(prev) = last {
@@ -363,8 +375,34 @@ pub fn apply_remediation_transition(
     drill_kind: RemediationDrillKind,
     now_ms: i64,
 ) -> (Mistake, bool) {
+    apply_remediation_transition_impl(
+        mistake,
+        passed,
+        drill_kind,
+        now_ms,
+        utc_date_from_ms(now_ms),
+    )
+}
+
+pub fn apply_remediation_transition_with_date(
+    mistake: &Mistake,
+    passed: bool,
+    drill_kind: RemediationDrillKind,
+    now_ms: i64,
+    today_date: chrono::NaiveDate,
+) -> (Mistake, bool) {
+    apply_remediation_transition_impl(mistake, passed, drill_kind, now_ms, Some(today_date))
+}
+
+fn apply_remediation_transition_impl(
+    mistake: &Mistake,
+    passed: bool,
+    drill_kind: RemediationDrillKind,
+    now_ms: i64,
+    today_date: Option<chrono::NaiveDate>,
+) -> (Mistake, bool) {
     let mut updated = mistake.clone();
-    let today = utc_date_from_ms(now_ms).map(|d| d.format("%Y-%m-%d").to_string());
+    let today = today_date.map(|d| d.format("%Y-%m-%d").to_string());
     let mut incremented_streak = false;
 
     if passed {
@@ -544,7 +582,8 @@ fn build_remediation_choices(
     }
 
     // Deterministic Fisher-Yates shuffle keyed by mistake id and index.
-    let mut rng = target.id.as_u128() as u64 ^ ((seed_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let mut rng =
+        target.id.as_u128() as u64 ^ ((seed_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
     if rng == 0 {
         rng = 0x5555_aaaa_1234_5678;
     }
@@ -626,7 +665,11 @@ mod tests {
         m1.error_tag = Some(MistakeErrorTag::SPELLING_TRANSPOSITION.to_owned());
         m1.occurrence_count = 4;
 
-        let mut m2 = sample_mistake(MistakeSource::Listening, "good morning", ts(2026, 12, 24, 9));
+        let mut m2 = sample_mistake(
+            MistakeSource::Listening,
+            "good morning",
+            ts(2026, 12, 24, 9),
+        );
         m2.error_tag = Some(MistakeErrorTag::LISTENING_LINKING.to_owned());
         m2.occurrence_count = 2;
 
@@ -637,9 +680,15 @@ mod tests {
         let insights = compute_mistake_insights(&[m1, m2, old], now);
         assert_eq!(insights.unresolved_count, 3);
         assert_eq!(insights.top_weekly_tags.len(), 2);
-        assert_eq!(insights.top_weekly_tags[0].tag, MistakeErrorTag::SPELLING_TRANSPOSITION);
+        assert_eq!(
+            insights.top_weekly_tags[0].tag,
+            MistakeErrorTag::SPELLING_TRANSPOSITION
+        );
         assert_eq!(insights.top_weekly_tags[0].weighted_count, 4);
-        assert_eq!(insights.top_weekly_tags[1].tag, MistakeErrorTag::LISTENING_LINKING);
+        assert_eq!(
+            insights.top_weekly_tags[1].tag,
+            MistakeErrorTag::LISTENING_LINKING
+        );
         assert_eq!(insights.top_weekly_tags[1].weighted_count, 2);
     }
 
@@ -709,9 +758,24 @@ mod tests {
         assert_eq!(m_fail.occurrence_count, 2);
 
         // Three fresh distinct days resolve automatically
-        let (d1, _) = apply_remediation_transition(&m_fail, true, RemediationDrillKind::Spelling, ts(2026, 12, 24, 9));
-        let (d2, _) = apply_remediation_transition(&d1, true, RemediationDrillKind::Choice, ts(2026, 12, 25, 9));
-        let (d3, _) = apply_remediation_transition(&d2, true, RemediationDrillKind::Dictation, ts(2026, 12, 26, 9));
+        let (d1, _) = apply_remediation_transition(
+            &m_fail,
+            true,
+            RemediationDrillKind::Spelling,
+            ts(2026, 12, 24, 9),
+        );
+        let (d2, _) = apply_remediation_transition(
+            &d1,
+            true,
+            RemediationDrillKind::Choice,
+            ts(2026, 12, 25, 9),
+        );
+        let (d3, _) = apply_remediation_transition(
+            &d2,
+            true,
+            RemediationDrillKind::Dictation,
+            ts(2026, 12, 26, 9),
+        );
         assert_eq!(d3.correct_streak, 3);
         assert!(d3.resolved);
     }

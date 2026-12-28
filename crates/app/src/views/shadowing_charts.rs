@@ -10,8 +10,12 @@ pub fn dual_waveform_canvas(
     ui: &UiCtx,
 ) -> El {
     let theme = ui.theme();
-    let ref_bins = ref_analysis.map(|a| a.waveform_bins.clone()).unwrap_or_default();
-    let user_bins = user_analysis.map(|a| a.waveform_bins.clone()).unwrap_or_default();
+    let ref_bins = ref_analysis
+        .map(|a| a.waveform_bins.clone())
+        .unwrap_or_default();
+    let user_bins = user_analysis
+        .map(|a| a.waveform_bins.clone())
+        .unwrap_or_default();
 
     let bg = theme.color_bg_layout;
     let border = theme.color_border_secondary;
@@ -64,7 +68,11 @@ pub fn dual_waveform_canvas(
             let step = usable_w / ref_bins.len() as f32;
             let bar_w = (step * 0.62).max(1.5);
             for (i, &amp) in ref_bins.iter().enumerate() {
-                let a = if amp.is_finite() { amp.clamp(0.0, 1.0) } else { 0.0 };
+                let a = if amp.is_finite() {
+                    amp.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 let bar_h = (a * max_bar).max(2.0);
                 let x = pad_x + (i as f32 + 0.5) * step - bar_w * 0.5;
                 s = s.rounded_rect([x, mid_y - bar_h - 1.0, bar_w, bar_h], bar_w * 0.4, ref_col);
@@ -81,7 +89,11 @@ pub fn dual_waveform_canvas(
             let step = usable_w / user_bins.len() as f32;
             let bar_w = (step * 0.62).max(1.5);
             for (i, &amp) in user_bins.iter().enumerate() {
-                let a = if amp.is_finite() { amp.clamp(0.0, 1.0) } else { 0.0 };
+                let a = if amp.is_finite() {
+                    amp.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 let bar_h = (a * max_bar).max(2.0);
                 let x = pad_x + (i as f32 + 0.5) * step - bar_w * 0.5;
                 s = s.rounded_rect([x, mid_y + 1.0, bar_w, bar_h], bar_w * 0.4, user_col);
@@ -141,12 +153,20 @@ pub fn pitch_contour_canvas(
         let plot_h = (h - pad_y * 2.0).max(1.0);
 
         let st_to_y = |st: f32| -> f32 {
-            let clamped = if st.is_finite() { st.clamp(-8.0, 8.0) } else { 0.0 };
+            let clamped = if st.is_finite() {
+                st.clamp(-8.0, 8.0)
+            } else {
+                0.0
+            };
             let norm = (clamped + 8.0) / 16.0;
             pad_y + (1.0 - norm) * plot_h
         };
         let ratio_to_x = |r: f32| -> f32 {
-            let rr = if r.is_finite() { r.clamp(0.0, 1.0) } else { 0.0 };
+            let rr = if r.is_finite() {
+                r.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             pad_x + rr * plot_w
         };
 
@@ -174,7 +194,13 @@ pub fn pitch_contour_canvas(
             let y = st_to_y(st);
             let col = if st == 0.0 { mid_line } else { grid };
             let lw = if st == 0.0 { 1.2 } else { 0.8 };
-            s = s.stroke_with(vec![[pad_x, y], [w - pad_x, y]], false, lw, LineCap::Round, col);
+            s = s.stroke_with(
+                vec![[pad_x, y], [w - pad_x, y]],
+                false,
+                lw,
+                LineCap::Round,
+                col,
+            );
         }
 
         // Offline CMUdict stress & intonation guide when no reference audio file exists.
@@ -225,7 +251,11 @@ pub fn pitch_contour_canvas(
         }
 
         // Helper drawing continuous voiced segments and breaking cleanly on unvoiced gaps.
-        let draw_contour = |mut shape: Shape, pts: &[(f32, Option<f32>)], color, lw: f32| -> Shape {
+        let draw_contour = |mut shape: Shape,
+                            pts: &[(f32, Option<f32>)],
+                            color,
+                            lw: f32|
+         -> Shape {
             let mut seg: Vec<[f32; 2]> = Vec::new();
             for &(ratio, st_opt) in pts {
                 if let Some(st) = st_opt
@@ -233,7 +263,13 @@ pub fn pitch_contour_canvas(
                 {
                     seg.push([ratio_to_x(ratio), st_to_y(st)]);
                 } else if seg.len() >= 2 {
-                    shape = shape.stroke_with(std::mem::take(&mut seg), false, lw, LineCap::Round, color);
+                    shape = shape.stroke_with(
+                        std::mem::take(&mut seg),
+                        false,
+                        lw,
+                        LineCap::Round,
+                        color,
+                    );
                 } else {
                     if let Some(&single) = seg.first() {
                         let r = lw * 0.9;
@@ -250,11 +286,8 @@ pub fn pitch_contour_canvas(
                 shape = shape.stroke_with(seg, false, lw, LineCap::Round, color);
             } else if let Some(&single) = seg.first() {
                 let r = lw * 0.9;
-                shape = shape.rounded_rect(
-                    [single[0] - r, single[1] - r, r * 2.0, r * 2.0],
-                    r,
-                    color,
-                );
+                shape =
+                    shape.rounded_rect([single[0] - r, single[1] - r, r * 2.0, r * 2.0], r, color);
             }
             shape
         };
