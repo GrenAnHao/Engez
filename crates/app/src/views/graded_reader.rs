@@ -122,27 +122,38 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             .child(toolbar)
             .children(right_panel::render_ai_explain_card(s, ui))
             .child(
-                row()
+                col()
                     .w_full()
-                    .justify_between()
-                    .center_y()
-                    .gap(12.0)
+                    .gap(8.0)
                     .child(
-                        el().grow(1.0).min_w(0.0).child(
+                        el().w_full().shrink().min_w(0.0).child(
                             text(&unit.summary)
                                 .font(theme.font_sm())
                                 .color(theme.color_text_secondary)
+                                .w_full()
                                 .wrap(),
                         ),
                     )
                     .child(
-                        row()
-                            .shrink_by(0.0)
-                            .gap(6.0)
-                            .center_y()
-                            .child(Tag::new("蓝=陌生").color(TagColor::Processing).build(ui))
-                            .child(Tag::new("琥珀=学习中").color(TagColor::Warning).build(ui))
-                            .child(Tag::new("无底色=已掌握").color(TagColor::Default).build(ui)),
+                        el().w_full().shrink().min_w(0.0).child(
+                            row()
+                                .w_full()
+                                .flex_wrap()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    text("词态图例：")
+                                        .font(theme.font_sm())
+                                        .color(theme.color_text_tertiary)
+                                        .shrink_by(0.0),
+                                )
+                                .child(crate::views::common::subtle_tag_pill("蓝色底=陌生", ui))
+                                .child(crate::views::common::subtle_tag_pill("琥珀色底=学习中", ui))
+                                .child(crate::views::common::subtle_state_pill(
+                                    "无底色=已掌握",
+                                    ui,
+                                )),
+                        ),
                     ),
             )
             .children(lines)

@@ -789,3 +789,163 @@ mod tests {
         assert_eq!(a.1, "hello, world");
     }
 }
+
+fn contains_cjk(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+/// Human-readable Chinese tag label for a mistake: prefers structured `error_tag` Chinese names,
+/// otherwise maps legacy/free-form `error_type` strings (never exposing raw English slugs on UI).
+pub fn mistake_display_tag_label(m: &Mistake) -> String {
+    if let Some(et) = m
+        .error_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let lbl = error_tag_label_zh(et);
+        if lbl != "其他" {
+            return lbl.to_owned();
+        }
+    }
+    if let Some(raw) = m
+        .error_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let lower = raw.to_ascii_lowercase();
+        let mapped = match lower.as_str() {
+            "spelling" => Some("拼写"),
+            "grammar" => Some("语法"),
+            "grammar_usage" => Some("语法错误"),
+            "tense" => Some("时态"),
+            "article" | "articles" => Some("冠词"),
+            "preposition" => Some("介词"),
+            "capitalization/punctuation" => Some("大小写/标点"),
+            "capitalization" => Some("大小写"),
+            "punctuation" => Some("标点"),
+            "vocabulary" | "word_choice" | "word_meaning" => Some("词义辨析"),
+            "collocation" => Some("搭配"),
+            "expression" | "wording" => Some("表达"),
+            "pronunciation" => Some("发音"),
+            "fluency" => Some("流利度"),
+            "listening" => Some("听力"),
+            "speaking" => Some("口语"),
+            "writing" => Some("写作"),
+            "vocab" => Some("词汇"),
+            _ => None,
+        };
+        if let Some(lbl) = mapped {
+            return lbl.to_owned();
+        }
+        if contains_cjk(raw) {
+            return raw.to_owned();
+        }
+    }
+    m.source
+        .map(|s| s.label_zh().to_owned())
+        .unwrap_or_else(|| "其他".to_owned())
+}
+
+/// Compact `(primary_text, optional_secondary_text)` content lines for dense mistake list rows.
+/// Uses one line for short word/phrase fixes and clear target-vs-misselected labels for vocab items.
+pub fn mistake_summary_text(m: &Mistake) -> (String, Option<String>) {
+    let orig = m.original.trim();
+    let corr = m.corrected.trim();
+    let is_vocab_choice = m.source == Some(MistakeSource::Vocab)
+        || m.error_tag.as_deref() == Some(MistakeErrorTag::VOCAB_MEANING)
+        || m.error_type.as_deref() == Some("词义混淆");
+
+    if is_vocab_choice && contains_cjk(orig) && !contains_cjk(corr) {
+        if orig.chars().count() <= 36 {
+            return (format!("目标词：{corr}  ·  误选释义：{orig}"), None);
+        }
+        return (format!("目标词：{corr}"), Some(format!("误选释义：{orig}")));
+    }
+
+    if orig.chars().count() <= 44 && corr.chars().count() <= 44 {
+        return (format!("{orig}  →  {corr}"), None);
+    }
+
+    (format!("原句：{orig}"), Some(format!("建议：{corr}")))
+}
+
+#[cfg(test)]
+mod display_label_tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn base_mistake() -> Mistake {
+        Mistake {
+            id: Uuid::new_v4(),
+            original: String::new(),
+            corrected: String::new(),
+            error_type: None,
+            source: Some(MistakeSource::Vocab),
+            material_id: None,
+            created_at: 1,
+            resolved: false,
+            error_tag: None,
+            phoneme_pair_key: None,
+            detail_json: None,
+            occurrence_count: 1,
+            correct_streak: 0,
+            last_practiced_day: None,
+            last_drill_kind: None,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn tag_labels_map_raw_english_and_chinese_error_types_cleanly() {
+        let mut m = base_mistake();
+        m.error_type = Some("spelling".to_owned());
+        assert_eq!(mistake_display_tag_label(&m), "拼写");
+        m.error_type = Some("grammar".to_owned());
+        assert_eq!(mistake_display_tag_label(&m), "语法");
+        m.error_type = Some("capitalization/punctuation".to_owned());
+        assert_eq!(mistake_display_tag_label(&m), "大小写/标点");
+
+        // Structured error_tag takes precedence and gives precise Chinese label.
+        m.error_type = Some("spelling".to_owned());
+        m.error_tag = Some(MistakeErrorTag::SPELLING_SUBSTITUTION.to_owned());
+        assert_eq!(mistake_display_tag_label(&m), "字母替换");
+
+        // Chinese free-form error_type preserved cleanly.
+        m.error_tag = None;
+        m.error_type = Some("词义混淆".to_owned());
+        assert_eq!(mistake_display_tag_label(&m), "词义混淆");
+
+        // Unknown English error_type falls back to source label, never raw English.
+        m.error_type = Some("some_unknown_slug".to_owned());
+        assert_eq!(mistake_display_tag_label(&m), "词汇");
+    }
+
+    #[test]
+    fn summary_text_keeps_short_mistakes_on_one_line_and_labels_vocab_semantics() {
+        let mut m = base_mistake();
+        m.original = "conj. 和, 与; [计] 与".to_owned();
+        m.corrected = "be".to_owned();
+        m.error_type = Some("词义混淆".to_owned());
+        let (p, s) = mistake_summary_text(&m);
+        assert_eq!(p, "目标词：be  ·  误选释义：conj. 和, 与; [计] 与");
+        assert!(s.is_none(), "short vocab gloss fits on one line");
+
+        m.source = Some(MistakeSource::Spelling);
+        m.original = "beybey".to_owned();
+        m.corrected = "bye-bye".to_owned();
+        let (p2, s2) = mistake_summary_text(&m);
+        assert!(p2.contains("beybey") && p2.contains("bye-bye") && p2.contains('→'));
+        assert!(s2.is_none());
+
+        let long_sentence = "This is a fairly long English sentence that definitely exceeds forty-four characters easily.";
+        m.original = long_sentence.to_owned();
+        m.corrected =
+            "Corrected version of this longer sentence also exceeds forty-four characters easily."
+                .to_owned();
+        let (p3, s3) = mistake_summary_text(&m);
+        assert!(p3.starts_with("原句："));
+        assert!(s3.unwrap().starts_with("建议："));
+    }
+}

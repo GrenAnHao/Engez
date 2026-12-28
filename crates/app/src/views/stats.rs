@@ -2,12 +2,12 @@ use std::rc::Rc;
 
 use antd_rune::icons;
 use antd_rune::prelude::*;
-use english_core::CardType;
+use english_core::{CardType, mistake_display_tag_label, mistake_summary_text};
 use rune::{El, col, el, row, text};
 
 use crate::events::{AsyncStatus, ErrorScope};
 use crate::state::AppState;
-use crate::views::common::{card_type_label, elevated_card, empty_block};
+use crate::views::common::{card_type_label, elevated_card, empty_block, subtle_tag_pill};
 
 pub fn render_export_feedback(s: &AppState, ui: &UiCtx) -> Option<El> {
     match &s.export_status {
@@ -162,53 +162,78 @@ pub fn render_unresolved_mistakes_card(s: &AppState, ui: &UiCtx) -> Option<El> {
     if unresolved.is_empty() {
         return None;
     }
+    let total = unresolved.len();
 
-    let list = col().gap(12.0).children(unresolved.into_iter().map(|m| {
+    // Dense single-line rows for short items (tag pill inline with text, plain `text` instead of
+    // margin-carrying `Paragraph`, compact button), 2 tight lines only for long sentences.
+    let list = col().gap(6.0).children(unresolved.into_iter().map(|m| {
         let mid = m.id;
-        el().w_full()
-            .radius(8.0)
-            .fill(theme.color_fill_quaternary)
-            .border_sides([0.0, 0.0, 0.0, 3.0], theme.warning.base)
-            .px(16.0)
-            .py(14.0)
+        let tag_label = mistake_display_tag_label(m);
+        let (primary, secondary) = mistake_summary_text(m);
+        el().key(format!("stats-mistake-item-{mid}"))
+            .w_full()
+            .radius(6.0)
+            .fill(theme.color_bg_container)
+            .border(1.0, theme.color_border_secondary)
+            .px(10.0)
+            .py(6.0)
             .child(
-                col()
+                row()
                     .w_full()
-                    .gap(8.0)
+                    .justify_between()
+                    .center_y()
+                    .gap(10.0)
                     .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .center_y()
-                            .child(
-                                m.error_type
-                                    .as_deref()
-                                    .map(|et| Tag::new(et).color(TagColor::Warning).build(ui))
-                                    .unwrap_or_else(|| {
-                                        Tag::new("未分类").color(TagColor::Default).build(ui)
-                                    }),
-                            )
-                            .child(
-                                Button::new("标记已解决")
-                                    .key(format!("stats-resolve-{mid}"))
-                                    .icon(&icons::CHECK_CIRCLE)
-                                    .size(ComponentSize::Small)
-                                    .on_press(move |st: &mut AppState| {
-                                        st.resolve_mistake(mid);
-                                    })
-                                    .build(ui),
-                            ),
+                        el().grow(1.0).flex_basis(0.0).shrink().min_w(0.0).child(
+                            col()
+                                .w_full()
+                                .shrink()
+                                .gap(2.0)
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .center_y()
+                                        .gap(8.0)
+                                        .child(
+                                            el().shrink_by(0.0)
+                                                .child(subtle_tag_pill(tag_label, ui)),
+                                        )
+                                        .child(
+                                            el().key(format!("stats-mistake-primary-{mid}"))
+                                                .grow(1.0)
+                                                .flex_basis(0.0)
+                                                .shrink()
+                                                .min_w(0.0)
+                                                .child(
+                                                    text(primary)
+                                                        .font(theme.font_base())
+                                                        .color(theme.color_text)
+                                                        .w_full()
+                                                        .wrap(),
+                                                ),
+                                        ),
+                                )
+                                .children(secondary.map(|sec| {
+                                    text(sec)
+                                        .font(theme.font_sm())
+                                        .color(theme.color_text_secondary)
+                                        .w_full()
+                                        .wrap()
+                                })),
+                        ),
                     )
                     .child(
-                        Paragraph::new(format!("原句：{}", m.original))
-                            .secondary()
-                            .build(ui),
-                    )
-                    .child(
-                        text(format!("建议：{}", m.corrected))
-                            .font(theme.font_base())
-                            .color(theme.color_text)
-                            .wrap(),
+                        el().shrink_by(0.0).child(
+                            Button::new("标记已解决")
+                                .key(format!("stats-resolve-{mid}"))
+                                .icon(&icons::CHECK_CIRCLE)
+                                .size(ComponentSize::Small)
+                                .text_btn()
+                                .on_press(move |st: &mut AppState| {
+                                    st.resolve_mistake(mid);
+                                })
+                                .build(ui),
+                        ),
                     ),
             )
     }));
@@ -216,7 +241,7 @@ pub fn render_unresolved_mistakes_card(s: &AppState, ui: &UiCtx) -> Option<El> {
     Some(elevated_card(
         Card::new()
             .key("stats-mistakes-list-card")
-            .title("未解决错误明细")
+            .title(format!("未解决错误明细（共 {total} 条）"))
             .extra(
                 Button::new("开始离线回炉")
                     .key("stats-start-remediation-btn")

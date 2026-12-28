@@ -39,6 +39,59 @@ pub struct WordLookupState {
     pub state: Option<UserWordState>,
 }
 
+/// Converts low-level OpenAI TTS errors (which may embed raw JSON bodies with request IDs) into a
+/// concise actionable Chinese reason plus a cooldown duration so repeated clicks don't spam broken
+/// endpoints. Never includes raw JSON braces.
+pub fn friendly_tts_fallback_reason(err_text: &str) -> (String, i64) {
+    let lower = err_text.to_ascii_lowercase();
+    if lower.contains("404") || lower.contains("not_found_error") {
+        (
+            "当前 AI 接口不支持语音合成（404），已自动改用本地语音；如需在线语音请在「成长与设置」配置支持 TTS 的接口，或将语音模式切为本地".to_owned(),
+            10 * 60 * 1000,
+        )
+    } else if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("invalid_api_key")
+        || lower.contains("unauthorized")
+    {
+        (
+            "在线语音鉴权失败（请检查 API Key 与 TTS 权限），已自动回退本地语音".to_owned(),
+            10 * 60 * 1000,
+        )
+    } else if lower.contains("429") || lower.contains("rate_limit") {
+        (
+            "在线语音请求过于频繁（限流），已自动回退本地语音".to_owned(),
+            60_000,
+        )
+    } else if lower.contains("timeout") || lower.contains("timed out") || err_text.contains("超时")
+    {
+        ("在线语音请求超时，已自动回退本地语音".to_owned(), 60_000)
+    } else if err_text.contains('{') {
+        (
+            "在线语音服务返回异常响应，已自动回退本地语音".to_owned(),
+            60_000,
+        )
+    } else {
+        let cleaned = err_text
+            .split("({")
+            .next()
+            .unwrap_or(err_text)
+            .split('{')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let short: String = cleaned.chars().take(48).collect();
+        if short.is_empty() {
+            ("在线语音暂不可用，已自动回退本地语音".to_owned(), 60_000)
+        } else {
+            (
+                format!("在线语音暂不可用（{short}），已自动回退本地语音"),
+                60_000,
+            )
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OnboardingState {
     pub step: usize,
@@ -805,6 +858,10 @@ impl AppState {
         prof.tts_mode = mode;
         prof.updated_at = now_utc_ms();
         self.profile.tts_mode = mode;
+        self.openai_tts_cooldown_until_ms = 0;
+        if mode == TtsMode::Local {
+            self.tts_state.notice = None;
+        }
         if mode == TtsMode::Local
             && let Ok(mut hybrid) = self.hybrid_audio.lock()
         {
@@ -1010,6 +1067,11 @@ impl AppState {
                     return;
                 }
 
+                if now_utc_ms() < self.openai_tts_cooldown_until_ms {
+                    self.speak_local_now(trimmed, rate, line_idx);
+                    return;
+                }
+
                 let ai = Arc::clone(&self.ai);
                 let tx = self.event_tx.clone();
                 let waker = self.waker.clone();
@@ -1054,9 +1116,11 @@ impl AppState {
                             }
                         }
                         Err(e) => {
+                            let (reason, _cooldown_ms) =
+                                friendly_tts_fallback_reason(&e.to_string());
                             let _ = tx.send(AppEvent::TtsFallbackLocal {
                                 text: text_owned,
-                                reason: format!("在线神经语音不可用（{e}），已自动回退本地语音"),
+                                reason,
                                 line_idx,
                             });
                         }
@@ -2737,6 +2801,62 @@ impl AppState {
     }
 
     pub fn lookup_word_token(
+        &mut self,
+        surface: String,
+        context: String,
+        line_idx: usize,
+        tok_idx: usize,
+    ) {
+        self.lookup_return_to = None;
+        self.lookup_word_token_keep_return(surface, context, line_idx, tok_idx);
+    }
+
+    /// Looks up a word clicked inside the current popover's example sentence without moving the
+    /// popover anchor: replaces popover content in place and remembers how to return to parent word.
+    pub fn lookup_example_word_in_popover(&mut self, word: String, example_context: String) {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let current = if self.route == NavRoute::GuidedSession {
+            self.guided.as_ref().and_then(|g| g.lookup_popover.as_ref())
+        } else {
+            self.reader_lookup_popover.as_ref()
+        };
+        if let Some(lp) = current {
+            let (line_idx, tok_idx, cur_surface, cur_context) = (
+                lp.line_idx,
+                lp.tok_idx,
+                lp.surface.clone(),
+                lp.context.clone(),
+            );
+            if !trimmed.eq_ignore_ascii_case(cur_surface.trim()) {
+                if self.lookup_return_to.is_none() {
+                    self.lookup_return_to = Some((cur_surface, cur_context));
+                }
+                self.lookup_word_token_keep_return(word, example_context, line_idx, tok_idx);
+            }
+        } else {
+            self.lookup_word_token(word, example_context, 0, 0);
+        }
+    }
+
+    /// Returns popover back to the parent word after viewing a clicked example-sentence word.
+    pub fn restore_lookup_parent(&mut self) {
+        if let Some((surface, context)) = self.lookup_return_to.take() {
+            let current = if self.route == NavRoute::GuidedSession {
+                self.guided.as_ref().and_then(|g| g.lookup_popover.as_ref())
+            } else {
+                self.reader_lookup_popover.as_ref()
+            };
+            let (line_idx, tok_idx) = current
+                .map(|lp| (lp.line_idx, lp.tok_idx))
+                .unwrap_or((0, 0));
+            self.lookup_word_token_keep_return(surface, context, line_idx, tok_idx);
+        }
+    }
+
+    fn lookup_word_token_keep_return(
         &mut self,
         surface: String,
         context: String,

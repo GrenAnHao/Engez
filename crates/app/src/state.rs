@@ -293,6 +293,8 @@ pub struct AppState {
     pub graded_reader_unit_id: Option<String>,
     pub graded_reader_show_translation: bool,
     pub reader_lookup_popover: Option<WordLookupState>,
+    pub lookup_return_to: Option<(String, String)>,
+    pub openai_tts_cooldown_until_ms: i64,
 
     // v2 Graded Listening & Roleplay
     pub graded_listening: GradedListeningState,
@@ -562,6 +564,8 @@ impl AppState {
             graded_reader_unit_id: None,
             graded_reader_show_translation: true,
             reader_lookup_popover: None,
+            lookup_return_to: None,
+            openai_tts_cooldown_until_ms: 0,
             graded_listening: GradedListeningState::default(),
             roleplay: RoleplayState::default(),
             word_state_filter: None,
@@ -1609,6 +1613,8 @@ impl AppState {
                 }
             }
             AppEvent::AiConfigSaved { config, sources } => {
+                self.openai_tts_cooldown_until_ms = 0;
+                self.tts_state.notice = None;
                 self.ai_config = config;
                 self.ai_config_sources = sources;
                 self.toast_keyed(
@@ -1627,6 +1633,7 @@ impl AppState {
                 text,
                 line_idx,
             } => {
+                self.tts_state.notice = None;
                 let rate = self.profile.tts_rate.clamp(0.5, 1.5);
                 if let Ok(mut hybrid) = self.hybrid_audio.lock() {
                     hybrid.set_rate(rate);
@@ -1642,10 +1649,29 @@ impl AppState {
             } => {
                 self.logger
                     .warn(&format!("TTS fallback to local: {reason}"));
-                self.tts_state.notice = Some(reason.clone());
-                self.toast_keyed("tts-fallback", NoticeKind::Warning, reason);
+                self.openai_tts_cooldown_until_ms =
+                    if reason.contains("（404）") || reason.contains("鉴权失败") {
+                        now_utc_ms() + 10 * 60 * 1000
+                    } else if reason.contains("缓存写入失败") {
+                        0
+                    } else {
+                        now_utc_ms() + 60_000
+                    };
                 let rate = self.profile.tts_rate.clamp(0.5, 1.5);
+                // Play local first; speak_local_now may overwrite notice if local engine is unavailable.
                 self.speak_local_now(&text, rate, line_idx);
+                let local_also_failed = self
+                    .tts_state
+                    .notice
+                    .as_deref()
+                    .is_some_and(|n| n != reason);
+                let shown_reason = if local_also_failed {
+                    format!("{reason}（本地语音引擎当前也不可用）")
+                } else {
+                    reason
+                };
+                self.tts_state.notice = Some(shown_reason.clone());
+                self.toast_keyed("tts-fallback", NoticeKind::Warning, shown_reason);
             }
             AppEvent::MistakeQueueReady { cards } => {
                 self.review_queue = cards;

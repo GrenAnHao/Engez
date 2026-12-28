@@ -15,6 +15,39 @@ pub fn soft_shadow(mut target: El, theme: &AntTheme) -> El {
     target
 }
 
+/// Compact high-contrast tag pill using theme primary tokens (readable in both light and dark mode,
+/// avoiding low-contrast yellow-on-yellow tag colors).
+pub fn subtle_tag_pill(label: impl Into<String>, ui: &UiCtx) -> El {
+    let theme = ui.theme();
+    el().shrink_by(0.0)
+        .radius(4.0)
+        .fill(theme.primary.bg)
+        .border(1.0, theme.primary.border)
+        .px(6.0)
+        .py(1.0)
+        .child(
+            text(label.into())
+                .font(TextStyle::new(12.0, 500.0).lh(16.0))
+                .color(theme.primary.text),
+        )
+}
+
+/// Neutral high-contrast secondary pill for word familiarity state labels.
+pub fn subtle_state_pill(label: impl Into<String>, ui: &UiCtx) -> El {
+    let theme = ui.theme();
+    el().shrink_by(0.0)
+        .radius(4.0)
+        .fill(theme.color_fill_secondary)
+        .border(1.0, theme.color_border_secondary)
+        .px(6.0)
+        .py(1.0)
+        .child(
+            text(label.into())
+                .font(TextStyle::new(12.0, 500.0).lh(16.0))
+                .color(theme.color_text_secondary),
+        )
+}
+
 /// Standard page wrapper with optional eyebrow label, level-2 title, subtitle, action slot, and airy rhythm.
 pub fn page(
     ui: &UiCtx,

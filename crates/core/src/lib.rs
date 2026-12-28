@@ -44,7 +44,8 @@ pub use mistakes::{
     MistakeRemediationSession, MistakeTagInsight, RemediationDrillKind, RemediationItem,
     SpellingErrorPattern, apply_remediation_transition, apply_remediation_transition_with_date,
     classify_spelling_error, compute_mistake_insights, compute_mistake_insights_with_boundary,
-    error_tag_label_zh, mistake_dedup_key, next_remediation_drill_kind, normalize_mistake_key,
+    error_tag_label_zh, mistake_dedup_key, mistake_display_tag_label, mistake_summary_text,
+    next_remediation_drill_kind, normalize_mistake_key,
 };
 pub use phonetics::{
     ArticulationProfile, CmuEntry, CmuPronunciationInfo, CuratedMinimalPair, DiagnosticQuestion,

@@ -9,7 +9,7 @@ use rune::{Cursor, El, TextStyle, col, el, row, text};
 use crate::events::AsyncStatus;
 use crate::state::{AppState, format_mm_ss};
 use crate::views::common::{
-    card_type_label, render_recording_level_meter, render_wavy_diff_panel, soft_shadow,
+    card_type_label, render_recording_level_meter, render_wavy_diff_panel, subtle_tag_pill,
     wavy_error_input,
 };
 
@@ -192,15 +192,7 @@ fn render_inner(
                         .color(TagColor::Processing)
                         .build(ui),
                 )
-                .child(
-                    Tag::new(challenge.drill_kind.label_zh())
-                        .color(match challenge.drill_kind {
-                            WarmupDrillKind::Choice => TagColor::Success,
-                            WarmupDrillKind::Typing => TagColor::Warning,
-                            WarmupDrillKind::Voice => TagColor::Error,
-                        })
-                        .build(ui),
-                ),
+                .child(subtle_tag_pill(challenge.drill_kind.label_zh(), ui)),
         )
         .child(
             row()
@@ -306,7 +298,10 @@ fn render_inner(
     let show_cloze = matches!(
         challenge.drill_kind,
         WarmupDrillKind::Choice | WarmupDrillKind::Typing
-    ) && challenge.cloze_example.is_some();
+    ) && challenge
+        .cloze_example
+        .as_deref()
+        .is_some_and(|c| c.contains("____"));
 
     let prompt_box = el()
         .w_full()
@@ -328,6 +323,7 @@ fn render_inner(
                                 text(instruction)
                                     .font(theme.font_sm())
                                     .color(theme.color_text_secondary)
+                                    .w_full()
                                     .wrap(),
                             ),
                         )
@@ -352,6 +348,7 @@ fn render_inner(
                     text(prompt_main)
                         .font(TextStyle::new(26.0, 600.0).lh(34.0))
                         .color(theme.color_text)
+                        .w_full()
                         .wrap(),
                 )
                 .children(prompt_meta_row)
@@ -363,6 +360,7 @@ fn render_inner(
                         text(&meta.meaning_zh)
                             .font(theme.font_base())
                             .color(theme.color_text_secondary)
+                            .w_full()
                             .wrap()
                     }),
                 )
@@ -373,6 +371,7 @@ fn render_inner(
                     ))
                     .font(theme.font_sm())
                     .color(theme.color_text_secondary)
+                    .w_full()
                     .wrap()
                 })),
         );
@@ -382,7 +381,8 @@ fn render_inner(
             let Some(choice) = challenge.choice.as_ref() else {
                 return col().child(Text::new("选项生成失败").secondary().build(ui));
             };
-            let option_cols = choice.options.iter().enumerate().map(|(oi, opt)| {
+            let mut option_cards: Vec<El> = Vec::with_capacity(choice.options.len());
+            for (oi, opt) in choice.options.iter().enumerate() {
                 let badge = (oi + 1).to_string();
                 let is_picked = selected_choice == Some(oi);
                 let is_correct = oi == choice.correct_index;
@@ -426,28 +426,38 @@ fn render_inner(
                 let mut opt_card = el()
                     .key(format!("{key_prefix}-choice-{oi}"))
                     .w_full()
-                    .radius(10.0)
+                    .radius(8.0)
                     .fill(bg)
                     .border(1.0, border)
-                    .px(16.0)
-                    .py(14.0)
+                    .px(12.0)
+                    .py(10.0)
                     .child(
                         row()
                             .w_full()
                             .center_y()
-                            .gap(12.0)
+                            .gap(10.0)
                             .child(
                                 el().w(26.0)
                                     .h(26.0)
+                                    .shrink_by(0.0)
                                     .radius(6.0)
                                     .fill(badge_bg)
                                     .center()
                                     .child(text(badge).font(theme.font_strong()).color(badge_fg)),
                             )
                             .child(
-                                el().grow(1.0).min_w(0.0).child(
-                                    text(opt).font(theme.font_base()).color(text_color).wrap(),
-                                ),
+                                el().key(format!("{key_prefix}-choice-text-{oi}"))
+                                    .grow(1.0)
+                                    .flex_basis(0.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .child(
+                                        text(opt)
+                                            .font(theme.font_base())
+                                            .color(text_color)
+                                            .w_full()
+                                            .wrap(),
+                                    ),
                             ),
                     );
                 if !evaluated {
@@ -462,13 +472,38 @@ fn render_inner(
                                 }
                             });
                 }
-                Col::new(12, soft_shadow(opt_card, theme))
-            });
+                option_cards.push(opt_card);
+            }
+
+            // Plain flex rows with `flex_basis(0)` + `shrink()` prevent long text from measuring at
+            // full single-line width (Rune defaults flex-shrink to 0), eliminating overflow.
+            let mut option_rows = col().w_full().gap(10.0);
+            let mut cards_iter = option_cards.into_iter();
+            while let Some(first) = cards_iter.next() {
+                let second = cards_iter.next();
+                let right_cell = match second {
+                    Some(sc) => el().grow(1.0).flex_basis(0.0).shrink().min_w(0.0).child(sc),
+                    None => el().grow(1.0).flex_basis(0.0).shrink().min_w(0.0),
+                };
+                option_rows = option_rows.child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .child(
+                            el().grow(1.0)
+                                .flex_basis(0.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .child(first),
+                        )
+                        .child(right_cell),
+                );
+            }
 
             col()
                 .w_full()
                 .gap(12.0)
-                .child(Row::new().gutter(12.0, 12.0).cols(option_cols).build(ui))
+                .child(option_rows)
                 .children((!evaluated).then(|| {
                     row().justify_end().child(
                         Button::new("不会，直接看答案")
@@ -806,12 +841,14 @@ fn render_inner(
                                         text(&meta.english_target)
                                             .font(theme.font_lg_strong())
                                             .color(theme.color_text)
+                                            .w_full()
                                             .wrap(),
                                     )
                                     .children(meta.phonetic.as_deref().map(|ph| {
                                         text(ph)
                                             .font(theme.font_sm())
                                             .color(theme.color_text_secondary)
+                                            .w_full()
                                             .wrap()
                                     })),
                             )
@@ -833,12 +870,19 @@ fn render_inner(
                                 ),
                             ),
                     )
-                    .children((!meta.meaning_zh.is_empty()).then(|| {
-                        text(&meta.meaning_zh)
-                            .font(theme.font_base())
-                            .color(theme.color_text)
-                            .wrap()
-                    }))
+                    .children(
+                        (!meta.meaning_zh.is_empty()
+                            && meta.meaning_zh.trim() != meta.english_target.trim()
+                            && meta.phonetic.as_deref().map(str::trim)
+                                != Some(meta.meaning_zh.trim()))
+                        .then(|| {
+                            text(&meta.meaning_zh)
+                                .font(theme.font_base())
+                                .color(theme.color_text)
+                                .w_full()
+                                .wrap()
+                        }),
+                    )
                     .children(meta.example_en.as_deref().map(|ex| {
                         col()
                             .gap(2.0)
@@ -846,12 +890,14 @@ fn render_inner(
                                 text(ex)
                                     .font(theme.font_sm())
                                     .color(theme.color_text_secondary)
+                                    .w_full()
                                     .wrap(),
                             )
                             .children(meta.example_zh.as_deref().map(|ez| {
                                 text(ez)
                                     .font(theme.font_sm())
                                     .color(theme.color_text_tertiary)
+                                    .w_full()
                                     .wrap()
                             }))
                     })),

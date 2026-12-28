@@ -8,7 +8,7 @@ use rune::{Cursor, El, TextStyle, col, el, row, text};
 
 use crate::state::{AppState, GrowthTab, NavRoute};
 use crate::state_v2::WordLookupState;
-use crate::views::common::{elevated_card_pad, soft_shadow};
+use crate::views::common::{elevated_card_pad, soft_shadow, subtle_state_pill, subtle_tag_pill};
 
 /// Renders a paragraph of `UnitLine` text as clickable LingQ-style tokens with an anchored
 /// offline lookup `Popover` on the currently selected token.
@@ -107,10 +107,11 @@ pub fn render_clickable_line(
                 pop_content,
             )
             .title(lookup_title(lookup))
-            .width(340.0)
+            .width(380.0)
             .open(true)
             .placement(Placement::Bottom)
             .on_close::<AppState>(move |st, _| {
+                st.lookup_return_to = None;
                 if close_is_guided {
                     if let Some(gs) = st.guided.as_mut() {
                         gs.lookup_popover = None;
@@ -171,6 +172,7 @@ pub fn render_clickable_line(
             text(&line.translation)
                 .font(theme.font_sm())
                 .color(theme.color_text_secondary)
+                .w_full()
                 .wrap(),
         );
     }
@@ -216,7 +218,7 @@ fn lookup_title(lookup: &WordLookupState) -> String {
     }
 }
 
-fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState) -> El {
+pub fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState) -> El {
     let lemma = lookup
         .entry
         .as_ref()
@@ -237,38 +239,25 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
         });
     let example = lookup.entry.as_ref().and_then(|e| e.example_en.clone());
 
-    let mut meta_tags = Vec::new();
+    let theme = ui.theme();
+    let mut meta_tags: Vec<El> = Vec::new();
     if let Some(ref entry) = lookup.entry {
         if let Some(ref pos) = entry.pos {
-            meta_tags.push(Tag::new(pos).color(TagColor::Default).build(ui));
+            meta_tags.push(subtle_tag_pill(pos.clone(), ui));
         }
         if let Some(cefr) = entry.cefr {
-            meta_tags.push(
-                Tag::new(cefr.as_str())
-                    .color(cefr_tag_color(cefr))
-                    .build(ui),
-            );
+            meta_tags.push(subtle_tag_pill(cefr.as_str(), ui));
         }
         for label in entry_tag_labels(entry) {
-            meta_tags.push(Tag::new(label).color(TagColor::Warning).build(ui));
+            meta_tags.push(subtle_tag_pill(label, ui));
         }
     }
-    meta_tags.push(
-        Tag::new(current_state.label_zh())
-            .color(match current_state {
-                WordFamiliarity::Known => TagColor::Success,
-                WordFamiliarity::Learning => TagColor::Warning,
-                WordFamiliarity::Ignored => TagColor::Default,
-                WordFamiliarity::New => TagColor::Processing,
-            })
-            .build(ui),
-    );
-    let meta = Flex::new()
-        .wrap(true)
-        .align(FlexAlign::Center)
-        .gap(FlexGap::Px(6.0))
-        .children(meta_tags)
-        .build(ui);
+    meta_tags.push(subtle_state_pill(current_state.label_zh(), ui));
+    let tags_row = el()
+        .w_full()
+        .shrink()
+        .min_w(0.0)
+        .child(row().w_full().flex_wrap().gap(6.0).children(meta_tags));
 
     let trimmed_surface = lookup.surface.trim();
     let surface_sample = (!trimmed_surface.is_empty()).then(|| trimmed_surface.to_owned());
@@ -323,84 +312,81 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
             } else {
                 "高频搭配"
             };
-            let badge_color = if dp.from_unit {
-                TagColor::Processing
-            } else {
-                TagColor::Success
-            };
-            items_col =
-                items_col.child(
-                    el().w_full()
-                        .radius(6.0)
-                        .fill(theme.color_bg_container)
-                        .border(1.0, theme.color_border_secondary)
-                        .padding(8.0)
-                        .child(
-                            col()
-                                .w_full()
-                                .gap(4.0)
-                                .child(
-                                    row()
-                                        .w_full()
-                                        .justify_between()
-                                        .center_y()
-                                        .gap(6.0)
-                                        .child(
-                                            el().grow(1.0).min_w(0.0).child(
-                                                text(&dp.phrase)
-                                                    .font(theme.font_strong())
-                                                    .color(theme.color_text)
-                                                    .wrap(),
-                                            ),
-                                        )
-                                        .child(el().shrink_by(0.0).child(
-                                            Tag::new(badge_label).color(badge_color).build(ui),
-                                        )),
-                                )
-                                .child(
-                                    text(&dp.meaning_zh)
-                                        .font(theme.font_sm())
-                                        .color(theme.color_text)
-                                        .wrap(),
-                                )
-                                .children(dp.note.as_deref().map(|n| {
-                                    text(n)
-                                        .font(theme.font_sm())
-                                        .color(theme.color_text_secondary)
-                                        .wrap()
-                                }))
-                                .child(
-                                    row()
-                                        .gap(6.0)
-                                        .center_y()
-                                        .child(
-                                            Button::new("朗读")
-                                                .key(format!("pop-phrase-tts-{lemma}-{pi}"))
-                                                .size(ComponentSize::Small)
-                                                .text_btn()
-                                                .icon(&icons::PLAY_CIRCLE)
-                                                .on_press(move |st: &mut AppState| {
-                                                    st.speak_english(&speak_p);
-                                                })
-                                                .build(ui),
-                                        )
-                                        .child(
-                                            Button::new("短语入复习")
-                                                .key(format!("pop-phrase-rev-{lemma}-{pi}"))
-                                                .size(ComponentSize::Small)
-                                                .on_press(move |st: &mut AppState| {
-                                                    st.add_word_to_review(
-                                                        add_p.clone(),
-                                                        add_m.clone(),
-                                                        Some(add_ctx.clone()),
-                                                        Some("phrase".to_owned()),
-                                                    );
-                                                })
-                                                .build(ui),
+            items_col = items_col.child(
+                el().w_full()
+                    .radius(6.0)
+                    .fill(theme.color_bg_container)
+                    .border(1.0, theme.color_border_secondary)
+                    .padding(8.0)
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(4.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .center_y()
+                                    .gap(6.0)
+                                    .child(
+                                        el().grow(1.0).flex_basis(0.0).shrink().min_w(0.0).child(
+                                            text(&dp.phrase)
+                                                .font(theme.font_strong())
+                                                .color(theme.color_text)
+                                                .w_full()
+                                                .wrap(),
                                         ),
-                                ),
-                        ),
-                );
+                                    )
+                                    .child(
+                                        el().shrink_by(0.0).child(subtle_tag_pill(badge_label, ui)),
+                                    ),
+                            )
+                            .child(
+                                text(&dp.meaning_zh)
+                                    .font(theme.font_sm())
+                                    .color(theme.color_text)
+                                    .w_full()
+                                    .wrap(),
+                            )
+                            .children(dp.note.as_deref().map(|n| {
+                                text(n)
+                                    .font(theme.font_sm())
+                                    .color(theme.color_text_secondary)
+                                    .w_full()
+                                    .wrap()
+                            }))
+                            .child(
+                                row()
+                                    .gap(6.0)
+                                    .center_y()
+                                    .child(
+                                        Button::new("朗读")
+                                            .key(format!("pop-phrase-tts-{lemma}-{pi}"))
+                                            .size(ComponentSize::Small)
+                                            .text_btn()
+                                            .icon(&icons::PLAY_CIRCLE)
+                                            .on_press(move |st: &mut AppState| {
+                                                st.speak_english(&speak_p);
+                                            })
+                                            .build(ui),
+                                    )
+                                    .child(
+                                        Button::new("短语入复习")
+                                            .key(format!("pop-phrase-rev-{lemma}-{pi}"))
+                                            .size(ComponentSize::Small)
+                                            .on_press(move |st: &mut AppState| {
+                                                st.add_word_to_review(
+                                                    add_p.clone(),
+                                                    add_m.clone(),
+                                                    Some(add_ctx.clone()),
+                                                    Some("phrase".to_owned()),
+                                                );
+                                            })
+                                            .build(ui),
+                                    ),
+                            ),
+                    ),
+            );
         }
         el().w_full()
             .radius(8.0)
@@ -428,49 +414,190 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
                 .build(ui)
         });
 
-    col()
-        .w_full()
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .center_y()
-                .gap(8.0)
-                .child(el().grow(1.0).min_w(0.0).child(meta))
+    let mut root_col = col().w_full().gap(8.0);
+
+    if let Some((parent_surface, _)) = s.lookup_return_to.as_ref()
+        && !parent_surface.eq_ignore_ascii_case(&lookup.surface)
+    {
+        let back_label = format!("返回 {parent_surface}");
+        root_col = root_col.child(
+            el().w_full()
+                .radius(6.0)
+                .fill(theme.primary.bg)
+                .px(8.0)
+                .py(3.0)
                 .child(
-                    el().shrink_by(0.0).child(
-                        Button::new("朗读")
-                            .key(format!("pop-tts-{lemma}"))
-                            .size(ComponentSize::Small)
-                            .text_btn()
-                            .icon(&icons::PLAY_CIRCLE)
-                            .on_press(move |st: &mut AppState| st.speak_english(&speak_word))
-                            .build(ui),
-                    ),
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            el().grow(1.0).flex_basis(0.0).shrink().min_w(0.0).child(
+                                text("例句点词：正在查看当前词")
+                                    .font(theme.font_sm())
+                                    .color(theme.primary.text)
+                                    .w_full()
+                                    .wrap(),
+                            ),
+                        )
+                        .child(
+                            el().shrink_by(0.0).child(
+                                Button::new(back_label)
+                                    .key("pop-back-to-parent")
+                                    .size(ComponentSize::Small)
+                                    .text_btn()
+                                    .on_press(|st: &mut AppState| st.restore_lookup_parent())
+                                    .build(ui),
+                            ),
+                        ),
                 ),
-        )
-        .child(Paragraph::new(&meaning).build(ui))
-        .children(exchange_line)
-        .children(phrases_panel)
-        .children(example.map(|ex| {
-            let speak_ex = ex.clone();
-            row()
-                .w_full()
-                .justify_between()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    el().grow(1.0).min_w(0.0).child(
-                        Paragraph::new(&ex)
-                            .key(format!("pop-ex-{lemma}"))
-                            .secondary()
-                            .copyable_default()
-                            .build(ui),
-                    ),
-                )
-                .child(
-                    el().shrink_by(0.0).child(
+        );
+    }
+
+    root_col = root_col.child(tags_row);
+
+    root_col = root_col.child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(
+                el().grow(1.0).flex_basis(0.0).shrink().min_w(0.0).child(
+                    text(&meaning)
+                        .font(theme.font_base())
+                        .color(theme.color_text)
+                        .w_full()
+                        .wrap(),
+                ),
+            )
+            .child(
+                el().shrink_by(0.0).child(
+                    Button::new("朗读")
+                        .key(format!("pop-tts-{lemma}"))
+                        .size(ComponentSize::Small)
+                        .text_btn()
+                        .icon(&icons::PLAY_CIRCLE)
+                        .on_press(move |st: &mut AppState| st.speak_english(&speak_word))
+                        .build(ui),
+                ),
+            ),
+    );
+
+    if let Some(exchange) = exchange_line {
+        root_col = root_col.child(exchange);
+    }
+    if let Some(panel) = phrases_panel {
+        root_col = root_col.child(panel);
+    }
+
+    if let Some(ex) = example {
+        let speak_ex = ex.clone();
+        let ex_for_tokens = ex.clone();
+        let ex_trimmed = ex.trim().to_owned();
+        // Show a real Chinese translation when known (never machine-fabricate): entry example_zh
+        // -> curriculum unit line translation -> segment translation.
+        let ex_zh = lookup
+            .entry
+            .as_ref()
+            .and_then(|e| e.example_zh.as_deref())
+            .map(str::trim)
+            .filter(|z| !z.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                s.curriculum_units
+                    .iter()
+                    .flat_map(|u| u.payload.lines.iter())
+                    .find(|l| l.text.trim() == ex_trimmed && !l.translation.trim().is_empty())
+                    .map(|l| l.translation.trim().to_owned())
+            })
+            .or_else(|| {
+                s.segments_by_material
+                    .values()
+                    .flat_map(|segs| segs.iter())
+                    .find(|seg| {
+                        seg.text.trim() == ex_trimmed
+                            && seg
+                                .translation
+                                .as_deref()
+                                .is_some_and(|t| !t.trim().is_empty())
+                    })
+                    .and_then(|seg| seg.translation.as_deref().map(|t| t.trim().to_owned()))
+            });
+
+        let head_lower = lookup
+            .entry
+            .as_ref()
+            .map(|e| e.lemma.clone())
+            .unwrap_or_else(|| lookup.surface.trim().to_ascii_lowercase())
+            .to_ascii_lowercase();
+        let mut token_els: Vec<El> = Vec::new();
+        for (tok_idx, tok) in tokenize_for_reading(&ex_for_tokens).into_iter().enumerate() {
+            if !tok.is_word {
+                let trimmed = tok.raw.trim_matches(' ');
+                if !trimmed.is_empty() {
+                    token_els.push(
+                        text(trimmed)
+                            .font(TextStyle::new(13.5, 400.0).lh(22.0))
+                            .color(theme.color_text),
+                    );
+                }
+                continue;
+            }
+            let norm = tok
+                .normalized
+                .clone()
+                .unwrap_or_else(|| tok.raw.to_ascii_lowercase());
+            let is_current = norm.eq_ignore_ascii_case(&head_lower);
+            let surface_for_cb = tok.raw.clone();
+            let ctx_for_cb = ex.clone();
+            token_els.push(
+                el().key(format!("pop-ex-{lemma}-w{tok_idx}"))
+                    .px(3.0)
+                    .py(0.0)
+                    .shrink_by(0.0)
+                    .radius(4.0)
+                    .fill(if is_current {
+                        theme.primary.bg
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .cursor(Cursor::Pointer)
+                    .child(
+                        text(&tok.raw)
+                            .font(
+                                TextStyle::new(13.5, if is_current { 600.0 } else { 400.0 })
+                                    .lh(22.0),
+                            )
+                            .color(if is_current {
+                                theme.primary.text
+                            } else {
+                                theme.color_text
+                            }),
+                    )
+                    .on_press(move |st: &mut AppState| {
+                        st.lookup_example_word_in_popover(
+                            surface_for_cb.clone(),
+                            ctx_for_cb.clone(),
+                        );
+                    }),
+            );
+        }
+
+        let mut ex_col = col()
+            .w_full()
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(
+                        text("例句（点单词可查词义）")
+                            .font(theme.font_sm())
+                            .color(theme.color_text_tertiary),
+                    )
+                    .child(
                         Button::new("朗读例句")
                             .key(format!("pop-ex-tts-{lemma}"))
                             .size(ComponentSize::Small)
@@ -479,10 +606,46 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
                             .on_press(move |st: &mut AppState| st.speak_english(&speak_ex))
                             .build(ui),
                     ),
-                )
-        }))
+            )
+            .child(
+                el().key(format!("pop-ex-{lemma}"))
+                    .w_full()
+                    .shrink()
+                    .min_w(0.0)
+                    .child(row().w_full().flex_wrap().gap(3.0).children(token_els)),
+            );
+        if let Some(zh) = ex_zh {
+            ex_col = ex_col.child(
+                el().key(format!("pop-ex-zh-{lemma}"))
+                    .w_full()
+                    .shrink()
+                    .min_w(0.0)
+                    .child(
+                        text(zh)
+                            .font(theme.font_sm())
+                            .color(theme.color_text_secondary)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+
+        root_col = root_col.child(
+            el().w_full()
+                .shrink()
+                .min_w(0.0)
+                .radius(8.0)
+                .fill(theme.color_fill_quaternary)
+                .padding(10.0)
+                .child(ex_col),
+        );
+    }
+
+    root_col = root_col
         .child(
             row()
+                .w_full()
+                .flex_wrap()
                 .gap(6.0)
                 .child(
                     Button::new("认识")
@@ -529,6 +692,8 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
         )
         .child(
             row()
+                .w_full()
+                .flex_wrap()
                 .gap(8.0)
                 .child(
                     Button::new("加入复习")
@@ -561,7 +726,9 @@ fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupState)
                         .on_press(|st: &mut AppState| st.open_growth(GrowthTab::Settings))
                         .build(ui)
                 }),
-        )
+        );
+
+    root_col
 }
 
 pub fn render_offline_lookup_card(s: &AppState, ui: &UiCtx, lookup: &WordLookupState) -> El {
@@ -574,7 +741,10 @@ pub fn render_offline_lookup_card(s: &AppState, ui: &UiCtx, lookup: &WordLookupS
                     .key("reader-offline-lookup-close")
                     .text_btn()
                     .size(ComponentSize::Small)
-                    .on_press(|st: &mut AppState| st.reader_lookup_popover = None)
+                    .on_press(|st: &mut AppState| {
+                        st.reader_lookup_popover = None;
+                        st.lookup_return_to = None;
+                    })
                     .build(ui),
             )
             .child(build_lookup_popover_body(s, ui, lookup)),

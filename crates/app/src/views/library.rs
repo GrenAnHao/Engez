@@ -2,7 +2,7 @@ use antd_rune::icons;
 use antd_rune::prelude::*;
 use english_core::{
     ALL_ERROR_TAGS, MistakeSource, RemediationDrillKind, ShadowingSourceKind, WordFamiliarity,
-    compute_mistake_insights_with_boundary, error_tag_label_zh,
+    compute_mistake_insights_with_boundary, mistake_display_tag_label,
 };
 use rune::{El, TextStyle, col, el, row, text};
 
@@ -102,7 +102,7 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
                             .radius(10.0)
                             .fill(theme.color_bg_container)
                             .border(1.0, theme.color_border_secondary)
-                            .padding(14.0)
+                            .padding(10.0)
                             .child(
                                 row()
                                     .w_full()
@@ -537,7 +537,7 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
                                                                 TagColor::Error
                                                             }
                                                             MistakeSource::Listening => {
-                                                                TagColor::Warning
+                                                                TagColor::Processing
                                                             }
                                                             MistakeSource::Vocab => {
                                                                 TagColor::Success
@@ -546,21 +546,10 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
                                                         })
                                                         .build(ui)
                                                 }))
-                                                .children(m.error_tag.as_deref().map(|t| {
-                                                    Tag::new(error_tag_label_zh(t))
-                                                        .color(TagColor::Warning)
-                                                        .build(ui)
-                                                }))
-                                                .children(
-                                                    (m.error_tag.is_none())
-                                                        .then(|| {
-                                                            m.error_type.as_deref().map(|et| {
-                                                                Tag::new(et)
-                                                                    .color(TagColor::Warning)
-                                                                    .build(ui)
-                                                            })
-                                                        })
-                                                        .flatten(),
+                                                .child(
+                                                    Tag::new(mistake_display_tag_label(m))
+                                                        .color(TagColor::Processing)
+                                                        .build(ui),
                                                 )
                                                 .children((m.occurrence_count > 1).then(|| {
                                                     Tag::new(format!("×{}", m.occurrence_count))

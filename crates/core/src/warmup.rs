@@ -137,6 +137,16 @@ fn non_empty_trimmed(s: Option<&str>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn has_cjk(text: &str) -> bool {
+    text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+fn is_phonetic_like(text: &str) -> bool {
+    let t = text.trim();
+    (t.starts_with('/') && (t.ends_with('/') || (t.len() <= 16 && !t.contains(' '))))
+        || (t.starts_with('[') && t.ends_with(']'))
+}
+
 fn is_metadata_note(note: &str) -> bool {
     let t = note.trim();
     t.starts_with("听写缺失:")
@@ -214,17 +224,43 @@ pub fn extract_warmup_card_meta(
 
     match card.card_type {
         CardType::Word => {
-            let english_target = non_empty_trimmed(Some(&card.front))
-                .or_else(|| item.and_then(|i| non_empty_trimmed(Some(&i.text))))
+            let english_target = [
+                non_empty_trimmed(Some(&card.front)),
+                item.and_then(|i| non_empty_trimmed(Some(&i.text))),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|t| {
+                t.chars().any(|c| c.is_ascii_alphabetic()) && !has_cjk(t) && !is_phonetic_like(t)
+            })
+            .or_else(|| lexicon_entry.map(|e| e.lemma.trim().to_owned()))
+            .unwrap_or_default();
+            // Prefer an actual Chinese gloss across back / item translation / lexicon so legacy cards
+            // whose `back` accidentally holds an English definition never turn `meaning_zh` English.
+            let meaning_candidates = [
+                non_empty_trimmed(Some(&card.back)),
+                item.and_then(|i| non_empty_trimmed(i.translation.as_deref())),
+                lexicon_entry.and_then(|e| non_empty_trimmed(Some(&e.zh_meaning))),
+            ];
+            let meaning_zh = meaning_candidates
+                .iter()
+                .flatten()
+                .find(|s| has_cjk(s))
+                .cloned()
+                .or_else(|| meaning_candidates.into_iter().flatten().next())
                 .unwrap_or_default();
-            let meaning_zh = non_empty_trimmed(Some(&card.back))
-                .or_else(|| item.and_then(|i| non_empty_trimmed(i.translation.as_deref())))
-                .or_else(|| lexicon_entry.and_then(|e| non_empty_trimmed(Some(&e.zh_meaning))))
-                .unwrap_or_default();
+            // Only treat `item.note` as an English example sentence when it is neither a phonetic
+            // transcription ("/els/") nor a Chinese teaching note ("部门前用介词 in").
             let note_example = item
                 .and_then(|i| i.note.as_deref())
                 .map(str::trim)
-                .filter(|n| !n.is_empty() && !is_metadata_note(n))
+                .filter(|n| {
+                    !n.is_empty()
+                        && !is_metadata_note(n)
+                        && !is_phonetic_like(n)
+                        && !has_cjk(n)
+                        && n.split_whitespace().count() >= 2
+                })
                 .map(ToOwned::to_owned);
             let (example_en, example_zh) = if let Some(note_ex) = note_example {
                 let zh = lexicon_entry
@@ -405,9 +441,14 @@ fn build_choice_data(
 ) -> WarmupChoiceData {
     let mut rng = StdRng::seed_from_u64(seed_from_uuid(card.id));
 
+    let word_answer_is_zh = has_cjk(&meta.meaning_zh);
     let (instruction, prompt_text, show_audio_button, correct_value) = match card.card_type {
         CardType::Word => (
-            "请选择该英文对应的正确中文释义".to_owned(),
+            if word_answer_is_zh {
+                "请选择该英文对应的正确中文释义".to_owned()
+            } else {
+                "请选择该英文对应的正确英文释义".to_owned()
+            },
             meta.english_target.clone(),
             true,
             meta.meaning_zh.clone(),
@@ -438,6 +479,19 @@ fn build_choice_data(
 
     match card.card_type {
         CardType::Word => {
+            // Language consistency invariant: all options (correct answer + every distractor pool)
+            // must be in the same language class so CJK gloss choices never mix with English defs.
+            let lang_ok = |t: &str| -> bool {
+                let t = t.trim();
+                !t.is_empty() && !is_phonetic_like(t) && (has_cjk(t) == word_answer_is_zh)
+            };
+            let pick_answer = |e: &LexiconEntry| -> String {
+                if word_answer_is_zh {
+                    e.zh_meaning.clone()
+                } else {
+                    e.en_brief.clone().unwrap_or_default()
+                }
+            };
             let mut matched_pool: Vec<String> = lexicon
                 .iter()
                 .filter(|e| {
@@ -449,15 +503,20 @@ fn build_choice_data(
                         .is_some_and(|p| e.pos.as_deref() == Some(p));
                     same_cefr || same_pos
                 })
-                .map(|e| e.zh_meaning.clone())
+                .map(pick_answer)
+                .filter(|s| lang_ok(s))
                 .collect();
             let mut card_pool: Vec<String> = all_cards
                 .iter()
                 .filter(|c| c.id != card.id && c.card_type == CardType::Word)
                 .map(|c| c.back.clone())
+                .filter(|s| lang_ok(s))
                 .collect();
-            let mut remaining_lex: Vec<String> =
-                lexicon.iter().map(|e| e.zh_meaning.clone()).collect();
+            let mut remaining_lex: Vec<String> = lexicon
+                .iter()
+                .map(pick_answer)
+                .filter(|s| lang_ok(s))
+                .collect();
 
             // Pass 1: semantic deduplication across all pools.
             push_distractors_semantic(
