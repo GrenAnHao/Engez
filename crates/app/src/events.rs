@@ -95,6 +95,21 @@ pub struct MistakesSnapshot {
 }
 
 #[derive(Debug, Clone)]
+pub enum MistakeFailureKind {
+    Capture,
+    TagListening {
+        mistake_id: uuid::Uuid,
+        attempted_tag: String,
+        previous_error_tag: Option<String>,
+        previous_ui_tag: Option<String>,
+    },
+    Remediation {
+        previous_feedback: Option<crate::state_mistakes::RemediationFeedback>,
+        previous_session: Option<english_core::MistakeRemediationSession>,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub enum AppEvent {
     SnapshotLoaded(Box<AppSnapshot>),
     CardsAndStatsRefreshed(Box<CardsAndStatsSnapshot>),
@@ -126,6 +141,10 @@ pub enum AppEvent {
         next_due_ms: i64,
         requeue_card: Option<Card>,
         from_review_queue: bool,
+    },
+    CardRatingFailed {
+        card_id: Uuid,
+        message: String,
     },
     VocabUpdated {
         item_id: Uuid,
@@ -172,6 +191,11 @@ pub enum AppEvent {
         batch: Vec<LexiconEntry>,
     },
     WordStateUpdated(UserWordState),
+    WordStateWriteFailed {
+        lemma: String,
+        previous: Option<UserWordState>,
+        message: String,
+    },
     WordAddedToReview {
         lemma: String,
         created_new: bool,
@@ -274,6 +298,15 @@ pub enum AppEvent {
     MistakeUpdated {
         mistake: Mistake,
         toast: Option<String>,
+    },
+    MistakePersistenceFailed {
+        kind: MistakeFailureKind,
+        message: String,
+    },
+    ShadowingMissedWordsCaptureFinished {
+        requested: usize,
+        saved_count: usize,
+        failed_keys: Vec<String>,
     },
     ShadowingAnalysisReady {
         attempt_id: Uuid,

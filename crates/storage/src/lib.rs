@@ -16,8 +16,8 @@ use std::str::FromStr;
 use english_core::{
     Card, CardType, CurriculumUnit, DialogueSession, DialogueTurn, Item, ItemKind, LearnerProfile,
     LexiconEntry, Material, MaterialSourceType, Mistake, MistakeSource, PhonemeConfusionStat,
-    PhonemeProgress, PhoneticsDiagnosticRecord, Rating, Review, Segment, ShadowingAttempt,
-    SpeakingSession, UnitOrigin, UnitProgress, UserWordState, Wordbook,
+    PhonemeProgress, PhoneticsDiagnosticRecord, Rating, Review, ReviewOutcome, Segment,
+    ShadowingAttempt, SpeakingSession, UnitOrigin, UnitProgress, UserWordState, Wordbook,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -115,7 +115,9 @@ impl Storage {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
+        )?;
         Ok(Self {
             conn,
             db_path: Some(path.to_path_buf()),
@@ -123,6 +125,23 @@ impl Storage {
             external_ecdict: None,
             external_ecdict_count: None,
         })
+    }
+
+    /// Runs `f` inside a transaction on this connection, or joins the caller's open
+    /// transaction when already inside one (never emits a nested `BEGIN`).
+    /// Returning `Err` from `f` rolls back the transaction when this call opened it.
+    pub fn with_transaction<T>(
+        &self,
+        f: impl FnOnce(&Self) -> crate::Result<T>,
+    ) -> crate::Result<T> {
+        if self.conn.is_autocommit() {
+            let tx = self.conn.unchecked_transaction()?;
+            let out = f(self)?;
+            tx.commit()?;
+            Ok(out)
+        } else {
+            f(self)
+        }
     }
 
     pub fn schema_version(&self) -> Result<u32> {
@@ -722,42 +741,50 @@ impl Storage {
         lapses: i32,
         last_review: i64,
     ) -> Result<()> {
-        let affected = self.conn.execute(
-            "UPDATE cards
-             SET due = ?1, stability = ?2, difficulty = ?3, reps = ?4, lapses = ?5, last_review = ?6
-             WHERE id = ?7",
-            params![
-                due,
-                stability,
-                difficulty,
-                reps,
-                lapses,
-                last_review,
-                card_id.to_string()
-            ],
-        )?;
-        if affected == 0 {
-            return Err(StorageError::NotFound {
-                entity: "card",
-                id: card_id.to_string(),
-            });
-        }
-        Ok(())
+        update_card_schedule_full_on(
+            &self.conn,
+            card_id,
+            due,
+            stability,
+            difficulty,
+            reps,
+            lapses,
+            last_review,
+        )
     }
 
     pub fn insert_review(&self, r: &Review) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO reviews (id, card_id, rating, reviewed_at, elapsed_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                r.id.to_string(),
-                r.card_id.to_string(),
-                r.rating.as_i32(),
-                r.reviewed_at,
-                r.elapsed_ms,
-            ],
-        )?;
-        Ok(())
+        insert_review_on(&self.conn, r)
+    }
+
+    /// Atomically updates the card's FSRS schedule and inserts its review log row.
+    pub fn record_card_review_tx(
+        &self,
+        outcome: &ReviewOutcome,
+        review: &Review,
+    ) -> crate::Result<()> {
+        if review.card_id != outcome.card_id {
+            return Err(StorageError::Core(english_core::CoreError::SchedulerError(
+                format!(
+                    "review card_id {} does not match outcome card_id {}",
+                    review.card_id, outcome.card_id
+                ),
+            )));
+        }
+        self.with_transaction(|st| {
+            update_card_schedule_full_on(
+                &st.conn,
+                outcome.card_id,
+                outcome.next_due_ms,
+                outcome.stability,
+                outcome.difficulty,
+                outcome.reps,
+                outcome.lapses,
+                outcome.last_review,
+            )?;
+            insert_review_on(&st.conn, review)?;
+            Ok(())
+        })
     }
 
     pub fn list_reviews_since(&self, since_ms: i64) -> Result<Vec<Review>> {
@@ -1404,6 +1431,55 @@ fn query_all_reviews(conn: &Connection) -> Result<Vec<Review>> {
     rows.into_iter().map(parse_review).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn update_card_schedule_full_on(
+    conn: &Connection,
+    card_id: Uuid,
+    due: i64,
+    stability: f64,
+    difficulty: f64,
+    reps: i32,
+    lapses: i32,
+    last_review: i64,
+) -> Result<()> {
+    let affected = conn.execute(
+        "UPDATE cards
+         SET due = ?1, stability = ?2, difficulty = ?3, reps = ?4, lapses = ?5, last_review = ?6
+         WHERE id = ?7",
+        params![
+            due,
+            stability,
+            difficulty,
+            reps,
+            lapses,
+            last_review,
+            card_id.to_string()
+        ],
+    )?;
+    if affected == 0 {
+        return Err(StorageError::NotFound {
+            entity: "card",
+            id: card_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn insert_review_on(conn: &Connection, r: &Review) -> Result<()> {
+    conn.execute(
+        "INSERT INTO reviews (id, card_id, rating, reviewed_at, elapsed_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            r.id.to_string(),
+            r.card_id.to_string(),
+            r.rating.as_i32(),
+            r.reviewed_at,
+            r.elapsed_ms,
+        ],
+    )?;
+    Ok(())
+}
+
 fn query_all_mistakes(conn: &Connection) -> Result<Vec<Mistake>> {
     let mut stmt = conn.prepare(
         "SELECT id, original, corrected, error_type, source, material_id, created_at, resolved,
@@ -1426,4 +1502,29 @@ fn query_all_speaking_sessions(conn: &Connection) -> Result<Vec<SpeakingSession>
         .query_map([], |row| Ok(map_speaking_session_raw(row)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     rows.into_iter().map(parse_speaking_session).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_sets_synchronous_normal_on_storage_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("user-data.db");
+        let st = Storage::open(&db_path).expect("open storage");
+        let sync_mode: i64 = st
+            .conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .expect("query synchronous pragma");
+        assert_eq!(sync_mode, 1, "PRAGMA synchronous must be NORMAL (1)");
+        drop(st);
+
+        let reopened = Storage::open(&db_path).expect("reopen storage");
+        let sync_mode_reopened: i64 = reopened
+            .conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .expect("query synchronous pragma after reopen");
+        assert_eq!(sync_mode_reopened, 1);
+    }
 }

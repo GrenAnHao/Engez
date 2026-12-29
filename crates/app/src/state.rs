@@ -31,8 +31,8 @@ use crate::state_mistakes::MistakesUiState;
 use crate::state_phonetics::PhoneticsState;
 use crate::state_shadowing::ShadowingState;
 use crate::state_v2::{
-    GradedListeningState, GuidedSessionState, OnboardingState, RoleplayState, SettingsDraft,
-    TtsRuntimeState, WordLookupState,
+    GradedListeningState, GuidedSessionState, GuidedWarmupRateSnapshot, OnboardingState,
+    RoleplayState, SettingsDraft, TtsRuntimeState, WordLookupState,
 };
 use crate::wordbook_study::WordbookStudyState;
 
@@ -350,6 +350,10 @@ pub struct AppState {
 
     // Review Queue state
     pub review_queue: Vec<Card>,
+    pub review_rating_pending: HashSet<Uuid>,
+    pub guided_rate_snapshots: HashMap<Uuid, GuidedWarmupRateSnapshot>,
+    pub(crate) guided_warmup_last_rated_card: Option<Uuid>,
+    pub(crate) standalone_last_rated_card: Option<Uuid>,
     pub review_answer_shown: bool,
     pub review_session_done: usize,
     pub review_dictation_edit: TextEdit,
@@ -612,6 +616,10 @@ impl AppState {
             draft_card_type: CardType::Word,
             draft_source_material_id: None,
             review_queue: Vec::new(),
+            review_rating_pending: HashSet::new(),
+            guided_rate_snapshots: HashMap::new(),
+            guided_warmup_last_rated_card: None,
+            standalone_last_rated_card: None,
             review_answer_shown: false,
             review_session_done: 0,
             review_dictation_edit: TextEdit::default(),
@@ -1260,6 +1268,8 @@ impl AppState {
                 requeue_card,
                 from_review_queue,
             } => {
+                self.review_rating_pending.remove(&card_id);
+                self.guided_rate_snapshots.remove(&card_id);
                 if from_review_queue && self.review_queue.iter().any(|c| c.id == card_id) {
                     self.review_queue.retain(|c| c.id != card_id);
                     if let Some(card) = requeue_card {
@@ -1278,6 +1288,19 @@ impl AppState {
                     self.refresh_review_challenge();
                 }
                 self.refresh_cards_and_stats();
+            }
+            AppEvent::CardRatingFailed { card_id, message } => {
+                self.review_rating_pending.remove(&card_id);
+                self.logger
+                    .error(&format!("复习评分写库失败 (card={card_id}): {message}"));
+                if let Some(snap) = self.guided_rate_snapshots.remove(&card_id) {
+                    self.apply_guided_warmup_rate_rollback(snap);
+                    self.messages
+                        .error(format!("热身评分保存失败，已恢复本题，请重试：{message}"));
+                } else {
+                    self.messages
+                        .error(format!("评分保存失败，本题未提交，请重试：{message}"));
+                }
             }
             AppEvent::VocabUpdated {
                 item_id,
@@ -1457,6 +1480,23 @@ impl AppState {
                     let limit = self.profile.daily_new_words.max(1) as usize;
                     self.load_wordbook_batch(wb_id, limit);
                 }
+            }
+            AppEvent::WordStateWriteFailed {
+                lemma,
+                previous,
+                message,
+            } => {
+                match previous {
+                    Some(ws) => {
+                        self.word_states.insert(lemma.clone(), ws);
+                    }
+                    None => {
+                        self.word_states.remove(&lemma);
+                    }
+                }
+                self.logger
+                    .error(&format!("词态写库失败已回滚 (lemma={lemma}): {message}"));
+                self.messages.error(message);
             }
             AppEvent::WordAddedToReview {
                 lemma,
@@ -1778,6 +1818,9 @@ impl AppState {
             AppEvent::MistakeUpdated { mistake, toast } => {
                 self.apply_mistake_updated(mistake, toast);
             }
+            AppEvent::MistakePersistenceFailed { kind, message } => {
+                self.apply_mistake_write_failed(kind, message);
+            }
             AppEvent::ShadowingAnalysisReady {
                 attempt_id,
                 ref_analysis,
@@ -1803,6 +1846,13 @@ impl AppState {
                 self.shadowing_attempts.insert(0, attempt.clone());
                 self.shadowing.recent_attempts.insert(0, attempt);
                 self.shadowing.recent_attempts.truncate(12);
+            }
+            AppEvent::ShadowingMissedWordsCaptureFinished {
+                requested,
+                saved_count,
+                failed_keys,
+            } => {
+                self.apply_shadowing_missed_words_finished(requested, saved_count, failed_keys);
             }
             AppEvent::TtsCacheCleared(res) => {
                 self.on_tts_cache_cleared(res);
@@ -2750,6 +2800,12 @@ impl AppState {
         let Some(card) = self.current_review.clone() else {
             return;
         };
+        // Ignore repeat clicks/keys on the same current card while its rating is still pending.
+        if self.standalone_last_rated_card == Some(card.id)
+            && self.review_rating_pending.contains(&card.id)
+        {
+            return;
+        }
         let now_ms = now_utc_ms();
         if rating == english_core::Rating::Again {
             let (source, error_tag, detail_json, orig, corr) = match card.card_type {
@@ -2859,20 +2915,13 @@ impl AppState {
             updated
         });
 
+        self.review_rating_pending.insert(card.id);
+        self.standalone_last_rated_card = Some(card.id);
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<i64, String> {
                 let st = storage.lock().map_err(|e| e.to_string())?;
-                st.update_card_schedule_full(
-                    outcome.card_id,
-                    outcome.next_due_ms,
-                    outcome.stability,
-                    outcome.difficulty,
-                    outcome.reps,
-                    outcome.lapses,
-                    outcome.last_review,
-                )
-                .map_err(|e| e.to_string())?;
-                st.insert_review(&review).map_err(|e| e.to_string())?;
+                st.record_card_review_tx(&outcome, &review)
+                    .map_err(|e| e.to_string())?;
                 Ok(outcome.next_due_ms)
             })
             .await;
@@ -2887,17 +2936,15 @@ impl AppState {
                     });
                 }
                 Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Review,
+                    let _ = tx.send(AppEvent::CardRatingFailed {
+                        card_id: card.id,
                         message,
-                        retryable: true,
                     });
                 }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Review,
-                        message: e.to_string(),
-                        retryable: true,
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::CardRatingFailed {
+                        card_id: card.id,
+                        message: format!("评分后台任务异常：{join_err}"),
                     });
                 }
             }

@@ -233,6 +233,26 @@ impl Storage {
             .collect()
     }
 
+    pub fn update_shadowing_attempt_transcript(
+        &self,
+        id: uuid::Uuid,
+        transcript: Option<&str>,
+        missed_words: &[String],
+    ) -> crate::Result<()> {
+        let missed_json = serde_json::to_string(missed_words)?;
+        let affected = self.conn.execute(
+            "UPDATE shadowing_attempts SET transcript = ?1, missed_words_json = ?2 WHERE id = ?3",
+            params![transcript, missed_json, id.to_string()],
+        )?;
+        if affected == 0 {
+            return Err(StorageError::NotFound {
+                entity: "shadowing_attempt",
+                id: id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn delete_shadowing_attempt(&self, id: Uuid) -> Result<()> {
         let affected = self.conn.execute(
             "DELETE FROM shadowing_attempts WHERE id = ?1",

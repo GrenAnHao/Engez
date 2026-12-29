@@ -494,28 +494,30 @@ impl Storage {
         inc_lookup: bool,
         now_ms: i64,
     ) -> Result<UserWordState> {
-        let key = lemma.trim().to_ascii_lowercase();
-        let existing = self.get_word_state(&key)?;
-        let next = match existing {
-            Some(prev) => UserWordState {
-                lemma: key,
-                surface_sample: surface_sample.map(str::to_owned).or(prev.surface_sample),
-                state: familiarity,
-                seen_count: prev.seen_count + i32::from(inc_seen),
-                lookup_count: prev.lookup_count + i32::from(inc_lookup),
-                updated_at: now_ms,
-            },
-            None => UserWordState {
-                lemma: key,
-                surface_sample: surface_sample.map(str::to_owned),
-                state: familiarity,
-                seen_count: i32::from(inc_seen),
-                lookup_count: i32::from(inc_lookup),
-                updated_at: now_ms,
-            },
-        };
-        self.upsert_word_state(&next)?;
-        Ok(next)
+        self.with_transaction(|st| {
+            let key = lemma.trim().to_ascii_lowercase();
+            let existing = st.get_word_state(&key)?;
+            let next = match existing {
+                Some(prev) => UserWordState {
+                    lemma: key,
+                    surface_sample: surface_sample.map(str::to_owned).or(prev.surface_sample),
+                    state: familiarity,
+                    seen_count: prev.seen_count + i32::from(inc_seen),
+                    lookup_count: prev.lookup_count + i32::from(inc_lookup),
+                    updated_at: now_ms,
+                },
+                None => UserWordState {
+                    lemma: key,
+                    surface_sample: surface_sample.map(str::to_owned),
+                    state: familiarity,
+                    seen_count: i32::from(inc_seen),
+                    lookup_count: i32::from(inc_lookup),
+                    updated_at: now_ms,
+                },
+            };
+            st.upsert_word_state(&next)?;
+            Ok(next)
+        })
     }
 
     pub fn get_word_state(&self, lemma: &str) -> Result<Option<UserWordState>> {
@@ -860,31 +862,25 @@ impl Storage {
     }
 
     pub fn insert_dialogue_turn(&self, t: &DialogueTurn) -> Result<()> {
+        let stored_audio = t.audio_path.as_deref().map(|p| self.to_stored_audio(p));
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO dialogue_turns
-             (id, session_id, turn_idx, role, text, translation, natural_rewrite, issues_json, hints_json, audio_path, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                t.id.to_string(),
-                t.session_id.to_string(),
-                t.turn_idx,
-                t.role.as_str(),
-                t.text,
-                t.translation,
-                t.natural_rewrite,
-                t.issues_json,
-                t.hints_json,
-                t.audio_path.as_deref().map(|p| self.to_stored_audio(p)),
-                t.created_at,
-            ],
-        )?;
-        tx.execute(
-            "UPDATE dialogue_sessions SET updated_at = ?1 WHERE id = ?2",
-            params![t.created_at, t.session_id.to_string()],
-        )?;
+        insert_dialogue_turn_conn(&tx, t, stored_audio)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Inserts all `turns` and updates their sessions' `updated_at` in a single transaction.
+    pub fn insert_dialogue_turns_tx(&self, turns: &[DialogueTurn]) -> crate::Result<()> {
+        if turns.is_empty() {
+            return Ok(());
+        }
+        self.with_transaction(|st| {
+            for t in turns {
+                let stored_audio = t.audio_path.as_deref().map(|p| st.to_stored_audio(p));
+                insert_dialogue_turn_conn(&st.conn, t, stored_audio)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn dialogue_turns(&self, session_id: Uuid) -> Result<Vec<DialogueTurn>> {
@@ -913,34 +909,66 @@ impl Storage {
         tags: Option<&str>,
         now_ms: i64,
     ) -> Result<(Item, Card, bool)> {
-        let clean = lemma.trim().to_ascii_lowercase();
-        let existing_item = self.find_item_by_text(ItemKind::Word, &clean)?;
-        if let Some(item) = existing_item {
-            let cards = self.list_cards_by_item(item.id)?;
-            if let Some(word_card) = cards.into_iter().find(|c| c.card_type == CardType::Word) {
-                return Ok((item, word_card, false));
+        self.with_transaction(|st| {
+            let clean = lemma.trim().to_ascii_lowercase();
+            let existing_item = st.find_item_by_text(ItemKind::Word, &clean)?;
+            if let Some(item) = existing_item {
+                let cards = st.list_cards_by_item(item.id)?;
+                if let Some(word_card) = cards.into_iter().find(|c| c.card_type == CardType::Word) {
+                    return Ok((item, word_card, false));
+                }
+                let card = build_word_card(item.id, &clean, meaning, now_ms);
+                st.insert_card(&card)?;
+                return Ok((item, card, true));
             }
-            let card = build_word_card(item.id, &clean, meaning, now_ms);
-            self.insert_card(&card)?;
-            return Ok((item, card, true));
-        }
 
-        let item = Item {
-            id: Uuid::new_v4(),
-            kind: ItemKind::Word,
-            text: clean.clone(),
-            translation: Some(meaning.to_owned()),
-            note: example.map(str::to_owned),
-            source_material_id: None,
-            source_segment_id: None,
-            tags: tags.map(str::to_owned),
-            created_at: now_ms,
-        };
-        let card = build_word_card(item.id, &clean, meaning, now_ms);
-        self.insert_item(&item)?;
-        self.insert_card(&card)?;
-        Ok((item, card, true))
+            let item = Item {
+                id: Uuid::new_v4(),
+                kind: ItemKind::Word,
+                text: clean.clone(),
+                translation: Some(meaning.to_owned()),
+                note: example.map(str::to_owned),
+                source_material_id: None,
+                source_segment_id: None,
+                tags: tags.map(str::to_owned),
+                created_at: now_ms,
+            };
+            let card = build_word_card(item.id, &clean, meaning, now_ms);
+            st.insert_item(&item)?;
+            st.insert_card(&card)?;
+            Ok((item, card, true))
+        })
     }
+}
+
+fn insert_dialogue_turn_conn(
+    conn: &Connection,
+    t: &DialogueTurn,
+    stored_audio: Option<String>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO dialogue_turns
+         (id, session_id, turn_idx, role, text, translation, natural_rewrite, issues_json, hints_json, audio_path, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            t.id.to_string(),
+            t.session_id.to_string(),
+            t.turn_idx,
+            t.role.as_str(),
+            t.text,
+            t.translation,
+            t.natural_rewrite,
+            t.issues_json,
+            t.hints_json,
+            stored_audio,
+            t.created_at,
+        ],
+    )?;
+    conn.execute(
+        "UPDATE dialogue_sessions SET updated_at = ?1 WHERE id = ?2",
+        params![t.created_at, t.session_id.to_string()],
+    )?;
+    Ok(())
 }
 
 fn build_word_card(item_id: Uuid, lemma: &str, meaning: &str, now_ms: i64) -> Card {
