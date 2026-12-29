@@ -30,8 +30,8 @@ pub use dictation::{DictationDiff, compare_dictation, normalize_tokens};
 pub use error::CoreError;
 pub use lexicon::{
     LexiconEntry, TextToken, UserWordState, WordFamiliarity, common_exchange_items, entry_has_tag,
-    entry_tag_labels, estimate_vocab_size, lemmatize_candidates, pos_family, primary_pos_label,
-    quiz_gloss_zh, tokenize_for_reading, zh_meanings_overlap,
+    entry_tag_labels, estimate_vocab_from_counts, estimate_vocab_size, lemmatize_candidates,
+    pos_family, primary_pos_label, quiz_gloss_zh, tokenize_for_reading, zh_meanings_overlap,
 };
 pub use model::{
     Card, CardType, DailyPlan, Item, ItemKind, ListeningCardFront, Material, MaterialSourceType,
@@ -69,7 +69,7 @@ pub use profile::{
 pub use scheduler::{DEFAULT_DESIRED_RETENTION, MS_PER_DAY, Scheduler, schedule};
 pub use session::{
     GuidedSession, GuidedStep, SpeakingPromptCheck, build_guided_session,
-    evaluate_speaking_response, select_next_recommended_unit,
+    evaluate_speaking_response, select_next_recommended_unit, select_next_recommended_unit_by,
 };
 pub use stats::{
     ActivityHeatmap, ActivityHeatmapDay, DailyGoalProgress, ShadowingGrowthSummary, StudyStats,

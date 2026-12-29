@@ -13,7 +13,7 @@ Status: implemented
 ## Decision
 
 1. **`tag` 与 `exchange` 只加在扩展内存层与 `LexiconEntry` 结构体上，绝不升级 SQLite 表结构**：
-   - 关键架构事实：`Storage::lookup_lexicon` 按「SQLite `lexicon_entries` 精确 → 内存 `extended_lexicon()` 精确 → 外部 ECDICT → 词形还原候选同序」查询；`wordbook_next_new_words` 对核心表查不到的词也回退到 `seeds::lookup_extended_lexicon_exact`。扩展词库本来就**不落 SQLite**（且 `export_user_data` 特意排除内置静态词典，跨机备份只备份用户数据）。因此加 `tag`/`exchange` 不需要 `ALTER TABLE lexicon_entries`、不需要升 `SCHEMA_VERSION`（继续保持 `6`）、不影响用户备份。
+   - 关键架构事实：`Storage::lookup_lexicon` 按「SQLite `lexicon_entries` 精确 → 内存 `extended_lexicon()` 精确 → 外部 ECDICT 精确 → 内置核心词形还原 → 内置扩展词形还原 → 外部词形还原候选」查询（精确阶段内置扩展层必须（must）排在外部 ECDICT 之前：内置 29,146 词条带精选 `tag`/`exchange`/清洗释义/例句，而 `lookup_stardict_exact` 返回的外接行不带这些富化字段；本层顺序在后续 PERF-1 优化中明确保留并用测试锁定）；`wordbook_next_new_words` 对核心表查不到的词也回退到 `seeds::lookup_extended_lexicon_exact`。扩展词库本来就**不落 SQLite**（且 `export_user_data` 特意排除内置静态词典，跨机备份只备份用户数据）。因此加 `tag`/`exchange` 不需要 `ALTER TABLE lexicon_entries`、不需要升 `SCHEMA_VERSION`（继续保持 `6`）、不影响用户备份。
    - `core/src/lexicon.rs` 的 `LexiconEntry` 新增 `#[serde(default)] pub tag: Option<String>` 与 `#[serde(default)] pub exchange: Option<String>`（`core_lexicon.json`、外部 ECDICT 映射等所有 JSON 反序列化向后兼容；所有显式构造 `LexiconEntry` 的代码字面量补齐 `tag`/`exchange` 字段）。对于 SQLite 查出的 510 核心词条，`Storage::lookup_lexicon_exact` 与 `wordbook_next_new_words` 在返回前调用 `seeds::enrich_lexicon_entry_meta(&mut e)`，用内存扩展表的 `HashMap` O(1) 查找补齐缺失的 `tag`/`exchange`（核心词原有精选例句不变）。
 2. **9 列 TSV 重新生成与二进制体积预算**：
    - `scripts/build_ecdict_core.py` 新增 `--sqlite <stardict.db>` 选项（从本地官方 `stardict.db` 以只读 URI `mode=ro` 流式游标读取 340 万行，无需重新下载 CSV；不传 `--sqlite` 时保持原下载 `ecdict.csv` 逻辑不变）与 `--out` 输出路径参数，并把 `parse_positive_int` 改为兼容 SQLite INTEGER 列与 CSV 字符串列。

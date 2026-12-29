@@ -91,11 +91,7 @@ pub struct CardsAndStatsSnapshot {
 pub struct MistakesSnapshot {
     pub refresh_id: u64,
     pub mistakes: Vec<Mistake>,
-    pub items: Vec<Item>,
-    pub cards: Vec<Card>,
-    pub card_counts_by_item: HashMap<Uuid, usize>,
-    pub plan: DailyPlan,
-    pub stats: StudyStats,
+    pub unresolved_mistakes_by_error_type: std::collections::BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -295,6 +291,10 @@ pub enum AppEvent {
     QuickDictReady {
         request_seq: u64,
         result: crate::state_quick_dict::QuickDictResult,
+    },
+    QuickDictFailed {
+        request_seq: u64,
+        message: String,
     },
     TtsCacheCleared(Result<(usize, u64), String>),
     AsrCancelled {

@@ -17,7 +17,10 @@ Status: implemented
 ## 跨模块边界与不变量
 
 - `english-core::phonetics` 与 `english-storage::{phonetics, seeds}` 绝不（never）依赖 `rune` 或 `antd-rune`；音频归档解压与 SQLite 读写必须（must）在 `spawn_blocking` 中执行并通过 `AppEvent` 回传刷新。
-- `PhonemeAudioStore::ensure_extracted` 仅接受扁平 ASCII 字母/数字/下划线 `.mp3` 文件名（拒绝路径穿越），任意文件缺失或为零字节时自动触发重新解压；解压目录 `<data_dir>/assets/phonetics/audio/` 属于可重建静态资产，绝不（never）混入 `<user_dir>/` 或个人数据备份 JSON。
+- `PhonemeAudioStore::ensure_extracted` 仅接受扁平 ASCII 字母/数字/下划线 `.mp3` 文件名（拒绝路径穿越），任意文件缺失或为零字节时触发修复解压；解压目录 `<data_dir>/assets/phonetics/audio/` 属于可重建静态资产，绝不（never）混入 `<user_dir>/` 或个人数据备份 JSON。当前幂等与修复细则（`crates/audio/src/phoneme_audio.rs`）：
+  - `.manifest_marker` 匹配且全部 48 个 MP3 为非空普通文件时返回 `skipped_up_to_date = true`；`.manifest_marker` 匹配但有文件缺失/0 字节时**只补缺失或 0 字节文件**（跳过已完好的非空文件，`extracted_files` 计实际新写入数）；`.manifest_marker` 不匹配（如应用升级打包新音频）时**全量刷新全部 48 个 MP3** 并更新 marker（否则旧版非空文件会被误判为已最新而永远不升级）。
+  - 临时文件为同目录唯一 `.{name}.{pid}-{seq}.tmp`（文件内 `static TMP_FILE_SEQ: AtomicU64` 生成，不加依赖），先完整写完临时文件再 rename；写临时文件失败清理临时文件，rename 遇到 Windows「不覆盖已存在目标」失败时在临时文件已落盘前提下 `remove_file(&dst)` 后重试一次，仍失败则清理临时文件并返回 `Err`（磁盘无残留半截 `.tmp`，下次重试可补齐）。
+  - App 侧守卫 `AppState.phonetics.audio_extract_started` 表示「在途或已成功完成」防重入标记：`AppEvent::PhoneticsAudioReady { ready, notice }` 处理器必须（must）写 `self.phonetics.audio_extract_started = ready`——**成功（`ready=true`）保持 true 防重复解压，失败（`ready=false`）复位为 false 以允许下次进音素页/点音素重试**（MUST NOT 写成 `!ready`，那会在失败时把守卫置回 true 永久锁死本进程重试）。
 - 音素掌握度在 `correct_count >= 3` 且正确率 `>= 80%` 时自动晋升为 `mastered`（允许用户手动覆写状态）。`phoneme_confusion_stats` 与 [多源错题自动归因、跨天回炉与离线影子跟读](../../implemented/feature/2026-12-26-mistake-attribution-and-shadowing.md) 中的发音错题共享同一 `canonical_pair_key`，保证混淆统计与错题跳转一一对应。
 
 ## Alternatives considered

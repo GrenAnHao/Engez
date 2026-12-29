@@ -288,4 +288,18 @@ CREATE TABLE IF NOT EXISTS shadowing_attempts (
 CREATE INDEX IF NOT EXISTS idx_shadowing_created ON shadowing_attempts(created_at DESC);
 "#;
 
+/// Pure non-breaking secondary indexes maintained by the idempotent `migrate()` transaction.
+pub const MIGRATION_SQL_SECONDARY_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_items_kind_text ON items(kind, text);
+CREATE INDEX IF NOT EXISTS idx_cards_item_id ON cards(item_id);
+CREATE INDEX IF NOT EXISTS idx_cards_reps_created_at ON cards(reps, created_at);
+CREATE INDEX IF NOT EXISTS idx_reviews_card_id ON reviews(card_id);
+CREATE INDEX IF NOT EXISTS idx_reviews_reviewed_at ON reviews(reviewed_at);
+CREATE INDEX IF NOT EXISTS idx_speaking_sessions_item_id ON speaking_sessions(item_id);
+CREATE INDEX IF NOT EXISTS idx_materials_audio_path ON materials(audio_path);
+CREATE INDEX IF NOT EXISTS idx_speaking_sessions_audio_path ON speaking_sessions(audio_path);
+CREATE INDEX IF NOT EXISTS idx_shadowing_attempts_user_audio_path ON shadowing_attempts(user_audio_path);
+CREATE INDEX IF NOT EXISTS idx_dialogue_turns_audio_path ON dialogue_turns(audio_path);
+"#;
+
 pub const MIGRATION_SQL: &str = MIGRATION_SQL_V1;

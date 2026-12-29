@@ -25,6 +25,11 @@ Status: implemented
      - 新文件挂载 `attach` 失败（兜底分支）：删除坏 `dest`、把 `.prev` `rename` 回 `dest` 并重新挂载旧文件，返回原错误。
      - 成功时 `cand.consumed = true` 并删除 `.prev`。因候选已在阶段一验证过同一文件，正常路径绝不会走到第 3 级回滚，但三层兜底保证任何意外都不丢旧词典。
 4. **schema 探针与实际查询列对齐**：`v2.rs` `attach_external_ecdict` 与 `ecdict.rs` `validate_stardict_file` 的探针查询统一改为 `SELECT word, phonetic, translation, definition, pos, frq FROM stardict LIMIT 1`（与 `lookup_lexicon` 外部词典 SQL 实际列一致；SQLite 在 prepare 阶段即解析列名，空表同样能拦截缺列），错误文案保持兼容。手动本地挂载继续沿用「先开只读连接验证、通过后才替换 `self.external_ecdict`」的原子语义。
+6. **外接 ECDICT 查词走列默认排序规则索引 + 显式大小写变体，外接查询故障不阻断内置词库**（`crates/storage/src/v2.rs`）：
+   - 真实官方 `1.0.28` `stardict.db`（上文钉死的 zip 解压物，851,288,064 字节）实测 DDL 为 `"word" VARCHAR(64) COLLATE NOCASE NOT NULL UNIQUE`，索引含 `stardict_2`（列默认 NOCASE）与 `sd_1`（显式 `word collate nocase`），**并非 `TEXT PRIMARY KEY` BINARY**（部分审计/第三方再打包库才是 BINARY `TEXT PRIMARY KEY`）。在 BINARY 表上写 `WHERE word = ?1 COLLATE NOCASE` 会退化成 `SCAN stardict`（10 万行测试已用 `EXPLAIN QUERY PLAN` 证实旧 SQL 为 `SCAN`），而在官方 NOCASE 库上写显式 `COLLATE BINARY` 也会 `SCAN`。
+   - 因此生产 SQL 常量 `STARDICT_LOOKUP_EXACT_SQL` 固定为**不带任何显式 `COLLATE`** 的 `SELECT word, phonetic, translation, definition, pos, frq FROM stardict WHERE word = ?1 LIMIT 1`：让 SQLite 采用列声明的默认排序规则去匹配现有索引，在官方 NOCASE 库（`stardict_2`）和 BINARY `TEXT PRIMARY KEY` 库上都走 `SEARCH` 索引查找，并统一经 `conn.prepare_cached(...)` 复用同一条缓存语句（`lookup_lexicon_exact` 也改用了 `prepare_cached`）。
+   - `lookup_stardict_exact(conn, word)` 先用 `word` 精确查一次，未命中再按确定顺序探测去重的小写、首字母大写（`lower.get_mut(0..1)` UTF-8 边界安全大写首字节）、全大写变体，全部复用同一条 `=` SQL，**不用 `IN (...) LIMIT 1`**（后者多拼写同时命中时按索引顺序返回，优先级不确定）。外接精确传入 `word.trim()`（保留原始大小写），外接词形还原按 `lemmatize_candidates` 原顺序逐个候选调用，候选优先序不变。
+   - `lookup_lexicon` 的两处外接查询均用 `if let Ok(Some(entry)) = lookup_stardict_exact(...)` 把外接 `Err`（可移动卷断开、表被删/schema 重编译失败、只读文件损坏等 SQL/IO 错误）降级为该层未命中，继续后续内置词形还原或后续外接候选；**内置 `self.conn` 的 `lookup_lexicon_exact` 错误仍用 `?` 正常传播，绝不吞内置库故障**。词典分层顺序保持上文既有契约（SQLite 核心精确 → 内置 29k 扩展精确 → 外接精确 → 词形还原同序，见 [扩展词典标签与词形笔记](2026-12-28-extended-lexicon-tags-exchange-exam-wordbooks.md)）。
 5. **App 只做异步编排与状态回传，去掉越界依赖**：`AppState::download_and_attach_ecdict_from_url` 选择 options 后调公开方法 `download_and_attach_ecdict_with_options`（便于测试注入 `min_entries` 等预算而生产走默认阈值）。后台任务流程：`english_ai::download_to_file_with_progress` 下载到唯一 `ecdict-<uuid>.download.tmp`（进度回调内用 `std::sync::mpsc` `tx.send` + `waker` 发 `EcdictDownloadProgress`，复用原有 0–90% 进度换算）→ `spawn_blocking` 执行 `prepare_ecdict_candidate_from_zip`（**不锁 `storage`**）→ 短暂 `spawn_blocking` 锁 `storage` 执行 `install_validated_ecdict_candidate` 并在同一锁内基于刚读出的最新 DB profile 更新 `external_ecdict_path` 与单调 `updated_at`（`max(now_utc_ms(), old+1)` 以通过 v5 引入的画像单调守卫）。最后异步清理 `zip_tmp` 并发送 `EcdictStatusChanged`：成功报告新路径与真实词条数；取消显示取消提示；失败明确提示“原有词典未受影响”，且 `attached/path/entry_count` 填 `prev_*`——因为旧挂载确实从未被 detach（除非原子替换内部已开始且已自行回滚），状态与真实一致。`crates/app/Cargo.toml` 移除 `reqwest`，`zip` 移到 `[dev-dependencies]`（仅测试夹具构造 ZIP 用）；`crates/app/src/` 中 `reqwest` 与 `zip::` 匹配数为 0。
 
 ## 关键不变量
@@ -32,6 +37,8 @@ Status: implemented
 - `english-app` 普通依赖（`cargo tree -p english-app --edges normal`）MUST NOT 包含 `reqwest`、`rusqlite` 或 `zip`；下载 HTTP 必须经 `english-ai`，ZIP 解压与 SQLite 安装必须经 `english-storage`。
 - 在候选文件通过哈希（若钉死）/大小/schema/词条数全部校验之前，MUST NOT `detach` 当前外部词典、MUST NOT 修改或删除 `dest` 文件，MUST NOT 持有 `Storage` 锁做解压 IO。
 - 官方与内置镜像下载 MUST 钉死同一组官方 SHA-256 与字节数；升级 ECDICT 版本或更换内置镜像时必须同时更新版本 URL、字节数与 SHA-256 并重做实下载验证。
+- 外接 `stardict` 查词 SQL MUST 不带显式 `COLLATE NOCASE` 或 `COLLATE BINARY`（任一写法都会在另一种真实列排序规则上令索引失效退化为全表/全索引 `SCAN`），MUST 使用 `prepare_cached` 的默认排序规则 `=` 查询并靠显式大小写变体覆盖 BINARY 库；改 SQL 后 MUST 用 `EXPLAIN QUERY PLAN` 在 NOCASE 与 BINARY 两种 schema 上同时验证 `SEARCH` 且无 `SCAN stardict`。
+- 外接 ECDICT 查询的 SQL/IO `Err` MUST 被当作该层 miss 继续内置精确与词形还原，MUST NOT 用 `?` 让外接故障截断内置可命中的结果；内置 SQLite 层错误 MUST 照常传播。
 
 ## Alternatives considered
 

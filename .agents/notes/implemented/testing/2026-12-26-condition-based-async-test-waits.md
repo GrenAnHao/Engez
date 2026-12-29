@@ -21,6 +21,7 @@ GitHub Actions 的 `CI`（run `51912571110`）与 `Release Windows`（run `51912
 - 任何测试在调用 `refresh_all()` 读取数据库前，必须（must）确认前置异步写入已在 SQLite 落盘，而不能只看乐观更新后的内存字段。
 - `AppState::snapshot_seq` 必须（must）在 `AppEvent::SnapshotLoaded` 所有字段赋值完毕后才递增，避免观察到半应用快照。
 - `wait_until` 的超时与失败信息必须（must）带清晰 `label`，避免无上下文断言失败。
+- **墙钟硬截止与内层预算不打架（CI-4a 收敛纪律）**：测试若用 `tokio::time::timeout` 包外层硬截止，外层时长必须（must）大于被测内部超时/取消预算；内层不得再叠一个比外层更紧或接近的 `elapsed() < ...` 重复墙钟断言（高负载 CI 上外层未超时内层先误炸，例如外层 3s 内层 `<2s`、外层 6s 内层 whisper 预算 10s）——只断言返回了正确的 `Timeout`/`Cancelled` 错误类型与副作用（临时文件清理、子进程已 reap）即可，外层 `timeout` 本身就是墙钟硬截止。文件/PID 落盘同步用带长上限（如最长 10s）的条件轮询提前退出，不用固定次数短轮询猜最坏调度延迟。Mock 包装脚本里的长睡眠（`sleep 30`/`ping -n 30`）只需略大于内层超时（如内层 1s 配 6s），并配合生产侧 Windows `taskkill /T /F` 进程树清理消除孙进程占管道导致的测试二进制 30s 拖尾（见 [本地 whisper.cpp 有界可取消执行笔记](../bug-fix/2026-12-28-bounded-cancellable-whisper-and-asr-slots.md)）。
 
 ## Alternatives considered
 

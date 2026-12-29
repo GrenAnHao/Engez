@@ -217,16 +217,28 @@ pub fn select_next_recommended_unit<'a>(
     progress: &[UnitProgress],
     profile: &LearnerProfile,
 ) -> Option<&'a CurriculumUnit> {
+    select_next_recommended_unit_by(
+        units,
+        |id| {
+            progress
+                .iter()
+                .find(|p| p.unit_id == id)
+                .map(|p| p.stage)
+                .unwrap_or(UnitStage::NotStarted)
+        },
+        profile,
+    )
+}
+
+/// Selects the next recommended unit using a caller-provided unit-stage lookup.
+pub fn select_next_recommended_unit_by<'a, F: Fn(&str) -> UnitStage>(
+    units: &'a [CurriculumUnit],
+    stage_of: F,
+    profile: &LearnerProfile,
+) -> Option<&'a CurriculumUnit> {
     if units.is_empty() {
         return None;
     }
-    let stage_of = |id: &str| {
-        progress
-            .iter()
-            .find(|p| p.unit_id == id)
-            .map(|p| p.stage)
-            .unwrap_or(UnitStage::NotStarted)
-    };
     let goal_match = |tag: &str| profile.goals.iter().any(|g| g.as_str() == tag);
 
     units
@@ -525,5 +537,41 @@ mod tests {
 
     fn b1_goal_started_from_id() -> CurriculumUnit {
         dummy_unit("b1-career-started", CefrLevel::B1, "career", 9)
+    }
+
+    #[test]
+    fn recommended_unit_by_stage_lookup_matches_progress_slice_lookup() {
+        let units = vec![
+            dummy_unit("u-a", CefrLevel::A2, "daily", 3),
+            dummy_unit("u-b", CefrLevel::B1, "career", 2),
+            dummy_unit("u-c", CefrLevel::B1, "career", 1),
+        ];
+        let progress = vec![UnitProgress {
+            unit_id: "u-c".into(),
+            stage: UnitStage::InProgress,
+            best_score: Some(50),
+            last_step_idx: 2,
+            completed_at: None,
+            updated_at: 1,
+        }];
+        let profile = LearnerProfile {
+            cefr_level: CefrLevel::B1,
+            goals: vec![crate::profile::LearnerGoal::Career],
+            ..LearnerProfile::default()
+        };
+        let from_progress = select_next_recommended_unit(&units, &progress, &profile);
+        let from_lookup = select_next_recommended_unit_by(
+            &units,
+            |id| match id {
+                "u-c" => UnitStage::InProgress,
+                _ => UnitStage::NotStarted,
+            },
+            &profile,
+        );
+        assert_eq!(from_progress.map(|u| &u.id), from_lookup.map(|u| &u.id));
+        assert_eq!(from_lookup.map(|u| u.id.as_str()), Some("u-c"));
+
+        let all_done = select_next_recommended_unit_by(&units, |_| UnitStage::Completed, &profile);
+        assert_eq!(all_done.map(|u| u.id.as_str()), Some("u-b"));
     }
 }

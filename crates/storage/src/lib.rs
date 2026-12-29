@@ -250,6 +250,7 @@ impl Storage {
             tx.execute_batch(schema::MISTAKES_INDEXES_SQL_V4)?;
         }
         tx.execute_batch(schema::MIGRATION_SQL_V4)?;
+        tx.execute_batch(schema::MIGRATION_SQL_SECONDARY_INDEXES)?;
         let profile_cols: Vec<String> = {
             let mut stmt = tx.prepare("PRAGMA table_info(learner_profile)")?;
 

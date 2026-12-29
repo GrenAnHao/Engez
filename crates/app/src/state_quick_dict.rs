@@ -50,6 +50,8 @@ impl AppState {
         self.quick_dict.open = false;
         self.quick_dict.pending_query = None;
         self.quick_dict.debounce_due_ms = None;
+        self.quick_dict.loading = false;
+        self.quick_dict.request_seq = self.quick_dict.request_seq.wrapping_add(1);
         if let Some(t) = tx {
             t.blur();
         }
@@ -160,18 +162,16 @@ impl AppState {
         let waker = self.waker.clone();
 
         self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> QuickDictResult {
-                let (entry, word_state) = match storage.lock() {
-                    Ok(st) => {
-                        let entry = st.lookup_lexicon(&cleaned).ok().flatten();
-                        let state_key = entry
-                            .as_ref()
-                            .map(|e| e.lemma.clone())
-                            .unwrap_or_else(|| cleaned.to_ascii_lowercase());
-                        let state = st.get_word_state(&state_key).ok().flatten();
-                        (entry, state)
-                    }
-                    Err(_) => (None, None),
+            let res = tokio::task::spawn_blocking(move || -> Result<QuickDictResult, String> {
+                let (entry, word_state) = {
+                    let st = storage.lock().map_err(|e| e.to_string())?;
+                    let entry = st.lookup_lexicon(&cleaned).map_err(|e| e.to_string())?;
+                    let state_key = entry
+                        .as_ref()
+                        .map(|e| e.lemma.clone())
+                        .unwrap_or_else(|| cleaned.to_ascii_lowercase());
+                    let state = st.get_word_state(&state_key).map_err(|e| e.to_string())?;
+                    (entry, state)
                 };
 
                 let matched_via_lemma = entry.as_ref().and_then(|e| {
@@ -188,7 +188,7 @@ impl AppState {
                     .contains(' ')
                     .then(|| build_intonation_guide(&cleaned, cmu_map));
 
-                QuickDictResult {
+                Ok(QuickDictResult {
                     query: cleaned,
                     entry,
                     matched_via_lemma,
@@ -196,20 +196,44 @@ impl AppState {
                     cmu,
                     intonation_guide,
                     phrases,
-                }
+                })
             })
             .await;
 
-            if let Ok(result) = res {
-                let _ = tx.send(AppEvent::QuickDictReady {
-                    request_seq,
-                    result,
-                });
+            match res {
+                Ok(Ok(result)) => {
+                    let _ = tx.send(AppEvent::QuickDictReady {
+                        request_seq,
+                        result,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::QuickDictFailed {
+                        request_seq,
+                        message,
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::QuickDictFailed {
+                        request_seq,
+                        message: format!("查词后台任务异常终止：{join_err}"),
+                    });
+                }
             }
             if let Some(w) = waker {
                 w();
             }
         });
+    }
+
+    pub fn apply_quick_dict_failed(&mut self, request_seq: u64, message: String) {
+        if request_seq != self.quick_dict.request_seq {
+            return;
+        }
+        self.quick_dict.loading = false;
+        self.logger
+            .error(&format!("Quick dictionary lookup failed: {message}"));
+        self.messages.error(format!("快速查词失败：{message}"));
     }
 
     pub fn apply_quick_dict_ready(&mut self, request_seq: u64, result: QuickDictResult) {

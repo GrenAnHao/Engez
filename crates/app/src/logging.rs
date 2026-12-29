@@ -53,8 +53,23 @@ fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_'
 }
 
-/// Masks `sk-...` API keys and `Bearer <token>` credentials while keeping surrounding Chinese/ASCII text intact.
+/// Masks `sk-...`, `Bearer <token>`, Google `AIza...` API keys, and sensitive `name=value` (or
+/// quoted JSON `"name": "value"`) parameters while keeping surrounding Chinese/ASCII text intact.
 pub fn redact_secrets(input: &str) -> String {
+    redact_param_values(&redact_standalone_tokens(input))
+}
+
+const REDACTED_PLACEHOLDER: &str = "***REDACTED***";
+const SENSITIVE_PARAM_NAMES: [&str; 6] = [
+    "access_token",
+    "api-key",
+    "api_key",
+    "apikey",
+    "token",
+    "key",
+];
+
+fn redact_standalone_tokens(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let n = chars.len();
     let mut out = String::with_capacity(input.len());
@@ -90,6 +105,122 @@ pub fn redact_secrets(input: &str) -> String {
                     continue;
                 }
             }
+        }
+        if at_boundary
+            && i + 4 <= n
+            && chars[i] == 'A'
+            && chars[i + 1] == 'I'
+            && chars[i + 2] == 'z'
+            && chars[i + 3] == 'a'
+        {
+            let mut j = i + 4;
+            while j < n && is_token_char(chars[j]) {
+                j += 1;
+            }
+            if j - (i + 4) >= 35 {
+                out.push_str("AIza***REDACTED***");
+                i = j;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn is_value_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '&' | '"' | '\'' | ';' | ')' | '}' | ']' | ',' | '*' | '#' | '<' | '>' | '`'
+        )
+}
+
+fn match_sensitive_param_name(chars: &[char], start: usize) -> Option<usize> {
+    for name in SENSITIVE_PARAM_NAMES {
+        let len = name.len();
+        if start + len <= chars.len()
+            && chars[start..start + len]
+                .iter()
+                .zip(name.chars())
+                .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+        {
+            return Some(start + len);
+        }
+    }
+    None
+}
+
+fn sensitive_value_span(chars: &[char], start: usize) -> Option<(usize, usize)> {
+    let n = chars.len();
+    let opening_key_quote = match chars.get(start) {
+        Some(q @ ('"' | '\'')) => Some(*q),
+        _ => None,
+    };
+    let name_start = if opening_key_quote.is_some() {
+        start + 1
+    } else {
+        start
+    };
+    let name_end = match_sensitive_param_name(chars, name_start)?;
+    let mut cursor = name_end;
+    if let Some(q) = opening_key_quote {
+        if chars.get(cursor).copied() != Some(q) {
+            return None;
+        }
+        cursor += 1;
+    }
+    while cursor < n && chars[cursor].is_whitespace() {
+        cursor += 1;
+    }
+    let separator = *chars.get(cursor)?;
+    // Unquoted parameters use `=`; quoted JSON keys also allow `:`.
+    if separator != '=' && !(opening_key_quote.is_some() && separator == ':') {
+        return None;
+    }
+    cursor += 1;
+    while cursor < n && chars[cursor].is_whitespace() {
+        cursor += 1;
+    }
+    let value_quote = match chars.get(cursor) {
+        Some(q @ ('"' | '\'')) => Some(*q),
+        _ => None,
+    };
+    if value_quote.is_some() {
+        cursor += 1;
+    }
+    let value_start = cursor;
+    if let Some(q) = value_quote {
+        while cursor < n && chars[cursor] != q {
+            cursor += 1;
+        }
+    } else {
+        while cursor < n && !is_value_delimiter(chars[cursor]) {
+            cursor += 1;
+        }
+    }
+    if cursor - value_start >= 8 {
+        Some((value_start, cursor))
+    } else {
+        None
+    }
+}
+
+fn redact_param_values(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < n {
+        let at_boundary = i == 0 || !is_token_char(chars[i - 1]);
+        // Keep canonical `sk-***REDACTED***` / `Bearer ***REDACTED***` output from the first pass:
+        // `*` is a value delimiter, so the remaining `sk-` / `Bearer` prefix is < 8 value chars.
+        if at_boundary && let Some((value_start, value_end)) = sensitive_value_span(&chars, i) {
+            out.extend(chars[i..value_start].iter().copied());
+            out.push_str(REDACTED_PLACEHOLDER);
+            i = value_end;
+            continue;
         }
         out.push(chars[i]);
         i += 1;
@@ -406,6 +537,59 @@ mod tests {
         );
         assert!(!text.contains("abcdefghijklmn") && !text.contains("tokensecret987"));
         assert!(text.contains("sk-***REDACTED***") && text.contains("Bearer ***REDACTED***"));
+    }
+
+    #[test]
+    fn redacts_url_queries_azure_keys_and_google_keys() {
+        let azure_key = "0123456789abcdef0123456789abcdef";
+        let input = format!(
+            "https://my-res.openai.azure.com/openai/deployments/ds?api-key={azure_key}&token=tok_987654321&x=1 \
+             Access_Token=access123456 APIKEY=casekey12345"
+        );
+        let clean = redact_secrets(&input);
+        assert_eq!(
+            clean,
+            "https://my-res.openai.azure.com/openai/deployments/ds?api-key=***REDACTED***&token=***REDACTED***&x=1 \
+             Access_Token=***REDACTED*** APIKEY=***REDACTED***"
+        );
+        assert!(!clean.contains(azure_key));
+
+        let google_key = format!("AIza{}", "Ab1_-".repeat(7));
+        assert_eq!(google_key.len(), 39);
+        assert_eq!(
+            redact_secrets(&format!("google key {google_key} ok")),
+            "google key AIza***REDACTED*** ok"
+        );
+        let short_google = format!("AIza{}", "a".repeat(34));
+        assert_eq!(
+            redact_secrets(&short_google),
+            short_google,
+            "34 chars after AIza must not match"
+        );
+    }
+
+    #[test]
+    fn redacts_json_keys_and_avoids_false_positives_with_unicode_text() {
+        assert_eq!(
+            redact_secrets(
+                r#"{"key":"abcdef123456","token": "tok123456789","api-key" : "abcdefgh1234"}"#
+            ),
+            r#"{"key":"***REDACTED***","token": "***REDACTED***","api-key" : "***REDACTED***"}"#
+        );
+
+        let harmless = "task-list key=value \"monkey\": \"abcdef123456\" monkey=abcdef123456 \
+                        task-key=abcdef123456 key word key=a {api-key=short}";
+        assert_eq!(redact_secrets(harmless), harmless);
+
+        assert_eq!(
+            redact_secrets("中文前缀 ?api-key=abcdef123456&x=1 后缀 token=tok12345678 完成 🦀"),
+            "中文前缀 ?api-key=***REDACTED***&x=1 后缀 token=***REDACTED*** 完成 🦀"
+        );
+        // Standalone-token spellings stay canonical even after an `api-key=` or `token=` prefix.
+        assert_eq!(
+            redact_secrets("配置 key=sk-abcdefghijklmnopqrstuv 与 token=Bearer abcdefghijkl 完成"),
+            "配置 key=sk-***REDACTED*** 与 token=Bearer ***REDACTED*** 完成"
+        );
     }
 
     #[test]

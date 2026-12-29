@@ -370,7 +370,7 @@ impl AppState {
                 .insert(seg_id, mistake.id);
         }
         self.upsert_cached_mistake(mistake);
-        self.refresh_mistakes_and_cards();
+        self.refresh_mistakes();
     }
 
     pub fn apply_mistake_updated(&mut self, mistake: Mistake, toast: Option<String>) {
@@ -382,7 +382,7 @@ impl AppState {
                 msg,
             );
         }
-        self.refresh_mistakes_and_cards();
+        self.refresh_mistakes();
     }
 
     fn upsert_cached_mistake(&mut self, mistake: Mistake) {

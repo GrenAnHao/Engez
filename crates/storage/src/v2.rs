@@ -16,6 +16,11 @@ use crate::error::{Result, StorageError};
 use crate::seeds;
 use crate::{Storage, parse_uuid};
 
+/// Index lookup without an explicit `COLLATE`, so SQLite uses the column's declared collation
+/// (`NOCASE` on official ECDICT, `BINARY` on `TEXT PRIMARY KEY` exports) instead of scanning.
+/// Kept public so query-plan integration tests verify the exact SQL executed in production.
+pub const STARDICT_LOOKUP_EXACT_SQL: &str = "SELECT word, phonetic, translation, definition, pos, frq FROM stardict WHERE word = ?1 LIMIT 1";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WordbookWord {
     pub wordbook_id: String,
@@ -391,12 +396,14 @@ impl Storage {
     /// extended ECDICT pack, and the optional external ECDICT `stardict` DB before falling back
     /// to lemmatized candidates across the same layers.
     pub fn lookup_lexicon(&self, word: &str) -> Result<Option<LexiconEntry>> {
-        let cleaned = word.trim().to_ascii_lowercase();
+        let trimmed = word.trim();
+        let cleaned = trimmed.to_ascii_lowercase();
         if cleaned.is_empty() {
             return Ok(None);
         }
 
         // Exact pass across all lexicon layers so independent entries aren't hijacked by lemmatization.
+        // Bundled extended rows carry curated tag/exchange/examples and must precede external rows.
         if let Some(entry) = self.lookup_lexicon_exact(&cleaned)? {
             return Ok(Some(entry));
         }
@@ -404,7 +411,9 @@ impl Storage {
             return Ok(Some(entry));
         }
         if let Some(ref ext) = self.external_ecdict
-            && let Some(entry) = lookup_stardict_exact(ext, &cleaned)?
+            // An unmounted volume, deleted table, or corrupted external file is non-fatal:
+            // fall through to built-in lemmatization and external lemmatized candidates.
+            && let Ok(Some(entry)) = lookup_stardict_exact(ext, trimmed)
         {
             return Ok(Some(entry));
         }
@@ -423,8 +432,9 @@ impl Storage {
         }
         if let Some(ref ext) = self.external_ecdict {
             for cand in &candidates {
+                // Preserve candidate priority order while treating external SQL/IO errors as a miss.
                 if cand != &cleaned
-                    && let Some(entry) = lookup_stardict_exact(ext, cand)?
+                    && let Ok(Some(entry)) = lookup_stardict_exact(ext, cand)
                 {
                     return Ok(Some(entry));
                 }
@@ -435,7 +445,7 @@ impl Storage {
     }
 
     pub fn lookup_lexicon_exact(&self, lemma: &str) -> Result<Option<LexiconEntry>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT lemma, phonetic, pos, zh_meaning, en_brief, cefr, freq_rank, example_en, example_zh
              FROM lexicon_entries WHERE lemma = ?1 LIMIT 1",
         )?;
@@ -950,13 +960,10 @@ fn build_word_card(item_id: Uuid, lemma: &str, meaning: &str, now_ms: i64) -> Ca
     }
 }
 
-fn lookup_stardict_exact(conn: &Connection, word: &str) -> Result<Option<LexiconEntry>> {
-    let mut stmt = conn.prepare(
-        "SELECT word, phonetic, translation, definition, pos, frq
-         FROM stardict WHERE word = ?1 COLLATE NOCASE LIMIT 1",
-    )?;
+fn lookup_stardict_by_key(conn: &Connection, key: &str) -> Result<Option<LexiconEntry>> {
+    let mut stmt = conn.prepare_cached(STARDICT_LOOKUP_EXACT_SQL)?;
     let row = stmt
-        .query_row(params![word], |row| {
+        .query_row(params![key], |row| {
             let w: String = row.get(0)?;
             let phonetic: Option<String> = row.get(1)?;
             let translation: Option<String> = row.get(2)?;
@@ -984,6 +991,33 @@ fn lookup_stardict_exact(conn: &Connection, word: &str) -> Result<Option<Lexicon
             exchange: None,
         },
     ))
+}
+
+fn lookup_stardict_exact(conn: &Connection, word: &str) -> Result<Option<LexiconEntry>> {
+    if let Some(entry) = lookup_stardict_by_key(conn, word)? {
+        return Ok(Some(entry));
+    }
+
+    // Case-variant `=` probes reuse one cached SQL statement and keep deterministic priority,
+    // unlike `IN (...) LIMIT 1` (index order) or `COLLATE NOCASE` on a BINARY column (index scan).
+    let lower = word.to_ascii_lowercase();
+    let mut title_case = lower.clone();
+    if let Some(first) = title_case.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    let upper = lower.to_ascii_uppercase();
+    let mut variants: Vec<String> = Vec::with_capacity(3);
+    for variant in [lower, title_case, upper] {
+        if variant != word && !variants.contains(&variant) {
+            variants.push(variant);
+        }
+    }
+    for variant in &variants {
+        if let Some(entry) = lookup_stardict_by_key(conn, variant)? {
+            return Ok(Some(entry));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn query_learner_profile(conn: &Connection) -> Result<Option<LearnerProfile>> {
