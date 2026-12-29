@@ -2,7 +2,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use english_audio::{AudioController, AudioError, RecorderState, is_likely_virtual_microphone};
+use std::time::Duration;
+
+use english_audio::{
+    AudioController, AudioError, DEFAULT_MAX_RECORDING_DURATION, RecorderState, decode_audio_mono,
+    is_likely_virtual_microphone,
+};
 use rune::{FakeMicrophone, MicPermission};
 use tempfile::tempdir;
 
@@ -233,4 +238,54 @@ fn recorder_reports_state_cancel_denied_and_interrupted() {
         "麦克风阵列 (Realtek(R) Audio)"
     ));
     assert!(!is_likely_virtual_microphone("Blue Yeti USB Microphone"));
+}
+
+#[test]
+fn recorder_auto_stops_at_max_duration_and_finalizes_bounded_wav() {
+    let dir = tempdir().unwrap();
+    let mut clock = VirtualClock::new();
+    let mut ctrl = AudioController::new();
+    assert_eq!(
+        ctrl.max_recording_duration(),
+        Some(DEFAULT_MAX_RECORDING_DURATION)
+    );
+    ctrl.set_max_recording_duration(Some(Duration::ZERO));
+    assert_eq!(ctrl.max_recording_duration(), None);
+
+    // Cap to 600 ms and step well past it (1.2 s) to verify clean auto-stop.
+    ctrl.set_max_recording_duration(Some(Duration::from_millis(600)));
+    let out = dir.path().join("capped.wav");
+    ctrl.start_recording_with_fake(&out, FakeMicrophone::sine(440.0, 0.35))
+        .unwrap();
+    for _ in 0..12 {
+        clock.step(0.1);
+    }
+
+    assert_eq!(ctrl.recorder_state(), Some(RecorderState::Stopped));
+    assert!(!ctrl.is_recording());
+    let saved = ctrl
+        .take_recorder_auto_stopped()
+        .expect("expected auto-stopped recording path");
+    assert_eq!(saved, out);
+    assert_eq!(ctrl.recorder_state(), None);
+    let decoded = decode_audio_mono(&saved, None).unwrap();
+    assert!(
+        (550..=650).contains(&decoded.duration_ms),
+        "auto-stopped WAV should be capped near 600ms, got {}ms",
+        decoded.duration_ms
+    );
+
+    // Race case: caller invokes stop_recording() after auto-stop already finalized the file.
+    let out_race = dir.path().join("capped_race.wav");
+    ctrl.start_recording_with_fake(&out_race, FakeMicrophone::sine(330.0, 0.3))
+        .unwrap();
+    for _ in 0..10 {
+        clock.step(0.1);
+    }
+    assert_eq!(ctrl.recorder_state(), Some(RecorderState::Stopped));
+    let saved_race = ctrl
+        .stop_recording()
+        .expect("stop_recording after auto-stop must return the finalized file");
+    assert_eq!(saved_race, out_race);
+    assert!(std::fs::metadata(&saved_race).unwrap().len() > 44);
 }

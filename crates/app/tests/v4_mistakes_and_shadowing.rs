@@ -9,9 +9,11 @@ use english_app::paths::AppPaths;
 use english_app::state_phonetics::PhoneticsSubTab;
 use english_app::state_shadowing::{ShadowingAsrStatus, ShadowingPhase, ShadowingTriggerMode};
 use english_app::views::build_shell;
-use english_app::views::shadowing_charts::{dual_waveform_canvas, pitch_contour_canvas};
+use english_app::views::shadowing_charts::{
+    CANVAS_PITCH_POINT_BUDGET, decimate_pitch_for_plot, dual_waveform_canvas, pitch_contour_canvas,
+};
 use english_app::{AppState, LibraryTab, NavRoute, PracticeTab};
-use english_audio::analyze_audio_file;
+use english_audio::{AudioAnalysis, PitchPoint, analyze_audio_file};
 use english_core::{
     CefrLevel, LexiconEntry, MistakeErrorTag, MistakeSource, Rating, RemediationDrillKind,
     ShadowingSourceKind,
@@ -546,4 +548,109 @@ fn input_device_config_persists_and_virtual_mic_suggests_physical() {
         english_app::paths::load_input_device_id(&cfg).as_deref(),
         Some("realtek-1")
     );
+}
+
+#[test]
+fn recorder_max_duration_auto_stops_in_poll_and_decimates_large_pitch_contours() {
+    let dir = tempdir().unwrap();
+    let mut state = new_test_state(dir.path());
+    rune::media::recorder::headless_reset();
+    rune::media::video::headless_reset();
+
+    // Configure a short cap (400 ms) to verify end-to-end auto-stop routing through AppState::poll.
+    state
+        .hybrid_audio
+        .lock()
+        .unwrap()
+        .audio_mut()
+        .set_max_recording_duration(Some(Duration::from_millis(400)));
+
+    state.open_shadowing_with_target(
+        ShadowingSourceKind::Custom,
+        "Hello world from shadowing.".to_owned(),
+        None,
+        None,
+        None,
+    );
+    let rec_path = state
+        .shadowing_start_recording_with_fake(FakeMicrophone::sine(220.0, 0.35))
+        .unwrap();
+    assert_eq!(state.shadowing.phase, ShadowingPhase::Recording);
+
+    // Advance virtual clock beyond the 400 ms cap and tick AppState::poll.
+    let mut tx = Tx::default();
+    let mut t = 0.0f64;
+    for _ in 0..8 {
+        t += 0.1;
+        rune::media::recorder::headless_frame(t);
+        rune::media::video::headless_frame(t);
+        state.poll(t, &mut tx);
+    }
+
+    assert_eq!(state.shadowing.phase, ShadowingPhase::Idle);
+    assert!(!state.speaking_is_recording);
+    assert!(
+        state
+            .messages
+            .items
+            .iter()
+            .any(|m| m.content.contains("时长上限")),
+        "expected max-duration warning toast, got: {:?}",
+        state
+            .messages
+            .items
+            .iter()
+            .map(|m| &m.content)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        state.shadowing.last_user_audio_path.as_deref(),
+        Some(rec_path.as_path())
+    );
+    common::wait_until(&mut state, "auto-stopped shadowing analysis ready", |s| {
+        s.shadowing.user_analysis.is_some()
+    });
+
+    // Synthetic 60,000-point contour (10 min at 10 ms hop) must decimate cleanly to <= budget
+    // and render in both light and dark themes without blowing up vertex counts.
+    let huge_contour: Vec<PitchPoint> = (0..60_000)
+        .map(|i| PitchPoint {
+            time_ratio: i as f32 / 59_999.0,
+            hz: if (28_000..32_000).contains(&i) {
+                None
+            } else {
+                Some(220.0)
+            },
+            semitone_rel: if (28_000..32_000).contains(&i) {
+                None
+            } else {
+                Some(((i as f32 * 0.001).sin()) * 3.0)
+            },
+            confidence: 0.9,
+        })
+        .collect();
+    let decimated = decimate_pitch_for_plot(&huge_contour, CANVAS_PITCH_POINT_BUDGET);
+    assert_eq!(decimated.len(), CANVAS_PITCH_POINT_BUDGET);
+    assert!(decimated.iter().any(|(_, st)| st.is_none()));
+    assert!(decimated.iter().any(|(_, st)| st.is_some()));
+
+    let huge_analysis = AudioAnalysis {
+        duration_ms: 600_000,
+        sample_rate: 16_000,
+        waveform_bins: vec![0.5; 96],
+        pitch_contour: huge_contour,
+        median_f0_hz: Some(220.0),
+        voiced_ratio: 0.93,
+    };
+    let light = state.theme();
+    let dark = ConfigProvider::new().dark(true).resolve();
+    for theme in [light, dark] {
+        let ui = UiCtx::new(
+            theme,
+            state.locale.clone(),
+            state.store.clone(),
+            Rc::clone(&state.host),
+        );
+        let _ = pitch_contour_canvas(Some(&huge_analysis), Some(&huge_analysis), None, &ui);
+    }
 }

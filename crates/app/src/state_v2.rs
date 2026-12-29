@@ -1552,64 +1552,13 @@ impl AppState {
                         .stop_recording()
                         .map_err(|e| e.to_string())
                 });
+            self.active_recording_kind = None;
             self.speaking_is_recording = false;
             self.speaking_recording_elapsed_ms = 0;
             self.recording_level = 0.0;
             match stop_res {
                 Ok(path) => {
-                    let unit_id = self.guided.as_ref().map(|g| g.unit.id.clone());
-                    let asr_ok = self.ai.has_asr_backend();
-                    if let Some(g) = self.guided.as_mut() {
-                        g.speaking_last_audio_path = Some(path.clone());
-                        if asr_ok {
-                            g.speaking_asr_status =
-                                AsyncStatus::Loading("正在转写你的开口回答...".to_owned());
-                        }
-                    }
-                    if asr_ok && let Some(unit_id) = unit_id {
-                        let (asr_seq, asr_flag) = self.asr_guided.begin();
-                        let ai = Arc::clone(&self.ai);
-                        let tx = self.event_tx.clone();
-                        let waker = self.waker.clone();
-                        self.runtime.spawn(async move {
-                            match ai
-                                .transcribe_with_cancel(&path, Some(Arc::clone(&asr_flag)))
-                                .await
-                            {
-                                Ok(transcript)
-                                    if !asr_flag.load(std::sync::atomic::Ordering::SeqCst) =>
-                                {
-                                    let _ = tx.send(AppEvent::GuidedSpeakingTranscribed {
-                                        unit_id,
-                                        transcript,
-                                    });
-                                }
-                                Ok(_) | Err(english_ai::AiError::Cancelled) => {
-                                    let _ = tx.send(AppEvent::AsrCancelled {
-                                        scope: ErrorScope::Guided,
-                                        seq: asr_seq,
-                                    });
-                                }
-                                Err(err) => {
-                                    let _ = tx.send(AppEvent::Error {
-                                        scope: ErrorScope::Guided,
-                                        message: err.to_string(),
-                                        retryable: err.is_retryable(),
-                                    });
-                                }
-                            }
-                            if let Some(w) = waker {
-                                w();
-                            }
-                        });
-                    } else if self.ai.has_api_key() {
-                        self.messages.info(
-                            "录音完成，可回放自测或手动填写后点击「离线检查表达 / AI 表达点评」（当前接口不支持远端 Whisper）",
-                        );
-                    } else {
-                        self.messages
-                            .success("已录制完成，可回放或写下要点进行离线检查");
-                    }
+                    self.finish_guided_speaking_recording(path, false);
                 }
                 Err(err) => {
                     self.messages.error(format!("停止录音失败：{err}"));
@@ -1631,6 +1580,8 @@ impl AppState {
                 });
             match start_res {
                 Ok(()) => {
+                    self.active_recording_kind =
+                        Some(crate::state::ActiveRecordingKind::GuidedSpeaking);
                     self.speaking_is_recording = true;
                     self.speaking_recording_elapsed_ms = 0;
                     self.recording_level = 0.0;
@@ -1638,6 +1589,61 @@ impl AppState {
                 Err(err) => {
                     self.messages.error(format!("启动录音失败：{err}"));
                 }
+            }
+        }
+    }
+
+    pub(crate) fn finish_guided_speaking_recording(&mut self, path: PathBuf, auto_stopped: bool) {
+        let unit_id = self.guided.as_ref().map(|g| g.unit.id.clone());
+        let asr_ok = self.ai.has_asr_backend();
+        if let Some(g) = self.guided.as_mut() {
+            g.speaking_last_audio_path = Some(path.clone());
+            if asr_ok {
+                g.speaking_asr_status = AsyncStatus::Loading("正在转写你的开口回答...".to_owned());
+            }
+        }
+        if asr_ok && let Some(unit_id) = unit_id {
+            let (asr_seq, asr_flag) = self.asr_guided.begin();
+            let ai = Arc::clone(&self.ai);
+            let tx = self.event_tx.clone();
+            let waker = self.waker.clone();
+            self.runtime.spawn(async move {
+                match ai
+                    .transcribe_with_cancel(&path, Some(Arc::clone(&asr_flag)))
+                    .await
+                {
+                    Ok(transcript) if !asr_flag.load(std::sync::atomic::Ordering::SeqCst) => {
+                        let _ = tx.send(AppEvent::GuidedSpeakingTranscribed {
+                            unit_id,
+                            transcript,
+                        });
+                    }
+                    Ok(_) | Err(english_ai::AiError::Cancelled) => {
+                        let _ = tx.send(AppEvent::AsrCancelled {
+                            scope: ErrorScope::Guided,
+                            seq: asr_seq,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(AppEvent::Error {
+                            scope: ErrorScope::Guided,
+                            message: err.to_string(),
+                            retryable: err.is_retryable(),
+                        });
+                    }
+                }
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+        } else if !auto_stopped {
+            if self.ai.has_api_key() {
+                self.messages.info(
+                    "录音完成，可回放自测或手动填写后点击「离线检查表达 / AI 表达点评」（当前接口不支持远端 Whisper）",
+                );
+            } else {
+                self.messages
+                    .success("已录制完成，可回放或写下要点进行离线检查");
             }
         }
     }
@@ -1671,6 +1677,7 @@ impl AppState {
             if let Ok(mut hybrid) = self.hybrid_audio.lock() {
                 let _ = hybrid.audio_mut().stop_recording();
             }
+            self.active_recording_kind = None;
             self.speaking_is_recording = false;
             self.speaking_recording_elapsed_ms = 0;
         }
@@ -1875,6 +1882,7 @@ impl AppState {
             };
             res.map_err(|e| e.to_string())?;
         }
+        self.active_recording_kind = Some(crate::state::ActiveRecordingKind::GuidedWarmup);
         self.speaking_is_recording = true;
         self.speaking_recording_elapsed_ms = 0;
         if let Some(gs) = self.guided.as_mut() {
@@ -1893,9 +1901,14 @@ impl AppState {
                 .stop_recording()
                 .map_err(|e| e.to_string())?
         };
+        self.active_recording_kind = None;
         self.speaking_is_recording = false;
         self.speaking_recording_elapsed_ms = 0;
+        self.finish_guided_warmup_recording(path.clone(), false);
+        Ok(path)
+    }
 
+    pub(crate) fn finish_guided_warmup_recording(&mut self, path: PathBuf, auto_stopped: bool) {
         let card_id = self
             .guided
             .as_ref()
@@ -1950,11 +1963,10 @@ impl AppState {
                     w();
                 }
             });
-        } else {
+        } else if !auto_stopped {
             self.messages
                 .info("已完成本地录音，可回放自查并与示范发音对比");
         }
-        Ok(path)
     }
 
     pub fn guided_warmup_toggle_recording(&mut self) {

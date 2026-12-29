@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use antd_rune::icons;
 use antd_rune::prelude::*;
 use english_core::{
@@ -18,7 +20,7 @@ use crate::views::common::{
 use crate::views::phonetics_diagrams::{
     VOWEL_TRAP_H, VOWEL_TRAP_W, trapezoid_point, vocal_tract_diagram, vowel_trapezoid_backdrop,
 };
-use crate::views::shadowing_charts::{dual_waveform_canvas, pitch_contour_canvas};
+use crate::views::shadowing_charts::{dual_waveform_canvas_shared, pitch_contour_canvas_shared};
 
 pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
@@ -2308,9 +2310,9 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                             .w_full()
                             .gap(4.0)
                             .child(Text::new("双轨波形包络（上：参考音频 / 下：你的录音）").secondary().build(ui))
-                            .child(dual_waveform_canvas(
-                                sh.ref_analysis.as_ref(),
-                                sh.user_analysis.as_ref(),
+                            .child(dual_waveform_canvas_shared(
+                                Arc::clone(&sh.ref_waveform_cache),
+                                Arc::clone(&sh.user_waveform_cache),
                                 ui,
                             )),
                     )
@@ -2327,9 +2329,9 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                                 .secondary()
                                 .build(ui),
                             )
-                            .child(pitch_contour_canvas(
-                                sh.ref_analysis.as_ref(),
-                                sh.user_analysis.as_ref(),
+                            .child(pitch_contour_canvas_shared(
+                                Arc::clone(&sh.ref_pitch_plot_cache),
+                                Arc::clone(&sh.user_pitch_plot_cache),
                                 sh.intonation_guide.as_ref(),
                                 ui,
                             )),

@@ -192,6 +192,7 @@ impl AppState {
             if let Ok(mut hybrid) = self.hybrid_audio.lock() {
                 let _ = hybrid.audio_mut().stop_recording();
             }
+            self.active_recording_kind = None;
             self.review_is_recording = false;
             self.review_recording_elapsed_ms = 0;
             self.recording_level = 0.0;
@@ -235,6 +236,7 @@ impl AppState {
             };
             res.map_err(|e| e.to_string())?;
         }
+        self.active_recording_kind = Some(crate::state::ActiveRecordingKind::ReviewVoice);
         self.review_is_recording = true;
         self.review_recording_elapsed_ms = 0;
         self.recording_level = 0.0;
@@ -256,11 +258,16 @@ impl AppState {
                     .stop_recording()
                     .map_err(|e| e.to_string())
             });
+        self.active_recording_kind = None;
         self.review_is_recording = false;
         self.review_recording_elapsed_ms = 0;
         self.recording_level = 0.0;
         let path = stop_res?;
+        self.finish_review_voice_recording(path.clone(), false);
+        Ok(path)
+    }
 
+    pub(crate) fn finish_review_voice_recording(&mut self, path: PathBuf, auto_stopped: bool) {
         let card_id = self.current_review.as_ref().map(|c| c.id);
         let asr_ok = self.ai.has_asr_backend();
         self.review_last_recording_path = Some(path.clone());
@@ -309,10 +316,11 @@ impl AppState {
             self.review_recall.voice_status = AsyncStatus::Idle;
             self.review_recall.attempt = Some(WarmupEvalOutcome::VoiceSelfCheck);
             self.review_answer_shown = true;
-            self.messages
-                .info("已完成本地录音，可回放自查并与示范发音对比");
+            if !auto_stopped {
+                self.messages
+                    .info("已完成本地录音，可回放自查并与示范发音对比");
+            }
         }
-        Ok(path)
     }
 
     pub fn review_voice_replay_recording(&mut self) {

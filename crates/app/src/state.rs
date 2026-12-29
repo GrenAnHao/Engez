@@ -417,11 +417,34 @@ pub struct AppState {
     pub review_is_recording: bool,
     pub review_recording_elapsed_ms: u64,
     pub review_last_recording_path: Option<PathBuf>,
+    pub(crate) active_recording_kind: Option<ActiveRecordingKind>,
 
     // JSON export & restore state
     pub export_status: AsyncStatus<PathBuf>,
     pub import_status: AsyncStatus<ImportBackupReport>,
     pub pending_restore_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveRecordingKind {
+    Shadowing,
+    SpeakingPractice,
+    Roleplay,
+    GuidedSpeaking,
+    GuidedWarmup,
+    ReviewVoice,
+    ReviewSpeaking,
+}
+
+pub(crate) fn format_recording_limit_zh(dur: Duration) -> String {
+    let total_secs = dur.as_secs();
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    match (mins, secs) {
+        (0, s) => format!("{s} 秒"),
+        (m, 0) => format!("{m} 分钟"),
+        (m, s) => format!("{m} 分 {s} 秒"),
+    }
 }
 
 impl AppState {
@@ -680,6 +703,7 @@ impl AppState {
             review_is_recording: false,
             review_recording_elapsed_ms: 0,
             review_last_recording_path: None,
+            active_recording_kind: None,
             review_recall: ActiveRecallState::default(),
             wordbook_study: WordbookStudyState::default(),
             recording_level: 0.0,
@@ -826,6 +850,8 @@ impl AppState {
         let mut media_snapshot: Option<(bool, bool, bool, u64)> = None;
         let mut recorder_failure: Option<String> = None;
         let mut recorder_interrupted: Option<(String, english_audio::Result<PathBuf>)> = None;
+        let mut recorder_auto_stopped: Option<PathBuf> = None;
+        let mut max_recording_duration: Option<Duration> = None;
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             let (audio_changed, tts_update) = hybrid.tick();
             if audio_changed {
@@ -845,6 +871,8 @@ impl AppState {
             }
             recorder_failure = hybrid.audio_mut().take_recorder_failure();
             recorder_interrupted = hybrid.audio_mut().take_recorder_interrupted();
+            recorder_auto_stopped = hybrid.audio_mut().take_recorder_auto_stopped();
+            max_recording_duration = hybrid.audio().max_recording_duration();
             let tts_active = hybrid.tts().is_active();
             let audio = hybrid.audio();
             let pos = audio.position_ms();
@@ -903,6 +931,7 @@ impl AppState {
             media_snapshot = Some((playing, recording, tts_active, elapsed));
         }
         if let Some(err_msg) = recorder_failure {
+            self.active_recording_kind = None;
             if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
                 self.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
                 self.shadowing.recording_elapsed_ms = 0;
@@ -917,6 +946,7 @@ impl AppState {
                 .error(format!("无法启动麦克风录音：{err_msg}"));
             dirty = true;
         } else if let Some((reason, saved_res)) = recorder_interrupted {
+            self.active_recording_kind = None;
             self.speaking_is_recording = false;
             self.speaking_recording_elapsed_ms = 0;
             self.review_is_recording = false;
@@ -940,6 +970,9 @@ impl AppState {
             } else {
                 self.messages.warning(format!("麦克风连接中断：{reason}"));
             }
+            dirty = true;
+        } else if let Some(saved_path) = recorder_auto_stopped {
+            self.handle_recorder_auto_stopped(saved_path, max_recording_duration);
             dirty = true;
         } else if let Some((playing, recording, tts_active, elapsed)) = media_snapshot {
             if self.tick_shadowing_at(now_utc_ms(), playing, recording, tts_active) {
@@ -1954,8 +1987,8 @@ impl AppState {
             } => {
                 if self.shadowing.active_attempt_id == Some(attempt_id) {
                     self.shadowing.analysis_loading = false;
-                    self.shadowing.ref_analysis = ref_analysis;
-                    self.shadowing.user_analysis = Some(user_analysis);
+                    self.shadowing
+                        .set_analyses(ref_analysis, Some(user_analysis));
                     self.shadowing.comparison = comparison;
                     self.shadowing.ref_notice = ref_notice;
                 }
@@ -2879,6 +2912,7 @@ impl AppState {
             if let Ok(mut hybrid) = self.hybrid_audio.lock() {
                 hybrid.audio_mut().cancel_recording();
             }
+            self.active_recording_kind = None;
             if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
                 self.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
                 self.shadowing.recording_elapsed_ms = 0;
@@ -3943,6 +3977,7 @@ impl AppState {
             None => audio.start_recording(&out),
         };
         res.map_err(|e| e.to_string())?;
+        self.active_recording_kind = Some(ActiveRecordingKind::SpeakingPractice);
         self.speaking_is_recording = true;
         self.speaking_recording_elapsed_ms = 0;
         self.speaking_last_audio_path = Some(out.clone());
@@ -3958,12 +3993,156 @@ impl AppState {
                 .stop_recording()
                 .map_err(|e| e.to_string())?
         };
+        self.active_recording_kind = None;
         self.speaking_is_recording = false;
+        self.speaking_recording_elapsed_ms = 0;
+        self.recording_level = 0.0;
+        self.finish_speaking_recording(path.clone());
+        Ok(path)
+    }
+
+    fn finish_speaking_recording(&mut self, path: PathBuf) {
         self.speaking_last_audio_path = Some(path.clone());
         let item_id = self.speaking_selected_item_id;
         let target = self.speaking_target_text.clone();
-        self.run_speaking_pipeline(item_id, target, path.clone(), None);
-        Ok(path)
+        self.run_speaking_pipeline(item_id, target, path, None);
+    }
+
+    pub fn roleplay_toggle_recording(&mut self) {
+        if self.speaking_is_recording {
+            let stop_res = self
+                .hybrid_audio
+                .lock()
+                .map_err(|e| e.to_string())
+                .and_then(|mut h| h.audio_mut().stop_recording().map_err(|e| e.to_string()));
+            self.active_recording_kind = None;
+            self.speaking_is_recording = false;
+            self.speaking_recording_elapsed_ms = 0;
+            self.recorder_starting = false;
+            self.recording_level = 0.0;
+            match stop_res {
+                Ok(path) => self.finish_roleplay_recording(path, false),
+                Err(e) => {
+                    self.messages.warning(e);
+                }
+            }
+        } else if let Err(e) = self.paths.ensure_dirs() {
+            self.messages.warning(e.to_string());
+        } else {
+            let out = self.paths.next_recording_path();
+            let start_res = self
+                .hybrid_audio
+                .lock()
+                .map_err(|e| e.to_string())
+                .and_then(|mut h| {
+                    h.audio_mut()
+                        .start_recording(&out)
+                        .map_err(|e| e.to_string())
+                });
+            match start_res {
+                Ok(()) => {
+                    self.active_recording_kind = Some(ActiveRecordingKind::Roleplay);
+                    self.speaking_is_recording = true;
+                    self.speaking_recording_elapsed_ms = 0;
+                    self.recording_level = 0.0;
+                }
+                Err(e) => {
+                    self.messages.warning(e);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish_roleplay_recording(&mut self, path: PathBuf, auto_stopped: bool) {
+        self.roleplay.last_audio_path = Some(path.clone());
+        if self.ai.has_asr_backend() {
+            self.transcribe_and_send_roleplay_audio(path);
+        } else if !auto_stopped {
+            if self.ai.has_api_key() {
+                self.messages.info(
+                    "录音完成，可回放自查或文字发送（当前接口不支持远端 Whisper，配置本地 whisper.cpp 后可自动转写）",
+                );
+            } else {
+                self.messages.success("离线录音完成，可点击回放自查");
+            }
+        }
+    }
+
+    pub(crate) fn handle_recorder_auto_stopped(
+        &mut self,
+        saved_path: PathBuf,
+        max_duration: Option<Duration>,
+    ) {
+        let kind = self.active_recording_kind.take().or_else(|| {
+            if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
+                Some(ActiveRecordingKind::Shadowing)
+            } else {
+                None
+            }
+        });
+        self.speaking_is_recording = false;
+        self.speaking_recording_elapsed_ms = 0;
+        self.review_is_recording = false;
+        self.review_recording_elapsed_ms = 0;
+        self.recording_level = 0.0;
+        self.recorder_starting = false;
+        if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
+            self.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
+            self.shadowing.recording_elapsed_ms = 0;
+        }
+
+        let limit_label = format_recording_limit_zh(
+            max_duration.unwrap_or(english_audio::DEFAULT_MAX_RECORDING_DURATION),
+        );
+        match kind {
+            Some(ActiveRecordingKind::Shadowing) => {
+                self.finalize_shadowing_recording(saved_path);
+                self.messages.warning(format!(
+                    "已达到单次录音时长上限（{limit_label}），已自动停止并开始声学分析"
+                ));
+            }
+            Some(ActiveRecordingKind::SpeakingPractice) => {
+                self.finish_speaking_recording(saved_path);
+                self.messages.warning(format!(
+                    "已达到单次录音时长上限（{limit_label}），已自动停止并提交转写与分析"
+                ));
+            }
+            Some(ActiveRecordingKind::Roleplay) => {
+                self.finish_roleplay_recording(saved_path, true);
+                self.messages.warning(format!(
+                    "已达到单次录音时长上限（{limit_label}），已自动停止并保存录音"
+                ));
+            }
+            Some(ActiveRecordingKind::GuidedSpeaking) => {
+                self.finish_guided_speaking_recording(saved_path, true);
+                self.messages.warning(format!(
+                    "已达到单次录音时长上限（{limit_label}），已自动停止并保存录音"
+                ));
+            }
+            Some(ActiveRecordingKind::GuidedWarmup) => {
+                self.finish_guided_warmup_recording(saved_path, true);
+                self.messages.warning(format!(
+                    "已达到单次录音时长上限（{limit_label}），已自动停止并保存录音"
+                ));
+            }
+            Some(ActiveRecordingKind::ReviewVoice) => {
+                self.finish_review_voice_recording(saved_path, true);
+                self.messages.warning(format!(
+                    "已达到单次录音时长上限（{limit_label}），已自动停止并保存录音"
+                ));
+            }
+            Some(ActiveRecordingKind::ReviewSpeaking) => {
+                self.review_last_recording_path = Some(saved_path);
+                self.messages.warning(format!(
+                    "已达到单次录音时长上限（{limit_label}），已自动停止并保存录音"
+                ));
+            }
+            None => {
+                self.messages.warning(format!(
+                    "已达到单次录音时长上限（{limit_label}），已自动停止并保存录音"
+                ));
+            }
+        }
     }
 
     pub fn run_speaking_pipeline(
@@ -4309,14 +4488,17 @@ impl AppState {
                 .lock()
                 .map_err(|e| e.to_string())
                 .and_then(|mut h| h.audio_mut().stop_recording().map_err(|e| e.to_string()));
+            self.active_recording_kind = None;
             match res {
                 Ok(path) => {
                     self.review_is_recording = false;
+                    self.review_recording_elapsed_ms = 0;
                     self.review_last_recording_path = Some(path);
                     self.messages.success("口语复习录音已保存");
                 }
                 Err(e) => {
                     self.review_is_recording = false;
+                    self.review_recording_elapsed_ms = 0;
                     self.last_error = Some((ErrorScope::Review, e.clone(), false));
                     self.messages.error(e);
                 }
@@ -4338,6 +4520,7 @@ impl AppState {
                 });
             match res {
                 Ok(()) => {
+                    self.active_recording_kind = Some(ActiveRecordingKind::ReviewSpeaking);
                     self.review_is_recording = true;
                     self.review_recording_elapsed_ms = 0;
                     self.review_last_recording_path = Some(out);
