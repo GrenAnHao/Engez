@@ -352,14 +352,11 @@ impl Storage {
                     "预导入快照文件为空，已中止导入".to_owned(),
                 ));
             }
-            if target.exists() {
-                std::fs::remove_file(&target)?;
-            }
-            std::fs::rename(&tmp, &target)?;
+            crate::atomic_replace_file(&tmp, &target)?;
             Ok(())
         })();
 
-        if res.is_err() {
+        if res.is_err() && target.is_file() {
             let _ = std::fs::remove_file(&tmp);
         }
         res.map(|()| Some(target))
@@ -438,10 +435,7 @@ impl Storage {
             ));
         }
 
-        if zip_out.exists() {
-            std::fs::remove_file(zip_out)?;
-        }
-        std::fs::rename(&tmp_zip, zip_out)?;
+        crate::atomic_replace_file(&tmp_zip, zip_out)?;
         tmp_guard.active = false;
         Ok(ZipExportReport {
             zip_bytes,

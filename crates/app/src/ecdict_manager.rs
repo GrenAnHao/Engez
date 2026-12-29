@@ -29,6 +29,11 @@ impl AppState {
     // ─── Backup Export, Restore & Cache Maintenance ───────────────────────
 
     pub fn export_user_data_to_path(&mut self, out_path: PathBuf) {
+        if self.export_status.is_loading() || self.import_status.is_loading() {
+            self.messages
+                .warning("当前有导入或导出正在进行，请稍后再导出");
+            return;
+        }
         self.export_status = AsyncStatus::Loading("正在导出个人数据备份...".to_owned());
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
@@ -36,17 +41,13 @@ impl AppState {
 
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-                let json = {
+                let export = {
                     let st = storage.lock().map_err(|e| e.to_string())?;
-                    st.export_user_data_json(now_utc_ms())
+                    st.export_user_data(now_utc_ms())
                         .map_err(|e| e.to_string())?
                 };
-                if let Some(parent) = out_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                std::fs::write(&out_path, json).map_err(|e| e.to_string())?;
+                english_storage::write_database_export_json_to_path(&export, &out_path)
+                    .map_err(|e| e.to_string())?;
                 Ok(out_path)
             })
             .await;
@@ -57,14 +58,14 @@ impl AppState {
                 }
                 Ok(Err(message)) => {
                     let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Stats,
+                        scope: ErrorScope::Export,
                         message,
                         retryable: true,
                     });
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Stats,
+                        scope: ErrorScope::Export,
                         message: e.to_string(),
                         retryable: true,
                     });
@@ -133,6 +134,10 @@ impl AppState {
     }
 
     pub fn import_backup_from_path(&mut self, path: PathBuf) {
+        if self.import_status.is_loading() {
+            self.messages.warning("正在恢复备份，请勿重复触发");
+            return;
+        }
         self.import_status = AsyncStatus::Loading("正在校验并恢复 JSON 备份...".to_owned());
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
@@ -140,10 +145,21 @@ impl AppState {
 
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
-                let raw = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("读取备份文件失败 {}: {e}", path.display()))?;
+                let meta = std::fs::metadata(&path)
+                    .map_err(|e| format!("读取备份文件信息失败 {}: {e}", path.display()))?;
+                let limit = english_storage::DEFAULT_JSON_IMPORT_MAX_BYTES;
+                if meta.len() > limit {
+                    return Err(format!(
+                        "JSON 备份文件大小 {} 字节超过上限 {} 字节，已拒绝导入",
+                        meta.len(),
+                        limit
+                    ));
+                }
+                let file = std::fs::File::open(&path)
+                    .map_err(|e| format!("打开备份文件失败 {}: {e}", path.display()))?;
                 let st = storage.lock().map_err(|e| e.to_string())?;
-                st.import_backup_json(&raw).map_err(|e| e.to_string())
+                st.import_backup_json_from_reader(file, limit)
+                    .map_err(|e| e.to_string())
             })
             .await;
 
@@ -153,14 +169,14 @@ impl AppState {
                 }
                 Ok(Err(message)) => {
                     let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Settings,
+                        scope: ErrorScope::Import,
                         message,
                         retryable: false,
                     });
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Settings,
+                        scope: ErrorScope::Import,
                         message: e.to_string(),
                         retryable: false,
                     });
@@ -173,6 +189,11 @@ impl AppState {
     }
 
     pub fn export_user_data_zip_to_path(&mut self, out_path: PathBuf) {
+        if self.export_status.is_loading() || self.import_status.is_loading() {
+            self.messages
+                .warning("当前有导入或导出正在进行，请稍后再导出");
+            return;
+        }
         self.export_status =
             AsyncStatus::Loading("正在导出完整 ZIP 备份（含个人音频）...".to_owned());
         let storage = Arc::clone(&self.storage);
@@ -196,14 +217,14 @@ impl AppState {
                 }
                 Ok(Err(message)) => {
                     let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Stats,
+                        scope: ErrorScope::Export,
                         message,
                         retryable: true,
                     });
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Stats,
+                        scope: ErrorScope::Export,
                         message: e.to_string(),
                         retryable: true,
                     });
@@ -216,6 +237,10 @@ impl AppState {
     }
 
     pub fn import_backup_zip_from_path(&mut self, path: PathBuf) {
+        if self.import_status.is_loading() {
+            self.messages.warning("正在恢复备份，请勿重复触发");
+            return;
+        }
         self.import_status = AsyncStatus::Loading("正在校验并恢复 ZIP 备份...".to_owned());
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
@@ -237,14 +262,14 @@ impl AppState {
                 }
                 Ok(Err(message)) => {
                     let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Settings,
+                        scope: ErrorScope::Import,
                         message,
                         retryable: false,
                     });
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Settings,
+                        scope: ErrorScope::Import,
                         message: e.to_string(),
                         retryable: false,
                     });
@@ -254,6 +279,53 @@ impl AppState {
                 w();
             }
         });
+    }
+
+    // ─── Restore confirmation & anti-concurrency gate ─────────────────────
+
+    /// Called when the user picks or drops a backup file in settings. Does NOT start import yet:
+    /// stores the pending path so the UI can show a merge-semantics confirmation banner first.
+    pub fn request_backup_restore(&mut self, path: PathBuf) {
+        if self.import_status.is_loading() {
+            self.messages.warning("正在恢复备份，请稍候再选择文件");
+            return;
+        }
+        if self.export_status.is_loading() {
+            self.messages.warning("正在导出备份，请稍后再恢复");
+            return;
+        }
+        if !path.is_file() {
+            self.messages
+                .warning("所选备份文件不存在或不是普通文件，请重新选择");
+            return;
+        }
+        self.pending_restore_path = Some(path);
+    }
+
+    pub fn cancel_pending_backup_restore(&mut self) {
+        self.pending_restore_path = None;
+    }
+
+    /// Dispatches the user-confirmed pending restore (ZIP vs JSON decided by extension), guarded
+    /// against concurrent imports/exports overwriting `.pre-import.bak` or clobbering state.
+    pub fn confirm_pending_backup_restore(&mut self) {
+        let Some(path) = self.pending_restore_path.clone() else {
+            return;
+        };
+        if self.import_status.is_loading() || self.export_status.is_loading() {
+            self.messages
+                .warning("当前有导入或导出正在进行，请完成后再确认恢复");
+            return;
+        }
+        self.pending_restore_path = None;
+        let is_zip = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+        if is_zip {
+            self.import_backup_zip_from_path(path);
+        } else {
+            self.import_backup_from_path(path);
+        }
     }
 
     // ─── Settings: External ECDICT & AI Config Save + Test ────────────────
@@ -664,7 +736,7 @@ impl AppState {
                 }
                 Err(err) => {
                     let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Settings,
+                        scope: ErrorScope::AiTest,
                         message: err.to_string(),
                         retryable: err.is_retryable(),
                     });
