@@ -72,11 +72,13 @@ pub use session::{
     evaluate_speaking_response, select_next_recommended_unit, select_next_recommended_unit_by,
 };
 pub use stats::{
-    ActivityHeatmap, ActivityHeatmapDay, DailyGoalProgress, ShadowingGrowthSummary, StudyStats,
-    compute_activity_heatmap, compute_activity_heatmap_with_boundary, compute_daily_goal_progress,
+    ActivityHeatmap, ActivityHeatmapDay, DailyGoalProgress, ReviewStatsAggregate,
+    ShadowingGrowthSummary, StudyStats, compute_activity_heatmap,
+    compute_activity_heatmap_with_boundary, compute_daily_goal_progress,
     compute_daily_goal_progress_with_boundary, compute_shadowing_summary,
     compute_shadowing_summary_with_boundary, compute_study_stats,
-    compute_study_stats_with_boundary, percent_ratio, utc_date_from_ms, utc_day_start_ms,
+    compute_study_stats_from_aggregates, compute_study_stats_with_boundary,
+    count_unresolved_mistakes_by_error_type, percent_ratio, utc_date_from_ms, utc_day_start_ms,
 };
 pub use subtitle::parse_subtitles;
 pub use warmup::{

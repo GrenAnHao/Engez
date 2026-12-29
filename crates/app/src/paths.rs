@@ -29,6 +29,7 @@ pub struct StaleTempCleanupReport {
     pub files_removed: usize,
     pub dirs_removed: usize,
     pub bytes_reclaimed: u64,
+    pub migration_backups_removed: usize,
 }
 
 /// Returns whether a file name is an app-owned temporary file that may be cleaned once stale.
@@ -308,6 +309,12 @@ impl AppPaths {
                     }
                 }
             }
+        }
+        if let Ok(pruned) = english_storage::prune_old_migration_backups(
+            &self.db_path,
+            english_storage::MAX_RETAINED_MIGRATION_BACKUPS,
+        ) {
+            report.migration_backups_removed = pruned;
         }
         report
     }

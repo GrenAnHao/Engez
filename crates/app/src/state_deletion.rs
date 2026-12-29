@@ -49,13 +49,7 @@ fn unreferenced_candidates(
     st: &Storage,
     candidates: Vec<String>,
 ) -> english_storage::Result<Vec<String>> {
-    let mut out = Vec::new();
-    for path in candidates {
-        if !out.contains(&path) && !st.is_audio_path_referenced(&path)? {
-            out.push(path);
-        }
-    }
-    Ok(out)
+    st.filter_unreferenced_audio_paths(&candidates)
 }
 
 impl AppState {
@@ -145,6 +139,7 @@ impl AppState {
             for mid in &summary.material_ids {
                 self.segments_by_material.remove(mid);
             }
+            self.rebuild_ordered_segments_cache();
             self.listening_segments
                 .retain(|seg| !mat_set.contains(&seg.material_id));
 
