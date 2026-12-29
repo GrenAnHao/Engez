@@ -11,7 +11,7 @@ Status: implemented
 3. 纯逻辑 crate（`english-core`、`english-storage`、`english-ai`）没有任何非 Windows 平台测试覆盖（它们本身零 UI/原生音频依赖，在 Linux 本地全绿，见 [Linux 无头 Player 的 GStreamer 运行时与插件路径配置](../testing/2026-12-28-linux-headless-player-gstreamer-runtime.md)），Windows 特有回归之外的平台行为无 CI 保护。
 4. Release 打包出来的 `english-studio.exe` 文件名不体现版本，`Cargo.toml` workspace 版本长期停留在 `0.1.0`，即使推 `v0.3.0` tag，exe 内部也没有写入对应 `FileVersion`/`ProductVersion`（Windows 资源管理器「属性 → 详细信息」版本为空或是 Cargo 默认 0.1.0，用户无法分辨手里装的是哪个 Release）。
 
-> **部分取代提示（历史 `## Decision` 保留原记录）**：本条 `test-cross` 的 macOS 标签后来经仓库作者显式指令改为仅 ARM 架构的 `macos-14`（移除 `macos-15-intel`），现行标签以 [CI 跨平台测试 macOS 仅使用 ARM 架构运行器](../../implemented/process/2026-12-29-ci-macos-arm-only-per-human-request.md) 为准；下方 `## Decision` 中关于 `macos-15-intel` 的描述保留为当时避开 arm64 排队的历史决策记录，其余 CI 门禁与矩阵规则仍现行有效。
+> **部分取代提示（历史 `## Decision` 保留原记录）**：本条 `test-cross` 的 macOS 标签后来经仓库作者显式指令改为仅 ARM 架构的 `macos-15`（移除 `macos-15-intel`），现行标签以 [CI 跨平台测试 macOS 仅使用 ARM 架构运行器](../../implemented/process/2026-12-29-ci-macos-arm-only-per-human-request.md) 为准；下方 `## Decision` 中关于 `macos-15-intel` 的描述保留为当时避开 arm64 排队的历史决策记录，其余 CI 门禁与矩阵规则仍现行有效。
 
 ## Decision
 
