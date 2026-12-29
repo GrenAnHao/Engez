@@ -228,7 +228,24 @@ fn asr_install_success_writes_config_only_reloads_client_and_excludes_paths_from
     assert!(cfg_text.contains("sk-file-key-must-survive-123"));
     assert!(cfg_text.contains("mic-keep-7"));
     assert!(cfg_text.contains("https://existing.example/v1"));
-    assert!(cfg_text.contains(installed_model.to_string_lossy().as_ref()));
+    // TOML escapes `\` on Windows and stored paths may normalize `/` to `\`;
+    // assert on parsed `Path` values (component comparison) rather than raw strings.
+    let cfg_toml: toml::Value = toml::from_str(&cfg_text).unwrap();
+    let cfg_ai = cfg_toml.get("ai").and_then(|v| v.as_table()).unwrap();
+    assert_eq!(
+        cfg_ai
+            .get("whisper_cpp_model")
+            .and_then(|v| v.as_str())
+            .map(std::path::Path::new),
+        Some(installed_model.as_path())
+    );
+    assert_eq!(
+        cfg_ai
+            .get("whisper_cpp_bin")
+            .and_then(|v| v.as_str())
+            .map(std::path::Path::new),
+        Some(installed_bin.as_path())
+    );
 
     // Persisted reload matches installed paths.
     let (reloaded, _) = AiConfig::load_with_sources(Some(&state.paths.config_path));
@@ -261,7 +278,7 @@ fn asr_install_success_writes_config_only_reloads_client_and_excludes_paths_from
         matches!(s.export_status, english_app::events::AsyncStatus::Ready(_))
     });
     let j = std::fs::read_to_string(&json_out).unwrap();
-    assert!(!j.contains(&asr_root.to_string_lossy().to_string()));
+    assert!(!text_contains_path(&j, &asr_root));
     assert!(!j.contains("whisper_cpp_bin") && !j.contains("whisper_cpp_model"));
 
     let zip_out = root.join("export.zip");
@@ -276,8 +293,15 @@ fn asr_install_success_writes_config_only_reloads_client_and_excludes_paths_from
         .unwrap()
         .read_to_string(&mut bjson)
         .unwrap();
-    assert!(!bjson.contains(&asr_root.to_string_lossy().to_string()));
+    assert!(!text_contains_path(&bjson, &asr_root));
     assert!(!bjson.contains("whisper_cpp_bin") && !bjson.contains("whisper_cpp_model"));
+}
+
+fn text_contains_path(haystack: &str, path: &std::path::Path) -> bool {
+    let raw = path.to_string_lossy();
+    haystack.contains(raw.as_ref())
+        || haystack.contains(&raw.replace('\\', "\\\\"))
+        || haystack.contains(&raw.replace('\\', "/"))
 }
 
 #[test]

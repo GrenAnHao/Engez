@@ -477,7 +477,7 @@ impl Storage {
             if entry.is_dir() {
                 continue;
             }
-            let raw_name = entry.name();
+            let raw_name = entry.name().map_err(zip_to_storage_err)?;
             if entry.enclosed_name().is_none()
                 || raw_name.contains('\\')
                 || raw_name.contains(':')

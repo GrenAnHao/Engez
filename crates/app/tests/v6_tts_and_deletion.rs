@@ -139,7 +139,7 @@ fn sample_mp3_bytes() -> Vec<u8> {
     let mut archive = zip::ZipArchive::new(cursor).unwrap();
     for i in 0..archive.len() {
         let mut f = archive.by_index(i).unwrap();
-        if f.name().ends_with(".mp3") {
+        if f.name().unwrap().ends_with(".mp3") {
             let mut buf = Vec::new();
             f.read_to_end(&mut buf).unwrap();
             return buf;

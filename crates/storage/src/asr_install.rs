@@ -280,8 +280,10 @@ pub fn prepare_whisper_bundle_from_archive(
                         "压缩包包含符号链接条目，已拒绝".to_owned(),
                     ));
                 }
-                let name = entry.name();
-                if !safe_archive_name(name) {
+                let name = entry.name().map_err(|e| {
+                    StorageError::InvalidAsrBundle(format!("读取 ZIP 条目名失败：{e}"))
+                })?;
+                if !safe_archive_name(&name) {
                     return Err(StorageError::InvalidAsrBundle(format!(
                         "压缩包包含不安全路径：{name}"
                     )));
@@ -306,7 +308,12 @@ pub fn prepare_whisper_bundle_from_archive(
                 if entry.is_dir() || entry.is_symlink() {
                     continue;
                 }
-                let name = entry.name().to_owned();
+                let name = entry
+                    .name()
+                    .map_err(|e| {
+                        StorageError::InvalidAsrBundle(format!("读取 ZIP 条目名失败：{e}"))
+                    })?
+                    .into_owned();
                 let fname = Path::new(&name)
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())

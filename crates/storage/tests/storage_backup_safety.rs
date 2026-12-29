@@ -196,8 +196,8 @@ fn relative_user_audio_paths_bijection_legacy_normalize_and_rebind() {
         .audio_path
         .unwrap();
     assert_eq!(
-        relocated,
-        user_dir2.join("audio/rec-sample.wav").to_string_lossy()
+        std::path::PathBuf::from(&relocated),
+        user_dir2.join("audio/rec-sample.wav")
     );
     assert!(std::path::Path::new(&relocated).is_file());
 }
@@ -452,6 +452,8 @@ fn older_backup_never_rolls_back_newer_records_and_keeps_local_valid_audio() {
         bak_cards[0].reps, 9,
         ".pre-import.bak holds pre-import DB state"
     );
+    // Release the .pre-import.bak handle before the next import replaces it (Windows file locking).
+    drop(bak_storage);
 
     // Card SRS not rolled back.
     let c = st
@@ -506,8 +508,8 @@ fn older_backup_never_rolls_back_newer_records_and_keeps_local_valid_audio() {
         "newer non-audio field applied"
     );
     assert_eq!(
-        m_after.audio_path.as_deref(),
-        Some(local_keep.to_string_lossy().as_ref()),
+        m_after.audio_path.as_deref().map(std::path::PathBuf::from),
+        Some(local_keep.clone()),
         "local existing audio path preserved over missing incoming path"
     );
     assert!(std::path::Path::new(&m_after.audio_path.unwrap()).is_file());
@@ -603,8 +605,11 @@ fn full_zip_round_trip_never_overwrites_local_and_rejects_zipslip() {
     );
     let restored_mat = st_b.get_material(mat_id).unwrap().unwrap();
     assert_eq!(
-        restored_mat.audio_path.as_deref(),
-        Some(user_b.join("audio/rec1.wav").to_string_lossy().as_ref())
+        restored_mat
+            .audio_path
+            .as_deref()
+            .map(std::path::PathBuf::from),
+        Some(user_b.join("audio/rec1.wav"))
     );
     assert!(user_b.join("user-data.db.pre-import.bak").is_file());
 
@@ -700,7 +705,7 @@ fn write_test_zip(
     let mut opts =
         SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     if let Some(m) = unix_mode {
-        opts = opts.unix_permissions(m);
+        opts = opts.system(zip::System::Unix).unix_permissions(m);
     }
     let f = std::fs::File::create(path).unwrap();
     let mut zw = zip::ZipWriter::new(f);
