@@ -3,6 +3,11 @@ name = "english-audio"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+autotests = false
+
+[[test]]
+name = "suite_audio"
+path = "tests/suite_audio.rs"
 
 [dependencies]
 rune.workspace = true

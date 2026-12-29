@@ -3,6 +3,15 @@ name = "english-storage"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+autotests = false
+
+[[test]]
+name = "suite_storage_core"
+path = "tests/suite_storage_core.rs"
+
+[[test]]
+name = "suite_storage_safety"
+path = "tests/suite_storage_safety.rs"
 
 [dependencies]
 english-core.workspace = true

@@ -101,6 +101,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "windows-test"
 
       - name: Run clippy with warnings denied
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -121,6 +123,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "windows-release"
 
       - name: Build release binary
         run: cargo build --release --locked -p english-app

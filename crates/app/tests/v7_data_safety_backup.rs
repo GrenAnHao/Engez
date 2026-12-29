@@ -1,4 +1,4 @@
-mod common;
+use super::common;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Write as _};
