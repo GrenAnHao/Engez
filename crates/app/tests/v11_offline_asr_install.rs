@@ -228,16 +228,23 @@ fn asr_install_success_writes_config_only_reloads_client_and_excludes_paths_from
     assert!(cfg_text.contains("sk-file-key-must-survive-123"));
     assert!(cfg_text.contains("mic-keep-7"));
     assert!(cfg_text.contains("https://existing.example/v1"));
-    // TOML basic strings escape Windows `\` as `\\`, so assert on the parsed value.
+    // TOML escapes `\` on Windows and stored paths may normalize `/` to `\`;
+    // assert on parsed `Path` values (component comparison) rather than raw strings.
     let cfg_toml: toml::Value = toml::from_str(&cfg_text).unwrap();
     let cfg_ai = cfg_toml.get("ai").and_then(|v| v.as_table()).unwrap();
     assert_eq!(
-        cfg_ai.get("whisper_cpp_model").and_then(|v| v.as_str()),
-        Some(installed_model.to_string_lossy().as_ref())
+        cfg_ai
+            .get("whisper_cpp_model")
+            .and_then(|v| v.as_str())
+            .map(std::path::Path::new),
+        Some(installed_model.as_path())
     );
     assert_eq!(
-        cfg_ai.get("whisper_cpp_bin").and_then(|v| v.as_str()),
-        Some(installed_bin.to_string_lossy().as_ref())
+        cfg_ai
+            .get("whisper_cpp_bin")
+            .and_then(|v| v.as_str())
+            .map(std::path::Path::new),
+        Some(installed_bin.as_path())
     );
 
     // Persisted reload matches installed paths.
