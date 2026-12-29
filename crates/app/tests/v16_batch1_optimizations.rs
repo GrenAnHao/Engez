@@ -1,4 +1,4 @@
-mod common;
+use super::common;
 
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;

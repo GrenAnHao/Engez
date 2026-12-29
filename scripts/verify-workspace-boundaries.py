@@ -414,12 +414,338 @@ def tree_errors(repo: Path, workspace_names: set[str]) -> list[str]:
     return errors
 
 
+def strip_rust_comments_keep_strings(text: str) -> str:
+    """Blank out Rust `//` and nested `/* ... */` comments while preserving string/char literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+
+    def blank(chunk: str) -> None:
+        out.append("".join("\n" if c == "\n" else " " for c in chunk))
+
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            j = text.find("\n", i)
+            if j == -1:
+                j = n
+            blank(text[i:j])
+            i = j
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if text.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif text.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            blank(text[i:j])
+            i = j
+            continue
+        raw = None
+        for pref in ("br", "cr", "r"):
+            if text.startswith(pref, i) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+                k = i + len(pref)
+                hashes = 0
+                while k < n and text[k] == "#":
+                    hashes += 1
+                    k += 1
+                if k < n and text[k] == '"':
+                    raw = (k + 1, hashes)
+                    break
+        if raw is not None:
+            start, hashes = raw
+            end_marker = '"' + "#" * hashes
+            j = text.find(end_marker, start)
+            j = n if j == -1 else j + len(end_marker)
+            out.append(text[i:j])
+            i = j
+            continue
+        if c == "'":
+            end = scan_char_literal(text, i)
+            if end is not None:
+                out.append(text[i:end])
+                i = end
+                continue
+        if c == "b" and i + 1 < n and text[i + 1] == "'" and (
+            i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+        ):
+            end = scan_char_literal(text, i + 1)
+            if end is not None:
+                out.append(text[i:end])
+                i = end
+                continue
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            out.append(text[i:j])
+            i = j
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _skip_rust_string_or_char(text: str, i: int) -> int | None:
+    """If `text[i:]` starts a Rust string, raw string, or char literal, return end index."""
+    n = len(text)
+    c = text[i]
+    for pref in ("br", "cr", "r"):
+        if text.startswith(pref, i) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            k = i + len(pref)
+            hashes = 0
+            while k < n and text[k] == "#":
+                hashes += 1
+                k += 1
+            if k < n and text[k] == '"':
+                end_marker = '"' + "#" * hashes
+                j = text.find(end_marker, k + 1)
+                return n if j == -1 else j + len(end_marker)
+    if c == "'":
+        return scan_char_literal(text, i)
+    if c == "b" and i + 1 < n and text[i + 1] == "'" and (
+        i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+    ):
+        return scan_char_literal(text, i + 1)
+    if c == '"':
+        j = i + 1
+        while j < n:
+            if text[j] == "\\":
+                j += 2
+                continue
+            if text[j] == '"':
+                return j + 1
+            j += 1
+        return n
+    return None
+
+
+def _extract_attr_path_value(attr_body: str) -> str | None:
+    """Extract the path string from an outer attribute body `path = "..."` or `path = r#"..."#`."""
+    m = re.match(r'^\s*path\s*=\s*"((?:[^"\\]|\\.)*)"\s*$', attr_body)
+    if m:
+        return m.group(1)
+    m = re.match(r'^\s*path\s*=\s*r(#*)"(.*?)"\1\s*$', attr_body, re.DOTALL)
+    if m:
+        return m.group(2)
+    return None
+
+
+def _parse_top_level_external_mods(src: Path, raw: str) -> tuple[list[Path], list[str]]:
+    """Parse top-level external `mod <ident>;` declarations (with optional coupled `#[path = "..."]`)
+    from a comment-stripped Rust file. Returns `(resolved_existing_files, parse_errors)`."""
+    stripped = strip_rust_comments_keep_strings(raw)
+    n = len(stripped)
+    i = 0
+    brace_depth = 0
+    pending_paths: list[str] = []
+    resolved_files: list[Path] = []
+    errors: list[str] = []
+
+    while i < n:
+        lit_end = _skip_rust_string_or_char(stripped, i)
+        if lit_end is not None:
+            i = lit_end
+            continue
+
+        c = stripped[i]
+        if c.isspace():
+            i += 1
+            continue
+
+        if brace_depth > 0:
+            if c == "{":
+                brace_depth += 1
+            elif c == "}":
+                brace_depth -= 1
+            i += 1
+            continue
+
+        # Top-level inner `#![...]` or outer `#[...]` attribute.
+        if stripped.startswith("#![", i) or stripped.startswith("#[", i):
+            is_inner = stripped.startswith("#![", i)
+            k = i + (3 if is_inner else 2)
+            depth = 1
+            body_start = k
+            while k < n and depth > 0:
+                le = _skip_rust_string_or_char(stripped, k)
+                if le is not None:
+                    k = le
+                    continue
+                if stripped[k] == "[":
+                    depth += 1
+                elif stripped[k] == "]":
+                    depth -= 1
+                k += 1
+            if not is_inner and depth == 0:
+                body = stripped[body_start : k - 1]
+                pv = _extract_attr_path_value(body)
+                if pv is not None:
+                    pending_paths.append(pv)
+            i = k
+            continue
+
+        if c == "{":
+            pending_paths.clear()
+            brace_depth += 1
+            i += 1
+            continue
+        if c in (";", "}"):
+            pending_paths.clear()
+            i += 1
+            continue
+
+        # Identifier / keyword at top level.
+        if c.isalpha() or c == "_":
+            j = i + 1
+            while j < n and (stripped[j].isalnum() or stripped[j] == "_"):
+                j += 1
+            word = stripped[i:j]
+            i = j
+
+            if word == "pub":
+                # Visibility qualifier (including optional `pub(...)`) precedes `mod` without
+                # clearing attributes attached to the `mod` item.
+                while i < n and stripped[i].isspace():
+                    i += 1
+                if i < n and stripped[i] == "(":
+                    pdepth = 1
+                    i += 1
+                    while i < n and pdepth > 0:
+                        le = _skip_rust_string_or_char(stripped, i)
+                        if le is not None:
+                            i = le
+                            continue
+                        if stripped[i] == "(":
+                            pdepth += 1
+                        elif stripped[i] == ")":
+                            pdepth -= 1
+                        i += 1
+                continue
+
+            if word == "mod":
+                while i < n and stripped[i].isspace():
+                    i += 1
+                if stripped.startswith("r#", i):
+                    i += 2
+                id_start = i
+                while i < n and (stripped[i].isalnum() or stripped[i] == "_"):
+                    i += 1
+                mod_name = stripped[id_start:i]
+                while i < n and stripped[i].isspace():
+                    i += 1
+                if mod_name and i < n and stripped[i] == ";":
+                    i += 1
+                    if pending_paths:
+                        rel = pending_paths[-1]
+                        pending_paths.clear()
+                        candidate = (src.parent / rel).resolve()
+                        if candidate.is_file():
+                            resolved_files.append(candidate)
+                        else:
+                            errors.append(
+                                f"`#[path = \"{rel}\"]` in `{src.name}` points to missing file"
+                            )
+                    else:
+                        candidate = (src.parent / f"{mod_name}.rs").resolve()
+                        if candidate.is_file():
+                            resolved_files.append(candidate)
+                else:
+                    # Inline `mod foo { ... }` or unexpected syntax: discard pending `#[path]`.
+                    pending_paths.clear()
+                continue
+
+            # Any other item keyword resets attributes meant for a previous item.
+            if word in {
+                "use", "fn", "struct", "enum", "trait", "impl", "const", "static",
+                "type", "extern", "macro_rules", "union", "async", "unsafe",
+            }:
+                pending_paths.clear()
+            continue
+
+        i += 1
+
+    return resolved_files, errors
+
+
+def integration_test_registration_errors(pkgs: dict[str, dict]) -> list[str]:
+    """Ensure every top-level `tests/*.rs` file in workspace crates is registered exactly once in a
+    Cargo `[[test]]` target (either directly as its `src_path` or mounted via a real, non-commented
+    top-level `#[path = "..."] mod <ident>;` / `mod <ident>;` from an umbrella suite). Prevents
+    silently orphaned or doubly-mounted test files under `autotests = false`."""
+    errors: list[str] = []
+
+    for pkg_name in REQUIRED_CRATES:
+        pkg = pkgs.get(pkg_name)
+        if not pkg:
+            continue
+        manifest = pkg.get("manifest_path")
+        if not manifest:
+            continue
+        tests_dir = Path(manifest).parent / "tests"
+        if not tests_dir.is_dir():
+            continue
+        tests_dir_resolved = tests_dir.resolve()
+
+        owners: dict[Path, list[str]] = {}
+        for target in pkg.get("targets", []):
+            if "test" not in target.get("kind", []):
+                continue
+            src = Path(target["src_path"])
+            if not src.is_file():
+                continue
+            src_resolved = src.resolve()
+            if src_resolved.parent != tests_dir_resolved:
+                continue
+            target_label = target.get("name") or src.name
+            owners.setdefault(src_resolved, []).append(target_label)
+
+            try:
+                raw = src.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            mounted, parse_errs = _parse_top_level_external_mods(src_resolved, raw)
+            for pe in parse_errs:
+                errors.append(f"{pkg_name}: {pe}")
+            for resolved_mod in mounted:
+                if resolved_mod.parent == tests_dir_resolved:
+                    owners.setdefault(resolved_mod, []).append(f"{target_label} (mod)")
+
+        for rs_file in sorted(tests_dir.glob("*.rs")):
+            resolved = rs_file.resolve()
+            file_owners = owners.get(resolved, [])
+            if not file_owners:
+                errors.append(
+                    f"{pkg_name}: integration test file `tests/{rs_file.name}` is not registered "
+                    f"in any Cargo [[test]] target or umbrella suite (required under `autotests = false`)"
+                )
+            elif len(file_owners) > 1:
+                errors.append(
+                    f"{pkg_name}: integration test file `tests/{rs_file.name}` is registered "
+                    f"multiple times ({', '.join(file_owners)})"
+                )
+    return errors
+
+
 def verify_repo(repo: Path) -> list[str]:
     errors: list[str] = []
     meta = json.loads(run_cmd(["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"], repo))
     pkgs = {p["name"]: p for p in meta["packages"]}
     errors.extend(metadata_errors(pkgs))
     errors.extend(unsafe_attr_errors(pkgs))
+    errors.extend(integration_test_registration_errors(pkgs))
     errors.extend(app_source_errors(repo / "crates" / "app"))
     errors.extend(tree_errors(repo, set(pkgs)))
     return errors
@@ -615,6 +941,70 @@ def run_self_tests() -> int:
         (root / "crates" / "app" / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
         errs = unsafe_attr_errors(pkgs)
         check(len(errs) == 1 and "main.rs" in errs[0], "missing bin target forbid in fixture caught")
+
+    # --- fixture: orphaned / commented / mismatched / duplicate integration tests caught ---
+    with tempfile.TemporaryDirectory(prefix="boundary-selftest-tests-") as tmp:
+        root = Path(tmp)
+        tests_dir = root / "crates" / "core" / "tests"
+        (tests_dir / "common").mkdir(parents=True)
+        (tests_dir / "common" / "mod.rs").write_text("pub fn helper() {}\n", encoding="utf-8")
+        (tests_dir / "sub").mkdir(parents=True)
+        (tests_dir / "sub" / "foo.rs").write_text("#[test]\nfn sub_ok() {}\n", encoding="utf-8")
+        suite = tests_dir / "suite_core.rs"
+        suite.write_text('mod common;\n#[path = "a.rs"]\nmod a;\n', encoding="utf-8")
+        (tests_dir / "a.rs").write_text("#[test]\nfn ok() {}\n", encoding="utf-8")
+        pkgs = {
+            "english-core": {
+                "name": "english-core",
+                "manifest_path": str(root / "crates" / "core" / "Cargo.toml"),
+                "targets": [{"name": "suite_core", "kind": ["test"], "src_path": str(suite)}],
+            }
+        }
+        check(integration_test_registration_errors(pkgs) == [], "registered umbrella test passes")
+
+        # 1. Plain unregistered orphan file.
+        (tests_dir / "orphan.rs").write_text("#[test]\nfn lost() {}\n", encoding="utf-8")
+        errs = integration_test_registration_errors(pkgs)
+        check(len(errs) == 1 and "orphan.rs" in errs[0], "unregistered orphan test file caught")
+
+        # 2. Line-commented and nested block-commented `#[path]` / `mod` must NOT bypass guard.
+        suite.write_text(
+            'mod common;\n#[path = "a.rs"]\nmod a;\n'
+            '// #[path = "orphan.rs"]\n// mod orphan;\n'
+            '/* outer /* inner */ #[path = "orphan.rs"] mod orphan; */\n',
+            encoding="utf-8",
+        )
+        errs = integration_test_registration_errors(pkgs)
+        check(len(errs) == 1 and "orphan.rs" in errs[0], "commented-out mod/path rejected")
+
+        # 3. `#[path = "a.rs"] mod orphan;` must bind ONLY `a.rs`, NOT `orphan.rs`.
+        suite.write_text('mod common;\n#[path = "a.rs"]\nmod orphan;\n', encoding="utf-8")
+        errs = integration_test_registration_errors(pkgs)
+        check(len(errs) == 1 and "orphan.rs" in errs[0], "mismatched path+mod does not cover orphan.rs")
+
+        # 4. `#[path = "sub/foo.rs"] mod foo;` must NOT cover top-level `tests/foo.rs`.
+        (tests_dir / "orphan.rs").unlink()
+        (tests_dir / "foo.rs").write_text("#[test]\nfn top_foo() {}\n", encoding="utf-8")
+        suite.write_text(
+            'mod common;\n#[path = "a.rs"]\nmod a;\n#[path = "sub/foo.rs"]\nmod foo;\n',
+            encoding="utf-8",
+        )
+        errs = integration_test_registration_errors(pkgs)
+        check(len(errs) == 1 and "foo.rs" in errs[0], "subdir #[path] does not cover top-level foo.rs")
+        (tests_dir / "foo.rs").unlink()
+
+        # 5. Duplicate mounting across two umbrella suites must be rejected.
+        suite.write_text('mod common;\n#[path = "a.rs"]\nmod a;\n', encoding="utf-8")
+        suite2 = tests_dir / "suite_extra.rs"
+        suite2.write_text('#[path = "a.rs"]\nmod a;\n', encoding="utf-8")
+        pkgs["english-core"]["targets"].append(
+            {"name": "suite_extra", "kind": ["test"], "src_path": str(suite2)}
+        )
+        errs = integration_test_registration_errors(pkgs)
+        check(
+            any("a.rs" in e and "multiple times" in e for e in errs),
+            "duplicate mounting across two umbrella suites caught",
+        )
 
     if failures:
         print("BOUNDARY SELF-TEST FAILED:")

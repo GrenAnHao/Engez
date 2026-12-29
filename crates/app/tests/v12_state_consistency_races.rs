@@ -1,4 +1,4 @@
-mod common;
+use super::common;
 
 use std::collections::HashMap;
 use std::rc::Rc;

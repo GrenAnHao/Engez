@@ -3,6 +3,11 @@ name = "english-ai"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+autotests = false
+
+[[test]]
+name = "suite_ai"
+path = "tests/suite_ai.rs"
 
 [features]
 default = []

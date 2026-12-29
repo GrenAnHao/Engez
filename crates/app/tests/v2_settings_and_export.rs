@@ -1,4 +1,4 @@
-mod common;
+use super::common;
 
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};

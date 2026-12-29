@@ -652,16 +652,32 @@ fn stale_hidden_config_temps_cleanup_removes_only_old_hidden_files() {
     const TEST_NAME: &str = "stale_hidden_config_temps_cleanup_removes_only_old_hidden_files";
 
     if std::env::var_os(CHILD_ENV).is_none() {
+        // Compute the module-qualified test name so `--exact` matches whether this file is
+        // compiled standalone or inside a consolidated umbrella test binary (`suite_ai`).
+        let qualified_name = match module_path!().split_once("::") {
+            Some((_, rest)) if !rest.is_empty() => format!("{rest}::{TEST_NAME}"),
+            _ => TEST_NAME.to_owned(),
+        };
         // Run in a fresh child process so process-global `CLEANUP_ONCE` is guaranteed unfired,
         // regardless of test ordering or --test-threads settings in the parent process.
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg(TEST_NAME)
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(&qualified_name)
             .arg("--exact")
             .arg("--nocapture")
             .env(CHILD_ENV, "1")
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "stale cleanup child failed: {status}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "stale cleanup child failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "child must actually execute `{qualified_name}` (got 0 passed):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
         return;
     }
 

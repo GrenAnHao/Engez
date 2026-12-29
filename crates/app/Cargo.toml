@@ -3,10 +3,27 @@ name = "english-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+autotests = false
 
 [[bin]]
 name = "english-studio"
 path = "src/main.rs"
+
+[[test]]
+name = "suite_core_flows"
+path = "tests/suite_core_flows.rs"
+
+[[test]]
+name = "suite_learning_v2"
+path = "tests/suite_learning_v2.rs"
+
+[[test]]
+name = "suite_audio_and_media"
+path = "tests/suite_audio_and_media.rs"
+
+[[test]]
+name = "suite_safety_and_state"
+path = "tests/suite_safety_and_state.rs"
 
 [dependencies]
 antd-rune.workspace = true

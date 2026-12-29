@@ -1,4 +1,4 @@
-mod common;
+use super::common;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
