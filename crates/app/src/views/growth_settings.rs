@@ -1013,9 +1013,18 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             &s.settings_draft.api_key_edit,
                             s.settings_draft.api_key_visible,
                         )
-                        .placeholder("sk-...（留空仅用离线；Ollama 填 ollama）")
+                        .placeholder(if s.settings_draft.api_key_from_env
+                            && s.settings_draft.api_key_edit.text.trim().is_empty()
+                        {
+                            "由环境变量提供（保存不会写入文件）"
+                        } else {
+                            "sk-...（留空仅用离线；Ollama 填 ollama）"
+                        })
                         .width(420.0)
-                        .on_edit(|st: &mut AppState| &mut st.settings_draft.api_key_edit)
+                        .on_edit(|st: &mut AppState| {
+                            st.settings_draft.api_key_dirty = true;
+                            &mut st.settings_draft.api_key_edit
+                        })
                         .on_toggle_visible(|st: &mut AppState| {
                             st.settings_draft.api_key_visible = !st.settings_draft.api_key_visible;
                         })
@@ -1048,6 +1057,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .placeholder("留空则使用远端 Whisper API")
                             .width(420.0)
                             .on_edit(|st: &mut AppState| {
+                                st.settings_draft.whisper_paths_dirty = true;
                                 &mut st.settings_draft.whisper_cpp_bin_edit
                             })
                             .build(ui),
@@ -1062,7 +1072,10 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                         )
                         .placeholder("例如：ggml-base.en.bin（配合本地 whisper.cpp 使用）")
                         .width(420.0)
-                        .on_edit(|st: &mut AppState| &mut st.settings_draft.whisper_cpp_model_edit)
+                        .on_edit(|st: &mut AppState| {
+                            st.settings_draft.whisper_paths_dirty = true;
+                            &mut st.settings_draft.whisper_cpp_model_edit
+                        })
                         .build(ui),
                     ))
                     .child(

@@ -547,6 +547,7 @@ impl AppState {
             && self.settings_draft.api_key_edit.text.trim().is_empty()
         {
             self.settings_draft.api_key_edit = TextEdit::new(key);
+            self.settings_draft.api_key_dirty = true;
         }
         self.settings_draft.test_status = AsyncStatus::Idle;
     }
@@ -596,12 +597,46 @@ impl AppState {
             whisper_timeout_secs,
         };
 
-        if let Err(e) = file_cfg.save_to_file(&self.paths.config_path) {
+        let write_api_key = self.settings_draft.should_write_api_key(&file_cfg.api_key);
+        let (draft_bin, draft_model) = self.settings_draft.current_whisper_paths();
+        let write_whisper = self.settings_draft.whisper_paths_dirty
+            || draft_bin != self.settings_draft.whisper_paths_baseline.0
+            || draft_model != self.settings_draft.whisper_paths_baseline.1;
+
+        if let Err(e) =
+            file_cfg.save_ai_settings_to_file(&self.paths.config_path, write_api_key, write_whisper)
+        {
             self.settings_draft.test_status = AsyncStatus::Error {
                 message: format!("写入 config.toml 失败：{e}"),
                 retryable: false,
             };
+            self.logger
+                .error(&format!("保存 AI 配置写入 config.toml 失败: {e}"));
             return;
+        }
+
+        if write_whisper {
+            self.settings_draft.whisper_paths_baseline = (draft_bin, draft_model);
+            self.settings_draft.whisper_paths_dirty = false;
+        } else {
+            let (file_cfg, _) = AiConfig::load_with_lookup(Some(&self.paths.config_path), |_| None);
+            self.settings_draft.whisper_cpp_bin_edit = TextEdit::new(
+                file_cfg
+                    .whisper_cpp_bin
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+            self.settings_draft.whisper_cpp_model_edit = TextEdit::new(
+                file_cfg
+                    .whisper_cpp_model
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+            self.settings_draft.whisper_paths_baseline =
+                self.settings_draft.current_whisper_paths();
+            self.settings_draft.whisper_paths_dirty = false;
         }
 
         let (effective_cfg, sources) = AiConfig::load_with_sources(Some(&self.paths.config_path));

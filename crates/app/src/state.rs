@@ -451,7 +451,8 @@ impl AppState {
             .expect("failed to open sqlite database");
         storage.migrate().expect("failed to migrate sqlite schema");
         let ai = AiClient::from_config(ai_config.clone()).expect("failed to initialize AI client");
-        let settings_draft = SettingsDraft::from_config(&ai_config);
+        let mut settings_draft = SettingsDraft::from_config(&ai_config);
+        settings_draft.apply_api_key_source(&ai_config_sources);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -720,13 +721,24 @@ impl AppState {
         };
         let cfg_path = self.paths.config_path.clone();
         let save_val = normalized;
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
         self.runtime.spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 crate::paths::save_input_device_id(&cfg_path, save_val.as_deref())
+                    .map(|()| label)
+                    .map_err(|e| format!("{e}"))
             })
             .await;
+            let payload = match res {
+                Ok(result) => result,
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(AppEvent::AudioInputDeviceSaveResult(payload));
+            if let Some(w) = waker {
+                w();
+            }
         });
-        self.toast_keyed("mic-selected", NoticeKind::Success, label);
     }
 
     pub fn effective_input_device(&self) -> Option<&english_audio::AudioInputDevice> {
@@ -1622,8 +1634,13 @@ impl AppState {
             AppEvent::AiConfigSaved { config, sources } => {
                 self.openai_tts_cooldown_until_ms = 0;
                 self.tts_state.notice = None;
-                self.ai_config = config;
+                self.settings_draft
+                    .mark_ai_config_saved_sync(&config, &sources);
                 self.ai_config_sources = sources;
+                if let Ok(client) = AiClient::from_config(config.clone()) {
+                    self.ai = Arc::new(client);
+                }
+                self.ai_config = config;
                 self.toast_keyed(
                     "ai-config-saved",
                     NoticeKind::Success,
@@ -1845,6 +1862,16 @@ impl AppState {
                     }
                 }
             }
+            AppEvent::AudioInputDeviceSaveResult(result) => match result {
+                Ok(label) => {
+                    self.toast_keyed("mic-selected", NoticeKind::Success, label);
+                }
+                Err(e) => {
+                    self.logger.error(&format!("保存麦克风配置失败: {e}"));
+                    self.messages
+                        .error(format!("麦克风已切换，但写入 config.toml 失败：{e}"));
+                }
+            },
             AppEvent::AsrInstallProgress { percent, stage } => {
                 self.asr_installing = true;
                 self.asr_install_pct = percent.clamp(0.0, 99.0);

@@ -288,6 +288,7 @@ pub enum AppEvent {
     },
     ShadowingAttemptSaved(ShadowingAttempt),
     AudioInputDevicesLoaded(Vec<english_audio::AudioInputDevice>),
+    AudioInputDeviceSaveResult(Result<String, String>),
     QuickDictReady {
         request_seq: u64,
         result: crate::state_quick_dict::QuickDictResult,

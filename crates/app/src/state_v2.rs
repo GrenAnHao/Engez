@@ -464,7 +464,7 @@ impl Default for RoleplayState {
 
 pub use crate::ecdict_manager::{DEFAULT_ECDICT_DOWNLOAD_URL, MIRROR_ECDICT_DOWNLOAD_URL};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SettingsDraft {
     pub base_url_edit: TextEdit,
     pub chat_path_edit: TextEdit,
@@ -482,6 +482,10 @@ pub struct SettingsDraft {
     pub ecdict_downloading: bool,
     pub ecdict_download_pct: f32,
     pub ecdict_download_stage: Option<String>,
+    pub api_key_dirty: bool,
+    pub api_key_from_env: bool,
+    pub whisper_paths_dirty: bool,
+    pub whisper_paths_baseline: (Option<PathBuf>, Option<PathBuf>),
 }
 
 impl SettingsDraft {
@@ -513,7 +517,84 @@ impl SettingsDraft {
             ecdict_downloading: false,
             ecdict_download_pct: 0.0,
             ecdict_download_stage: None,
+            api_key_dirty: false,
+            api_key_from_env: false,
+            whisper_paths_dirty: false,
+            whisper_paths_baseline: (
+                Self::norm_path(&cfg.whisper_cpp_bin),
+                Self::norm_path(&cfg.whisper_cpp_model),
+            ),
         }
+    }
+
+    pub fn apply_api_key_source(&mut self, sources: &english_ai::AiConfigSources) {
+        self.api_key_from_env = sources.api_key == english_ai::ConfigValueSource::Env;
+        if self.api_key_from_env {
+            self.api_key_edit = TextEdit::new("");
+            self.api_key_dirty = false;
+        }
+    }
+
+    pub fn should_write_api_key(&self, cfg_key: &str) -> bool {
+        self.api_key_dirty || !self.api_key_from_env || !cfg_key.trim().is_empty()
+    }
+
+    pub fn mark_ai_config_saved_sync(
+        &mut self,
+        _cfg: &AiConfig,
+        sources: &english_ai::AiConfigSources,
+    ) {
+        self.api_key_from_env = sources.api_key == english_ai::ConfigValueSource::Env;
+        self.api_key_dirty = false;
+        self.whisper_paths_dirty = false;
+        if self.api_key_from_env {
+            self.api_key_edit = TextEdit::new("");
+        }
+        self.whisper_paths_baseline = self.current_whisper_paths();
+    }
+
+    fn norm_path(p: &Option<PathBuf>) -> Option<PathBuf> {
+        p.as_ref().filter(|p| !p.as_os_str().is_empty()).cloned()
+    }
+
+    pub(crate) fn current_whisper_paths(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        let bin_text = self.whisper_cpp_bin_edit.text.trim();
+        let model_text = self.whisper_cpp_model_edit.text.trim();
+        let bin = (!bin_text.is_empty()).then(|| PathBuf::from(bin_text));
+        let model = (!model_text.is_empty()).then(|| PathBuf::from(model_text));
+        (Self::norm_path(&bin), Self::norm_path(&model))
+    }
+}
+
+impl std::fmt::Debug for SettingsDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let api_key_debug = if self.api_key_edit.text.is_empty() {
+            ""
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("SettingsDraft")
+            .field("base_url_edit", &self.base_url_edit)
+            .field("chat_path_edit", &self.chat_path_edit)
+            .field("api_key_edit", &api_key_debug)
+            .field("model_edit", &self.model_edit)
+            .field("whisper_model_edit", &self.whisper_model_edit)
+            .field("whisper_cpp_bin_edit", &self.whisper_cpp_bin_edit)
+            .field("whisper_cpp_model_edit", &self.whisper_cpp_model_edit)
+            .field("timeout_secs_edit", &self.timeout_secs_edit)
+            .field("whisper_timeout_secs_edit", &self.whisper_timeout_secs_edit)
+            .field("api_key_visible", &self.api_key_visible)
+            .field("test_status", &self.test_status)
+            .field("ecdict_notice", &self.ecdict_notice)
+            .field("ecdict_url_edit", &self.ecdict_url_edit)
+            .field("ecdict_downloading", &self.ecdict_downloading)
+            .field("ecdict_download_pct", &self.ecdict_download_pct)
+            .field("ecdict_download_stage", &self.ecdict_download_stage)
+            .field("api_key_dirty", &self.api_key_dirty)
+            .field("api_key_from_env", &self.api_key_from_env)
+            .field("whisper_paths_dirty", &self.whisper_paths_dirty)
+            .field("whisper_paths_baseline", &self.whisper_paths_baseline)
+            .finish()
     }
 }
 
