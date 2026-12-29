@@ -62,9 +62,11 @@ pub fn atomic_replace_file(tmp: &Path, target: &Path) -> Result<()> {
             format!("原子替换的临时文件不存在：{}", tmp.display()),
         )));
     }
-    // Flush temp file data to disk before replacing target.
+    // Flush temp file data to disk before replacing target. On Windows `FlushFileBuffers`
+    // requires a write-capable handle (`sync_all` on a read-only handle fails with
+    // `ERROR_ACCESS_DENIED`), so open with `write(true)` (create(false) keeps it existing-only).
     std::fs::OpenOptions::new()
-        .read(true)
+        .write(true)
         .open(tmp)?
         .sync_all()?;
 
