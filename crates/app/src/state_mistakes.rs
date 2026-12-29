@@ -8,7 +8,7 @@ use english_core::{
 use rune::TextEdit;
 use uuid::Uuid;
 
-use crate::events::AppEvent;
+use crate::events::{AppEvent, MistakeFailureKind};
 use crate::state::{AppState, NavRoute, PracticeTab, now_utc_ms};
 
 #[derive(Debug, Clone)]
@@ -106,20 +106,44 @@ impl AppState {
                     .map_err(|e| e.to_string())
             })
             .await;
-            if let Ok(Ok(saved)) = res {
-                let _ = tx.send(AppEvent::MistakeCaptured {
-                    mistake: saved,
-                    listening_line_idx,
-                    listening_segment_id,
-                });
-                if let Some(w) = waker {
-                    w();
+            match res {
+                Ok(Ok(saved)) => {
+                    let _ = tx.send(AppEvent::MistakeCaptured {
+                        mistake: saved,
+                        listening_line_idx,
+                        listening_segment_id,
+                    });
                 }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::MistakePersistenceFailed {
+                        kind: MistakeFailureKind::Capture,
+                        message: format!("写入错题本失败：{message}"),
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::MistakePersistenceFailed {
+                        kind: MistakeFailureKind::Capture,
+                        message: format!("错题本后台写入异常：{join_err}"),
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
             }
         });
     }
 
     pub fn tag_listening_mistake(&mut self, mistake_id: Uuid, error_tag: &'static str) {
+        let previous_error_tag = self
+            .mistakes
+            .iter()
+            .find(|m| m.id == mistake_id)
+            .and_then(|m| m.error_tag.clone());
+        let previous_ui_tag = self
+            .mistakes_ui
+            .tagged_listening_causes
+            .get(&mistake_id)
+            .cloned();
         self.mistakes_ui
             .tagged_listening_causes
             .insert(mistake_id, error_tag.to_owned());
@@ -129,24 +153,45 @@ impl AppState {
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
-        let tag_owned = error_tag.to_owned();
+        let attempted_tag = error_tag.to_owned();
+        let tag_owned = attempted_tag.clone();
         let now_ms = now_utc_ms();
 
         self.runtime.spawn(async move {
+            let fail_kind = || MistakeFailureKind::TagListening {
+                mistake_id,
+                attempted_tag: attempted_tag.clone(),
+                previous_error_tag: previous_error_tag.clone(),
+                previous_ui_tag: previous_ui_tag.clone(),
+            };
             let res = tokio::task::spawn_blocking(move || {
                 let st = storage.lock().map_err(|e| e.to_string())?;
                 st.update_mistake_error_tag(mistake_id, &tag_owned, None, now_ms)
                     .map_err(|e| e.to_string())
             })
             .await;
-            if let Ok(Ok(updated)) = res {
-                let _ = tx.send(AppEvent::MistakeUpdated {
-                    mistake: updated,
-                    toast: Some("已标记听力错因并同步到错题本".to_owned()),
-                });
-                if let Some(w) = waker {
-                    w();
+            match res {
+                Ok(Ok(updated)) => {
+                    let _ = tx.send(AppEvent::MistakeUpdated {
+                        mistake: updated,
+                        toast: Some("已标记听力错因并同步到错题本".to_owned()),
+                    });
                 }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::MistakePersistenceFailed {
+                        kind: fail_kind(),
+                        message: format!("标记听力错因保存失败：{message}"),
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::MistakePersistenceFailed {
+                        kind: fail_kind(),
+                        message: format!("标记听力错因后台任务异常：{join_err}"),
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
             }
         });
     }
@@ -262,6 +307,11 @@ impl AppState {
         user_answer: String,
         diff: Option<DictationDiff>,
     ) {
+        let previous_session: Option<MistakeRemediationSession> =
+            self.mistakes_ui.remediation.clone();
+        let previous_feedback: Option<RemediationFeedback> =
+            self.mistakes_ui.remediation_last_feedback.clone();
+
         if let Some(sess) = self.mistakes_ui.remediation.as_mut() {
             sess.record_result(passed);
         }
@@ -297,6 +347,10 @@ impl AppState {
         let waker = self.waker.clone();
 
         self.runtime.spawn(async move {
+            let fail_kind = || MistakeFailureKind::Remediation {
+                previous_feedback: previous_feedback.clone(),
+                previous_session: previous_session.clone(),
+            };
             let res = tokio::task::spawn_blocking(move || {
                 let st = storage.lock().map_err(|e| e.to_string())?;
                 st.record_mistake_remediation_with_boundary(
@@ -305,23 +359,37 @@ impl AppState {
                 .map_err(|e| e.to_string())
             })
             .await;
-            if let Ok(Ok((updated, incremented))) = res {
-                let toast = if passed && updated.resolved {
-                    Some("已跨天连续答对 3 次，自动标为已解决！".to_owned())
-                } else if passed && incremented {
-                    Some(format!("巩固 +1（{}/3 天）", updated.correct_streak))
-                } else if passed {
-                    Some("今日已巩固过，明天再答对即可继续推进".to_owned())
-                } else {
-                    Some("本题未通过，连对天数已归零，稍后再巩固一次".to_owned())
-                };
-                let _ = tx.send(AppEvent::MistakeUpdated {
-                    mistake: updated,
-                    toast,
-                });
-                if let Some(w) = waker {
-                    w();
+            match res {
+                Ok(Ok((updated, incremented))) => {
+                    let toast = if passed && updated.resolved {
+                        Some("已跨天连续答对 3 次，自动标为已解决！".to_owned())
+                    } else if passed && incremented {
+                        Some(format!("巩固 +1（{}/3 天）", updated.correct_streak))
+                    } else if passed {
+                        Some("今日已巩固过，明天再答对即可继续推进".to_owned())
+                    } else {
+                        Some("本题未通过，连对天数已归零，稍后再巩固一次".to_owned())
+                    };
+                    let _ = tx.send(AppEvent::MistakeUpdated {
+                        mistake: updated,
+                        toast,
+                    });
                 }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::MistakePersistenceFailed {
+                        kind: fail_kind(),
+                        message: format!("错题回炉结果保存失败：{message}"),
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::MistakePersistenceFailed {
+                        kind: fail_kind(),
+                        message: format!("错题回炉后台任务异常：{join_err}"),
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
             }
         });
     }
@@ -383,6 +451,53 @@ impl AppState {
             );
         }
         self.refresh_mistakes();
+    }
+
+    pub fn apply_mistake_write_failed(&mut self, kind: MistakeFailureKind, message: String) {
+        match kind {
+            MistakeFailureKind::Capture => {}
+            MistakeFailureKind::TagListening {
+                mistake_id,
+                attempted_tag,
+                previous_error_tag,
+                previous_ui_tag,
+            } => {
+                // Only roll back when the current value is still the optimistic value from
+                // this failed write; a newer user click must never be overwritten.
+                if let Some(m) = self.mistakes.iter_mut().find(|m| m.id == mistake_id)
+                    && m.error_tag.as_deref() == Some(attempted_tag.as_str())
+                {
+                    m.error_tag = previous_error_tag;
+                }
+                let still_attempted = self
+                    .mistakes_ui
+                    .tagged_listening_causes
+                    .get(&mistake_id)
+                    .map(String::as_str)
+                    == Some(attempted_tag.as_str());
+                if still_attempted {
+                    match previous_ui_tag {
+                        Some(prev) => {
+                            self.mistakes_ui
+                                .tagged_listening_causes
+                                .insert(mistake_id, prev);
+                        }
+                        None => {
+                            self.mistakes_ui.tagged_listening_causes.remove(&mistake_id);
+                        }
+                    }
+                }
+            }
+            MistakeFailureKind::Remediation {
+                previous_feedback,
+                previous_session,
+            } => {
+                self.mistakes_ui.remediation_last_feedback = previous_feedback;
+                self.mistakes_ui.remediation = previous_session;
+            }
+        }
+        self.logger.error(&format!("错题异步写库失败：{message}"));
+        self.messages.error(message);
     }
 
     fn upsert_cached_mistake(&mut self, mistake: Mistake) {
