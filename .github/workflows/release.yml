@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -28,11 +28,11 @@ jobs:
           fetch-depth: 0
 
       - name: Verify release commit is contained in main (tag pushes only)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=0 origin +refs/heads/main:refs/remotes/origin/main
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "Release tag commit $GITHUB_SHA is not on main; merge the version bump to main before tagging." >&2
             exit 1
@@ -42,7 +42,7 @@ jobs:
         id: resolve
         run: |
           python3 scripts/check-release-version.py --self-test
-          python3 scripts/check-release-version.py --ref "${{ github.ref }}" --ref-name "${{ github.ref_name }}"
+          python3 scripts/check-release-version.py --event "${{ github.event_name }}" --ref "${{ github.ref }}" --ref-name "${{ github.ref_name }}"
 
   quality:
     runs-on: ubuntu-latest
@@ -182,7 +182,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: [release-version, quality, test, build-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Only real tag pushes publish; workflow_dispatch (even when run on a tag ref) stays dry-run.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     steps:
       - name: Download packaged Windows archive
         uses: actions/download-artifact@v4

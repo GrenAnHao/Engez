@@ -68,7 +68,9 @@ def _load_toml_fallback(path: Path, text: str) -> dict:
     return data
 
 
-def resolve_release_version(cargo_toml: Path, cargo_lock: Path, ref: str, ref_name: str) -> dict:
+def resolve_release_version(
+    cargo_toml: Path, cargo_lock: Path, ref: str, ref_name: str, event: str = "push"
+) -> dict:
     manifest = _load_toml(cargo_toml)
     ws_version = manifest.get("workspace", {}).get("package", {}).get("version")
     if not isinstance(ws_version, str) or not ws_version:
@@ -78,7 +80,10 @@ def resolve_release_version(cargo_toml: Path, cargo_lock: Path, ref: str, ref_na
             f"Cargo.toml [workspace.package] version `{ws_version}` is not MAJOR.MINOR.PATCH(-prerelease)"
         )
 
-    is_tag = ref.startswith("refs/tags/")
+    # Manual `workflow_dispatch` runs never publish and always use the committed manifest version,
+    # even when dispatched on a tag ref (github.ref == refs/tags/vX.Y.Z). Only a real tag push is
+    # validated as a release tag.
+    is_tag = event != "workflow_dispatch" and ref.startswith("refs/tags/")
     tag = ""
     if is_tag:
         tag = ref_name or ref[len("refs/tags/"):]
@@ -133,13 +138,20 @@ def run_self_tests() -> int:
     )
     manifest = '[workspace]\nmembers = ["crates/*"]\n\n[workspace.package]\nversion = "0.2.0"\n'
 
-    def run(manifest_text: str, lock_text: str, ref: str, ref_name: str) -> tuple[dict | None, str]:
+    def run(
+        manifest_text: str, lock_text: str, ref: str, ref_name: str, event: str = "push"
+    ) -> tuple[dict | None, str]:
         with tempfile.TemporaryDirectory(prefix="release-version-selftest-") as tmp:
             root = Path(tmp)
             (root / "Cargo.toml").write_text(manifest_text, encoding="utf-8")
             (root / "Cargo.lock").write_text(lock_text, encoding="utf-8")
             try:
-                return resolve_release_version(root / "Cargo.toml", root / "Cargo.lock", ref, ref_name), ""
+                return (
+                    resolve_release_version(
+                        root / "Cargo.toml", root / "Cargo.lock", ref, ref_name, event
+                    ),
+                    "",
+                )
             except ReleaseVersionError as exc:
                 return None, str(exc)
 
@@ -164,6 +176,11 @@ def run_self_tests() -> int:
     expect(result is None and "does not match Cargo.toml" in err, "tag/manifest mismatch rejected")
     result, err = run(manifest, lock_template, "refs/heads/main", "main")
     expect(result is not None and result["is_tag"] == "false" and result["version"] == "0.2.0", "manual dispatch uses manifest version")
+    # workflow_dispatch on a tag ref must be a dry-run: no tag-equality/publish semantics.
+    result, err = run(manifest, lock_template, "refs/tags/v0.2.0", "v0.2.0", "workflow_dispatch")
+    expect(result is not None and result["is_tag"] == "false", "dispatch on tag ref stays dry-run")
+    result, err = run(manifest, lock_template, "refs/tags/v9.9.9", "v9.9.9", "workflow_dispatch")
+    expect(result is not None and result["is_tag"] == "false" and result["version"] == "0.2.0", "dispatch on mismatched tag ref still uses manifest version")
     result, err = run(manifest, lock_template.replace('name = "english-app"\nversion = "0.2.0"', 'name = "english-app"\nversion = "0.1.0"'), "refs/heads/main", "main")
     expect(result is None and "Cargo.lock" in err, "stale Cargo.lock workspace version rejected")
     result, err = run(manifest, lock_template.replace('name = "english-audio"\n', ""), "refs/heads/main", "main")
@@ -182,6 +199,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true", help="run built-in regression fixtures and exit")
     parser.add_argument("--repo", type=Path, default=REPO, help="repository root")
+    parser.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", "push"), help="GitHub event name (defaults to $GITHUB_EVENT_NAME or push)")
     parser.add_argument("--ref", default=os.environ.get("GITHUB_REF", ""), help="GitHub ref (defaults to $GITHUB_REF)")
     parser.add_argument("--ref-name", default=os.environ.get("GITHUB_REF_NAME", ""), help="GitHub ref name (defaults to $GITHUB_REF_NAME)")
     parser.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT", ""), help="file to append step outputs to")
@@ -192,7 +210,9 @@ def main() -> int:
 
     repo = args.repo.resolve()
     try:
-        result = resolve_release_version(repo / "Cargo.toml", repo / "Cargo.lock", args.ref, args.ref_name)
+        result = resolve_release_version(
+            repo / "Cargo.toml", repo / "Cargo.lock", args.ref, args.ref_name, args.event
+        )
     except ReleaseVersionError as exc:
         print(f"Release version check FAILED: {exc}", file=sys.stderr)
         return 1

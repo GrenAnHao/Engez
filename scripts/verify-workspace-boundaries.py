@@ -70,6 +70,10 @@ APP_BANNED_PATTERNS = (
     ("zip path", re.compile(r"\bzip\s*::")),
     ("zip import/alias", re.compile(r"\b(?:use|extern\s+crate)\s+(?:::)?\s*zip\b")),
 )
+# `use` statements are inspected separately so brace-grouped aliases like `use {zip as z};`
+# (and nested `use std::{fs, zip as z};`) cannot hide the crate import behind a group.
+APP_USE_STMT = re.compile(r"\buse\s+([^;]*);")
+APP_USE_TREE_ZIP = re.compile(r"(?:^|[{,\s])zip(?=\s*(?:::|as\b|[,}]))")
 
 FORBID_ATTR = re.compile(r"#!\s*\[\s*forbid\s*\(([^)]*)\)\s*\]")
 
@@ -97,11 +101,43 @@ def is_c_binding_dep(name: str) -> bool:
     return False
 
 
+def scan_char_literal(text: str, quote_pos: int) -> int | None:
+    """If `quote_pos` starts a Rust char literal (`'x'`, `'\\n'`, `'\\u{1F600}'`), return the
+    index just past the closing quote; return None for lifetimes (`'a`) or malformed input.
+
+    Byte-char literals (`b'x'`) are handled by the caller passing `quote_pos` at the quote.
+    """
+    n = len(text)
+    j = quote_pos + 1
+    if j >= n:
+        return None
+    if text[j] == "\\":
+        j += 1
+        if j >= n:
+            return None
+        if text[j] == "u" and j + 1 < n and text[j + 1] == "{":
+            k = text.find("}", j + 2)
+            if k == -1 or k + 1 >= n or text[k + 1] != "'":
+                return None
+            return k + 2
+        if text[j] == "x":
+            j += 3  # \xNN
+        else:
+            j += 1
+        return j + 1 if j < n and text[j] == "'" else None
+    if text[j] in ("'", "\n", "\r"):
+        return None
+    j += 1
+    return j + 1 if j < n and text[j] == "'" else None
+
+
 def strip_rust_comments_and_strings(text: str) -> str:
-    """Blank out Rust comments and string literals while preserving line breaks/length.
+    """Blank out Rust comments, string literals and char literals while preserving line breaks.
 
     Handles `//` line comments, nested `/* ... */` block comments, normal `"..."` strings
-    with escapes, and raw strings (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`).
+    with escapes, raw strings (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`), and char /
+    byte-char literals (`'"'`, `b'"'`, `'\\''`, `'\\u{...}'`). Lifetime tokens such as `'a`
+    are left untouched.
     """
     out: list[str] = []
     i = 0
@@ -154,6 +190,22 @@ def strip_rust_comments_and_strings(text: str) -> str:
             blank(text[i:j])
             i = j
             continue
+        # Char / byte-char literals must be consumed before `"` handling: a literal like `'"'`
+        # would otherwise open a bogus string that swallows following real code.
+        if c == "'":
+            end = scan_char_literal(text, i)
+            if end is not None:
+                blank(text[i:end])
+                i = end
+                continue
+        if c == "b" and i + 1 < n and text[i + 1] == "'" and (
+            i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+        ):
+            end = scan_char_literal(text, i + 1)
+            if end is not None:
+                blank(text[i:end])
+                i = end
+                continue
         if c == '"':
             j = i + 1
             while j < n:
@@ -172,26 +224,71 @@ def strip_rust_comments_and_strings(text: str) -> str:
     return "".join(out)
 
 
-def text_has_forbid_unsafe(text: str) -> bool:
+def text_has_crate_root_forbid_unsafe(text: str) -> bool:
+    """True only when `#![forbid(unsafe_code)]` is a CRATE-ROOT leading inner attribute.
+
+    Only inner attributes before the first item are considered, so a module-level
+    `mod fake { #![forbid(unsafe_code)] }` or an attribute placed after `use`/items does not
+    count; commented-out/string copies are removed by the lexer and `deny`/`cfg_attr` variants
+    do not match `forbid(...)`.
+    """
     stripped = strip_rust_comments_and_strings(text)
-    for m in FORBID_ATTR.finditer(stripped):
-        if re.search(r"\bunsafe_code\b", m.group(1)):
+    i = 0
+    n = len(stripped)
+    while True:
+        while i < n and stripped[i].isspace():
+            i += 1
+        if not stripped.startswith("#![", i):
+            return False
+        # Find the matching closing `]` of this inner attribute (strings/comments already gone).
+        depth = 0
+        k = i + 2
+        while k < n:
+            ch = stripped[k]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    k += 1
+                    break
+            k += 1
+        else:
+            return False
+        attr = stripped[i:k]
+        m = FORBID_ATTR.match(attr)
+        if m and re.search(r"\bunsafe_code\b", m.group(1)):
             return True
-    return False
+        i = k
 
 
-def unsafe_attr_errors(crates_root: Path) -> list[str]:
+def unsafe_attr_errors(pkgs: dict) -> list[str]:
+    """Requires a crate-root `#![forbid(unsafe_code)]` on every lib/bin target's root file."""
     errors: list[str] = []
     for crate in UNSAFE_FORBID_CRATES:
-        lib_rs = crates_root / crate / "src" / "lib.rs"
-        if not lib_rs.is_file():
-            errors.append(f"Missing crate source for unsafe boundary check: {lib_rs}")
+        package = f"english-{crate}"
+        pkg = pkgs.get(package)
+        if pkg is None:
+            errors.append(f"Missing workspace crate for unsafe boundary check: {package}")
             continue
-        if not text_has_forbid_unsafe(lib_rs.read_text(encoding="utf-8")):
-            errors.append(
-                f"Missing real `#![forbid(unsafe_code)]` crate attribute at top of {lib_rs} "
-                "(commented-out/string copies do not count)"
-            )
+        targets = [
+            t
+            for t in pkg.get("targets", [])
+            if any(kind in ("lib", "bin") for kind in t.get("kind", []))
+        ]
+        if not targets:
+            errors.append(f"Missing lib/bin target in cargo metadata for {crate}")
+            continue
+        for target in targets:
+            src_path = Path(target["src_path"])
+            if not src_path.is_file():
+                errors.append(f"Missing crate target source for unsafe boundary check: {src_path}")
+                continue
+            if not text_has_crate_root_forbid_unsafe(src_path.read_text(encoding="utf-8")):
+                errors.append(
+                    f"Missing crate-root `#![forbid(unsafe_code)]` inner attribute at top of {src_path} "
+                    "(must be a leading crate attribute before any item; module-level, commented-out or string copies do not count)"
+                )
     return errors
 
 
@@ -212,6 +309,10 @@ def app_source_errors(app_dir: Path) -> list[str]:
             for m in pattern.finditer(stripped):
                 line = stripped.count("\n", 0, m.start()) + 1
                 matches.setdefault(line, set()).add(kind)
+        for use_match in APP_USE_STMT.finditer(stripped):
+            if APP_USE_TREE_ZIP.search(use_match.group(1)):
+                line = stripped.count("\n", 0, use_match.start()) + 1
+                matches.setdefault(line, set()).add("zip use-tree alias")
         original_lines = text.splitlines()
         for line in sorted(matches):
             source = original_lines[line - 1].strip() if 0 < line <= len(original_lines) else ""
@@ -318,7 +419,7 @@ def verify_repo(repo: Path) -> list[str]:
     meta = json.loads(run_cmd(["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"], repo))
     pkgs = {p["name"]: p for p in meta["packages"]}
     errors.extend(metadata_errors(pkgs))
-    errors.extend(unsafe_attr_errors(repo / "crates"))
+    errors.extend(unsafe_attr_errors(pkgs))
     errors.extend(app_source_errors(repo / "crates" / "app"))
     errors.extend(tree_errors(repo, set(pkgs)))
     return errors
@@ -335,25 +436,37 @@ def run_self_tests() -> int:
         if not cond:
             failures.append(label)
 
-    # --- unsafe attribute detection: comments/strings/deny/cfg_attr must not pass ---
-    check(text_has_forbid_unsafe("#![forbid(unsafe_code)]\npub fn x() {}\n"), "real forbid attr accepted")
+    # --- unsafe attribute detection: must be a real crate-root leading inner attribute ---
+    check(text_has_crate_root_forbid_unsafe("#![forbid(unsafe_code)]\npub fn x() {}\n"), "real forbid attr accepted")
     check(
-        text_has_forbid_unsafe("#![forbid(unsafe_code, clippy::all)]\npub fn x() {}\n"),
-        "forbid with extra lints accepted",
+        text_has_crate_root_forbid_unsafe("//! crate docs\n#![forbid(unsafe_code, clippy::all)]\npub fn x() {}\n"),
+        "forbid after doc comments and with extra lints accepted",
     )
-    check(not text_has_forbid_unsafe("// #![forbid(unsafe_code)]\npub fn x() {}\n"), "line-commented forbid rejected")
-    check(not text_has_forbid_unsafe("/* #![forbid(unsafe_code)] */\npub fn x() {}\n"), "block-commented forbid rejected")
     check(
-        not text_has_forbid_unsafe("/* outer /* inner */ #![forbid(unsafe_code)] */\npub fn x() {}\n"),
+        text_has_crate_root_forbid_unsafe("#![allow(unused)]\n#![forbid(unsafe_code)]\npub fn x() {}\n"),
+        "forbid after another leading inner attribute accepted",
+    )
+    check(not text_has_crate_root_forbid_unsafe("// #![forbid(unsafe_code)]\npub fn x() {}\n"), "line-commented forbid rejected")
+    check(not text_has_crate_root_forbid_unsafe("/* #![forbid(unsafe_code)] */\npub fn x() {}\n"), "block-commented forbid rejected")
+    check(
+        not text_has_crate_root_forbid_unsafe("/* outer /* inner */ #![forbid(unsafe_code)] */\npub fn x() {}\n"),
         "nested block-commented forbid rejected",
     )
-    check(not text_has_forbid_unsafe('const S: &str = "#![forbid(unsafe_code)]";\n'), "stringified forbid rejected")
+    check(not text_has_crate_root_forbid_unsafe('const S: &str = "#![forbid(unsafe_code)]";\n'), "stringified forbid rejected")
     check(
-        not text_has_forbid_unsafe('const S: &str = r#"#![forbid(unsafe_code)]"#;\n'),
+        not text_has_crate_root_forbid_unsafe('const S: &str = r#"#![forbid(unsafe_code)]"#;\n'),
         "raw string forbid rejected",
     )
-    check(not text_has_forbid_unsafe("#![deny(unsafe_code)]\npub fn x() {}\n"), "deny(unsafe_code) does not satisfy forbid")
-    check(not text_has_forbid_unsafe("#![cfg_attr(not(test), forbid(unsafe_code))]\n"), "cfg_attr forbid rejected")
+    check(not text_has_crate_root_forbid_unsafe("#![deny(unsafe_code)]\npub fn x() {}\n"), "deny(unsafe_code) does not satisfy forbid")
+    check(not text_has_crate_root_forbid_unsafe("#![cfg_attr(not(test), forbid(unsafe_code))]\n"), "cfg_attr forbid rejected")
+    check(
+        not text_has_crate_root_forbid_unsafe("mod fake { #![forbid(unsafe_code)] }\n"),
+        "module-level inner attribute rejected",
+    )
+    check(
+        not text_has_crate_root_forbid_unsafe("use std::fmt;\n#![forbid(unsafe_code)]\n"),
+        "attribute after an item is not crate-root",
+    )
 
     # --- app source scanning: aliases, whitespace, strings/comments, build.rs ---
     def app_errors(files: dict[str, str]) -> list[str]:
@@ -379,6 +492,29 @@ def run_self_tests() -> int:
     check(app_errors({"src/main.rs": "fn f() { let _ = zip :: ZipArchive::new(); }\n"}) != [], "zip :: with whitespace rejected")
     check(app_errors({"src/main.rs": "fn f() { let _ = reqwest :: blocking :: get(\"u\"); }\n"}) != [], "reqwest spaced path rejected")
     check(app_errors({"src/main.rs": "use ::zip::ZipArchive;\n"}) != [], "leading ::zip:: import rejected")
+    check(app_errors({"src/main.rs": "use {zip as z};\nfn f() { let _ = z::read(); }\n"}) != [], "brace-grouped use zip alias rejected")
+    check(app_errors({"src/main.rs": "use std::{fs, zip as z};\n"}) != [], "nested brace-grouped use zip alias rejected")
+    check(app_errors({"src/main.rs": "use std::zipcode::Thing;\n"}) == [], "unrelated identifier containing zip is not flagged")
+    check(
+        len(app_errors({"src/main.rs": "const Q: char = '\"';\nlet db = rusqlite::Connection::open(\"x\");\n"})) == 1,
+        "char literal containing a double quote cannot hide following rusqlite call",
+    )
+    check(
+        len(app_errors({"src/main.rs": "const Q: char = '\\'';\nfn f() { let _ = reqwest :: get(\"u\"); }\n"})) == 1,
+        "escaped quote char literal cannot hide following reqwest call",
+    )
+    check(
+        len(app_errors({"src/main.rs": "const B: u8 = b'\"';\nfn f() { let _ = zip::read(); }\n"})) == 1,
+        "byte-char literal containing a double quote cannot hide zip path",
+    )
+    check(
+        len(app_errors({"src/main.rs": "const U: char = '\\u{1F600}';\nlet db = rusqlite::Connection::open(\"x\");\n"})) == 1,
+        "unicode-escape char literal cannot hide following rusqlite call",
+    )
+    check(
+        len(app_errors({"src/main.rs": "fn f<'a>(s: &'a str) -> &'a str { let _ = rusqlite::Connection::open(s); s }\n"})) == 1,
+        "lifetime tokens do not disable the scanner",
+    )
     check(app_errors({"build.rs": 'fn main() { let _ = reqwest::blocking::get("http://x"); }\n'}) != [], "build.rs forbidden reference rejected")
     check(
         app_errors({"build.rs": 'fn main() { println!("cargo:rerun-if-changed=http://x"); }\n'}) == [],
@@ -454,18 +590,31 @@ def run_self_tests() -> int:
     check("antd-rune" in top and "english-storage" in top and "reqwest" in top and "zip" in top, "top_level_tree_rows keeps direct/build rows")
     check("rusqlite" not in top, "top_level_tree_rows ignores nested rows")
 
-    # --- fixture directory: commented forbid + dirty build.rs are caught end-to-end ---
+    # --- fixture targets: module-level attr and missing bin target both caught end-to-end ---
     with tempfile.TemporaryDirectory(prefix="boundary-selftest-unsafe-") as tmp:
-        crates = Path(tmp) / "crates"
+        root = Path(tmp)
+        pkgs: dict = {}
         for crate in UNSAFE_FORBID_CRATES:
-            (crates / crate / "src").mkdir(parents=True)
-            (crates / crate / "src" / "lib.rs").write_text("#![forbid(unsafe_code)]\n", encoding="utf-8")
-        check(unsafe_attr_errors(crates) == [], "clean unsafe fixtures pass")
-        (crates / "audio" / "src" / "lib.rs").write_text(
-            "// #![forbid(unsafe_code)]\npub fn f() {}\n", encoding="utf-8"
+            src = root / "crates" / crate / "src"
+            src.mkdir(parents=True)
+            lib = src / "lib.rs"
+            lib.write_text("#![forbid(unsafe_code)]\n", encoding="utf-8")
+            targets = [{"kind": ["lib"], "src_path": str(lib)}]
+            if crate == "app":
+                main = src / "main.rs"
+                main.write_text("#![forbid(unsafe_code)]\n", encoding="utf-8")
+                targets.append({"kind": ["bin"], "src_path": str(main)})
+            pkgs[f"english-{crate}"] = {"name": f"english-{crate}", "targets": targets}
+        check(unsafe_attr_errors(pkgs) == [], "clean unsafe target fixtures pass")
+        (root / "crates" / "audio" / "src" / "lib.rs").write_text(
+            "mod fake { #![forbid(unsafe_code)] }\n", encoding="utf-8"
         )
-        errs = unsafe_attr_errors(crates)
-        check(len(errs) == 1 and "audio" in errs[0], "commented-out forbid in fixture crate caught")
+        errs = unsafe_attr_errors(pkgs)
+        check(len(errs) == 1 and "audio" in errs[0], "module-level forbid in fixture crate caught")
+        (root / "crates" / "audio" / "src" / "lib.rs").write_text("#![forbid(unsafe_code)]\n", encoding="utf-8")
+        (root / "crates" / "app" / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+        errs = unsafe_attr_errors(pkgs)
+        check(len(errs) == 1 and "main.rs" in errs[0], "missing bin target forbid in fixture caught")
 
     if failures:
         print("BOUNDARY SELF-TEST FAILED:")
