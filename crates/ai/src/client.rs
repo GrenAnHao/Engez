@@ -385,7 +385,9 @@ impl AiClient {
     ///
     /// Local `whisper.cpp` runs as a `tokio::process` child with `kill_on_drop(true)` and a
     /// dedicated `whisper_timeout_secs` budget; on timeout or cancellation the child is
-    /// explicitly killed and reaped. Remote Whisper HTTP upload likewise aborts on cancellation.
+    /// explicitly killed and reaped. On Windows, `taskkill /T /F` terminates the whole process
+    /// tree first (including wrapper `.cmd`/`.bat` grandchildren holding pipes open). Remote
+    /// Whisper HTTP upload likewise aborts on cancellation.
     pub async fn transcribe_with_cancel(
         &self,
         audio_path: &Path,
@@ -592,7 +594,8 @@ impl AiClient {
                 timeout_secs: self.timeout_secs,
             }
         } else {
-            AiError::Network(err.to_string())
+            // reqwest's Display appends `for url (...)` with the full query string unless removed.
+            AiError::Network(redact_sensitive_text(&err.without_url().to_string()))
         }
     }
 }
@@ -635,6 +638,7 @@ async fn run_local_whisper_bounded(
     let mut child = cmd
         .spawn()
         .map_err(|e| AiError::Io(format!("failed to invoke {}: {e}", bin.display())))?;
+    let child_pid = child.id();
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let out_task = tokio::spawn(async move {
@@ -663,7 +667,7 @@ async fn run_local_whisper_bounded(
             }
             _ = ticker.tick() => {
                 if cancel_requested(&cancel) {
-                    let _ = child.kill().await;
+                    terminate_whisper_child(&mut child, child_pid).await;
                     out_task.abort();
                     err_task.abort();
                     let _ = out_task.await;
@@ -671,7 +675,7 @@ async fn run_local_whisper_bounded(
                     return Err(AiError::Cancelled);
                 }
                 if Instant::now() >= deadline {
-                    let _ = child.kill().await;
+                    terminate_whisper_child(&mut child, child_pid).await;
                     out_task.abort();
                     err_task.abort();
                     let _ = out_task.await;
@@ -693,6 +697,31 @@ async fn run_local_whisper_bounded(
         });
     }
     Ok(String::from_utf8_lossy(&stdout_bytes).trim().to_owned())
+}
+
+async fn terminate_whisper_child(child: &mut tokio::process::Child, pid: Option<u32>) {
+    // On Windows wrapper scripts spawn `cmd.exe`; kill its tree BEFORE killing `cmd.exe` so the
+    // parent/child relationship is still intact and grandchildren cannot keep pipes open.
+    #[cfg(windows)]
+    if let Some(pid) = pid {
+        let pid_arg = pid.to_string();
+        let mut taskkill = tokio::process::Command::new("taskkill");
+        taskkill
+            .arg("/PID")
+            .arg(&pid_arg)
+            .arg("/T")
+            .arg("/F")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), taskkill.status()).await;
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 fn is_response_format_unsupported(body: &str) -> bool {
@@ -793,11 +822,257 @@ fn strip_markdown_fence(raw: &str) -> &str {
 
 fn truncate_body(s: &str) -> String {
     const MAX: usize = 512;
-    if s.chars().count() <= MAX {
-        s.to_owned()
+    // Redact BEFORE truncating so a cut never leaves an unmasked prefix of a secret visible.
+    let redacted = redact_sensitive_text(s);
+    if redacted.chars().count() <= MAX {
+        redacted
     } else {
-        let mut out: String = s.chars().take(MAX).collect();
+        let mut out: String = redacted.chars().take(MAX).collect();
         out.push_str("...");
         out
+    }
+}
+
+const REDACTED_PLACEHOLDER: &str = "***REDACTED***";
+const SENSITIVE_PARAM_NAMES: [&str; 6] = [
+    "access_token",
+    "api-key",
+    "api_key",
+    "apikey",
+    "token",
+    "key",
+];
+
+/// Masks `sk-...`, `Bearer ...`, Google `AIza...` keys, and sensitive `name=value` (or quoted
+/// JSON `"name": "value"`) parameters. Pure char scanning keeps arbitrary UTF-8 input panic-free.
+pub(crate) fn redact_sensitive_text(input: &str) -> String {
+    redact_param_values(&redact_standalone_tokens(input))
+}
+
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
+
+fn redact_standalone_tokens(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < n {
+        let at_boundary = i == 0 || !is_token_char(chars[i - 1]);
+        if at_boundary && i + 3 < n && chars[i] == 's' && chars[i + 1] == 'k' && chars[i + 2] == '-'
+        {
+            let mut j = i + 3;
+            while j < n && is_token_char(chars[j]) {
+                j += 1;
+            }
+            if j - (i + 3) >= 8 {
+                out.push_str("sk-***REDACTED***");
+                i = j;
+                continue;
+            }
+        }
+        if at_boundary && i + 7 < n {
+            let hdr = &chars[i..i + 7];
+            let is_bearer = hdr
+                .iter()
+                .zip(['b', 'e', 'a', 'r', 'e', 'r', ' '])
+                .all(|(a, b)| a.to_ascii_lowercase() == b);
+            if is_bearer {
+                let mut j = i + 7;
+                while j < n && !chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j > i + 7 {
+                    out.push_str("Bearer ***REDACTED***");
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        if at_boundary
+            && i + 4 <= n
+            && chars[i] == 'A'
+            && chars[i + 1] == 'I'
+            && chars[i + 2] == 'z'
+            && chars[i + 3] == 'a'
+        {
+            let mut j = i + 4;
+            while j < n && is_token_char(chars[j]) {
+                j += 1;
+            }
+            if j - (i + 4) >= 35 {
+                out.push_str("AIza***REDACTED***");
+                i = j;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn is_value_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '&' | '"' | '\'' | ';' | ')' | '}' | ']' | ',' | '*' | '#' | '<' | '>' | '`'
+        )
+}
+
+fn match_sensitive_param_name(chars: &[char], start: usize) -> Option<usize> {
+    for name in SENSITIVE_PARAM_NAMES {
+        let len = name.len();
+        if start + len <= chars.len()
+            && chars[start..start + len]
+                .iter()
+                .zip(name.chars())
+                .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+        {
+            return Some(start + len);
+        }
+    }
+    None
+}
+
+/// Returns `(value_start, value_end)` char indices when a sensitive parameter at `start` has
+/// a non-empty value of at least 8 characters, stopping before its closing delimiter/quote.
+fn sensitive_value_span(chars: &[char], start: usize) -> Option<(usize, usize)> {
+    let n = chars.len();
+    let opening_key_quote = match chars.get(start) {
+        Some(q @ ('"' | '\'')) => Some(*q),
+        _ => None,
+    };
+    let name_start = if opening_key_quote.is_some() {
+        start + 1
+    } else {
+        start
+    };
+    let name_end = match_sensitive_param_name(chars, name_start)?;
+    let mut cursor = name_end;
+    if let Some(q) = opening_key_quote {
+        if chars.get(cursor).copied() != Some(q) {
+            return None;
+        }
+        cursor += 1;
+    }
+    while cursor < n && chars[cursor].is_whitespace() {
+        cursor += 1;
+    }
+    let separator = *chars.get(cursor)?;
+    // Unquoted parameters use `=`; quoted JSON keys also allow `:`.
+    if separator != '=' && !(opening_key_quote.is_some() && separator == ':') {
+        return None;
+    }
+    cursor += 1;
+    while cursor < n && chars[cursor].is_whitespace() {
+        cursor += 1;
+    }
+    let value_quote = match chars.get(cursor) {
+        Some(q @ ('"' | '\'')) => Some(*q),
+        _ => None,
+    };
+    if value_quote.is_some() {
+        cursor += 1;
+    }
+    let value_start = cursor;
+    if let Some(q) = value_quote {
+        while cursor < n && chars[cursor] != q {
+            cursor += 1;
+        }
+    } else {
+        while cursor < n && !is_value_delimiter(chars[cursor]) {
+            cursor += 1;
+        }
+    }
+    if cursor - value_start >= 8 {
+        Some((value_start, cursor))
+    } else {
+        None
+    }
+}
+
+fn redact_param_values(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < n {
+        let at_boundary = i == 0 || !is_token_char(chars[i - 1]);
+        // Standalone-token pass already masked values such as `key=sk-***REDACTED***`; treating
+        // `*` as a value delimiter keeps those canonical `sk-***REDACTED***` spellings intact.
+        if at_boundary && let Some((value_start, value_end)) = sensitive_value_span(&chars, i) {
+            out.extend(chars[i..value_start].iter().copied());
+            out.push_str(REDACTED_PLACEHOLDER);
+            i = value_end;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::{redact_sensitive_text, truncate_body};
+
+    #[test]
+    fn masks_all_supported_secret_shapes_without_false_positives() {
+        let google_key = format!("AIza{}", "Ab1_-".repeat(7));
+        let input = format!(
+            "url?api-key=abcdef123456789&token=tok123456789&access_token=acc12345678 \
+             API_KEY = abcdefghijkl apikey=12345678 KEY=abcd1234 \
+             Bearer BeArErSecret123 bEaReR secondtok99 sk-abcdef123456789 {google_key} \
+             \"key\": \"jsonsecret123\", \"token\": \"jsonsecret456\""
+        );
+        let clean = redact_sensitive_text(&input);
+        for secret in [
+            "abcdef123456789",
+            "tok123456789",
+            "acc12345678",
+            "abcdefghijkl",
+            "12345678",
+            "abcd1234",
+            "BeArErSecret123",
+            "secondtok99",
+            google_key.as_str(),
+            "jsonsecret123",
+            "jsonsecret456",
+        ] {
+            assert!(!clean.contains(secret), "secret {secret} leaked in {clean}");
+        }
+        assert!(clean.contains("api-key=***REDACTED***"));
+        assert!(clean.contains("sk-***REDACTED***"));
+        assert!(clean.contains("Bearer ***REDACTED***"));
+        assert!(clean.contains("AIza***REDACTED***"));
+        assert!(clean.contains("\"key\": \"***REDACTED***\""));
+
+        let harmless = "task-list key=value key word key=a monkey=abcdef123456 task-key=abcdef123456 \
+                        sk-short \"monkey\": \"abcdef123456\"";
+        assert_eq!(redact_sensitive_text(harmless), harmless);
+
+        let short_google = format!("AIza{}", "a".repeat(34));
+        assert_eq!(
+            redact_sensitive_text(&format!("{short_google} 中文🦀")),
+            format!("{short_google} 中文🦀")
+        );
+    }
+
+    #[test]
+    fn redacts_before_truncating_to_512_chars() {
+        let secret = "s".repeat(40);
+        let body = format!("{} api-key={} {}", "x".repeat(480), secret, "尾".repeat(80));
+        let out = truncate_body(&body);
+        assert!(!out.contains(&secret), "secret leaked in {out}");
+        assert!(out.contains("api-key=***REDACTED***"), "got {out}");
+        assert_eq!(out.chars().count(), 515);
+        assert!(out.ends_with("..."));
+
+        // Token straddling the 512-char boundary must never leak a prefix either.
+        let boundary_body = format!("{} token={}", "x".repeat(500), "t".repeat(30));
+        let boundary_out = truncate_body(&boundary_body);
+        assert!(!boundary_out.contains("tttttttt"), "got {boundary_out}");
     }
 }

@@ -18,8 +18,8 @@ use english_core::{
     UnitOrigin, UnitPayload, UnitProgress, UnitSpeakingPrompt, UnitStage, UserWordState,
     WarmupChallenge, WarmupEvalOutcome, WarmupModePreference, WordFamiliarity,
     build_guided_session, build_warmup_challenge, check_warmup_choice, check_warmup_typing,
-    check_warmup_voice, compare_dictation, estimate_vocab_size, evaluate_speaking_response,
-    normalize_tokens, schedule, select_next_recommended_unit,
+    check_warmup_voice, compare_dictation, estimate_vocab_from_counts, evaluate_speaking_response,
+    normalize_tokens, schedule, select_next_recommended_unit_by,
 };
 use rune::{FakeMicrophone, TextEdit};
 use uuid::Uuid;
@@ -616,17 +616,33 @@ impl AppState {
     }
 
     pub fn estimated_vocab(&self) -> i32 {
-        let states: Vec<UserWordState> = self.word_states.values().cloned().collect();
+        let mut known = 0i32;
+        let mut learning = 0i32;
+        for s in self.word_states.values() {
+            match s.state {
+                WordFamiliarity::Known => known += 1,
+                WordFamiliarity::Learning => learning += 1,
+                _ => {}
+            }
+        }
         let baseline = self
             .profile
             .placement_vocab_est
             .or(Some(self.profile.cefr_level.baseline_vocab_est()));
-        estimate_vocab_size(&states, baseline)
+        estimate_vocab_from_counts(known, learning, baseline)
     }
 
     pub fn recommended_unit(&self) -> Option<&CurriculumUnit> {
-        let progress_list: Vec<UnitProgress> = self.unit_progress.values().cloned().collect();
-        select_next_recommended_unit(&self.curriculum_units, &progress_list, &self.profile)
+        select_next_recommended_unit_by(
+            &self.curriculum_units,
+            |id| {
+                self.unit_progress
+                    .get(id)
+                    .map(|p| p.stage)
+                    .unwrap_or(UnitStage::NotStarted)
+            },
+            &self.profile,
+        )
     }
 
     pub fn completed_units_count(&self) -> usize {
@@ -2784,15 +2800,31 @@ impl AppState {
             )
             .await;
 
-            if let Ok(Ok((surface, entry, state))) = res {
-                let _ = tx.send(AppEvent::LexiconLookupReady {
-                    surface,
-                    context,
-                    line_idx: 0,
-                    tok_idx,
-                    entry,
-                    state,
-                });
+            match res {
+                Ok(Ok((surface, entry, state))) => {
+                    let _ = tx.send(AppEvent::LexiconLookupReady {
+                        surface,
+                        context,
+                        line_idx: 0,
+                        tok_idx,
+                        entry,
+                        state,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Reader,
+                        message: format!("查词失败：{message}"),
+                        retryable: true,
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Reader,
+                        message: format!("查词任务异常终止：{join_err}"),
+                        retryable: true,
+                    });
+                }
             }
             if let Some(w) = waker {
                 w();
@@ -2882,15 +2914,31 @@ impl AppState {
                 },
             )
             .await;
-            if let Ok(Ok((entry, state))) = res {
-                let _ = tx.send(AppEvent::LexiconLookupReady {
-                    surface,
-                    context,
-                    line_idx,
-                    tok_idx,
-                    entry,
-                    state,
-                });
+            match res {
+                Ok(Ok((entry, state))) => {
+                    let _ = tx.send(AppEvent::LexiconLookupReady {
+                        surface,
+                        context,
+                        line_idx,
+                        tok_idx,
+                        entry,
+                        state,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Reader,
+                        message: format!("查词失败：{message}"),
+                        retryable: true,
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Reader,
+                        message: format!("查词任务异常终止：{join_err}"),
+                        retryable: true,
+                    });
+                }
             }
             if let Some(w) = waker {
                 w();

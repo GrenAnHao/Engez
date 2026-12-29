@@ -1132,7 +1132,13 @@ impl AppState {
                 self.reviews = snap.reviews;
                 self.speaking_sessions = snap.speaking_sessions;
                 self.plan = snap.plan;
+                // `unresolved_mistakes_by_error_type` is owned by the mistakes pipeline
+                // (`MistakesRefreshed` / `SnapshotLoaded`); `snap.stats` was computed from a
+                // UI-thread clone of `self.mistakes` that may predate newer mistake refreshes.
+                let unresolved_mistakes_by_error_type =
+                    std::mem::take(&mut self.stats.unresolved_mistakes_by_error_type);
                 self.stats = snap.stats;
+                self.stats.unresolved_mistakes_by_error_type = unresolved_mistakes_by_error_type;
                 if self.speaking_selected_item_id.is_none()
                     && self.speaking_target_text.is_empty()
                     && let Some(first_prompt) = self
@@ -1153,13 +1159,8 @@ impl AppState {
                 }
                 self.last_applied_mistakes_refresh_id = snap.refresh_id;
                 self.mistakes = snap.mistakes;
-                self.items = snap.items;
-                self.cards = snap.cards;
-                self.card_counts_by_item = snap.card_counts_by_item;
-                self.plan = snap.plan;
-                self.stats = snap.stats;
-                self.rebuild_review_queue_if_idle();
-                self.prune_review_queue_to_existing_cards();
+                self.stats.unresolved_mistakes_by_error_type =
+                    snap.unresolved_mistakes_by_error_type;
             }
             AppEvent::MaterialCreated(mat) => {
                 self.loading_hint = None;
@@ -1355,11 +1356,17 @@ impl AppState {
                     format!("已保存 {mistake_count} 条错误记录到错误本")
                 };
                 self.messages.success(msg);
-                self.refresh_mistakes_and_cards();
+                if card_created {
+                    // Saving mistakes with a generated speaking card also inserted new Item/Card
+                    // rows; refresh cards+stats and mistakes from one consistent snapshot pair.
+                    self.refresh_cards_and_stats_with_mistakes();
+                } else {
+                    self.refresh_mistakes();
+                }
             }
             AppEvent::MistakeResolved(_) => {
                 self.messages.success("已标记错误为已解决");
-                self.refresh_mistakes_and_cards();
+                self.refresh_mistakes();
             }
             AppEvent::DataExported(path) => {
                 self.logger
@@ -1706,6 +1713,10 @@ impl AppState {
                 self.apply_guided_speaking_feedback(unit_id, feedback);
             }
             AppEvent::PhoneticsAudioReady { ready, notice } => {
+                // `audio_extract_started` is the in-flight/done guard: keep true on success to
+                // avoid repeat extractions, reset to false on failure so entering the phonetics
+                // page or tapping a phoneme can retry `ensure_phonetics_audio_extracted`.
+                self.phonetics.audio_extract_started = ready;
                 self.phonetics.audio_ready = ready;
                 self.phonetics.audio_notice = notice;
             }
@@ -1814,6 +1825,12 @@ impl AppState {
                 result,
             } => {
                 self.apply_quick_dict_ready(request_seq, result);
+            }
+            AppEvent::QuickDictFailed {
+                request_seq,
+                message,
+            } => {
+                self.apply_quick_dict_failed(request_seq, message);
             }
             AppEvent::AudioInputDevicesLoaded(devices) => {
                 self.audio_input_devices = devices;
@@ -3007,7 +3024,7 @@ impl AppState {
         });
     }
 
-    pub fn filtered_vocab_items(&self) -> Vec<Item> {
+    pub fn filtered_vocab_items(&self) -> Vec<&Item> {
         let needle = self.vocab_tag_edit.text.trim().to_ascii_lowercase();
         self.items
             .iter()
@@ -3020,7 +3037,6 @@ impl AppState {
                         .is_some_and(|t| t.to_ascii_lowercase().contains(&needle));
                 kind_ok && tag_ok
             })
-            .cloned()
             .collect()
     }
 

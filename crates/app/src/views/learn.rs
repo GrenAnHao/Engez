@@ -13,7 +13,7 @@ use crate::views::word_lookup::cefr_tag_color;
 
 pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let rec_unit = s.recommended_unit().cloned();
+    let rec_unit = s.recommended_unit();
     let vocab_est = s.estimated_vocab();
     let due_count = s.plan.due_cards.len();
     let completed_count = s.completed_units_count();

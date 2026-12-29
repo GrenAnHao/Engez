@@ -336,7 +336,10 @@ pub fn lemmatize_candidates(surface: &str) -> Vec<String> {
             push_unique(&mut out, format!("{stem}e"));
         }
         let bytes = stem.as_bytes();
-        if bytes.len() >= 2 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
+        if bytes.len() >= 2
+            && bytes[bytes.len() - 1].is_ascii_lowercase()
+            && bytes[bytes.len() - 1] == bytes[bytes.len() - 2]
+        {
             push_unique(&mut out, stem[..stem.len() - 1].to_owned());
         }
     }
@@ -353,7 +356,10 @@ pub fn lemmatize_candidates(surface: &str) -> Vec<String> {
             push_unique(&mut out, format!("{stem}e"));
         }
         let bytes = stem.as_bytes();
-        if bytes.len() >= 2 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
+        if bytes.len() >= 2
+            && bytes[bytes.len() - 1].is_ascii_lowercase()
+            && bytes[bytes.len() - 1] == bytes[bytes.len() - 2]
+        {
             push_unique(&mut out, stem[..stem.len() - 1].to_owned());
         }
     }
@@ -385,6 +391,15 @@ pub fn lemmatize_candidates(surface: &str) -> Vec<String> {
     out
 }
 
+/// Estimates active vocabulary size from pre-aggregated word-state counts.
+pub fn estimate_vocab_from_counts(known: i32, learning: i32, placement_est: Option<i32>) -> i32 {
+    let tracked_gain = known + (learning / 2);
+    match placement_est {
+        Some(base) => base.max(0) + tracked_gain,
+        None => tracked_gain,
+    }
+}
+
 /// Estimates active vocabulary size combining placement baseline and tracked word states.
 pub fn estimate_vocab_size(states: &[UserWordState], placement_est: Option<i32>) -> i32 {
     let known = states
@@ -395,11 +410,7 @@ pub fn estimate_vocab_size(states: &[UserWordState], placement_est: Option<i32>)
         .iter()
         .filter(|s| s.state == WordFamiliarity::Learning)
         .count() as i32;
-    let tracked_gain = known + (learning / 2);
-    match placement_est {
-        Some(base) => base.max(0) + tracked_gain,
-        None => tracked_gain,
-    }
+    estimate_vocab_from_counts(known, learning, placement_est)
 }
 
 fn strip_bracketed_notes(s: &str) -> String {
@@ -765,6 +776,78 @@ mod tests {
         assert_before("cared", "care", "car");
         assert_before("boxes", "box", "boxe");
         assert_before("classes", "class", "classe");
+    }
+
+    #[test]
+    fn lemmatize_non_ascii_double_byte_suffixes_do_not_panic_or_slice_mid_char() {
+        let cases: &[(&str, &[&str])] = &[
+            ("a人ed", &["a人ed", "a人", "a人e"]),
+            ("a人ing", &["a人ing", "a人", "a人e"]),
+            ("work任ing", &["work任ing", "work任", "work任e"]),
+            ("a任ed", &["a任ed", "a任", "a任e"]),
+            // Leading trim removes every leading non-ASCII letter, so both CJK chars go here.
+            ("人任ing", &["ing"]),
+            ("人ed", &["ed"]),
+            ("人ing", &["ing"]),
+        ];
+        for (surface, expected) in cases {
+            let candidates = lemmatize_candidates(surface);
+            let expected: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(
+                candidates, expected,
+                "unexpected candidates for non-ASCII surface {surface}"
+            );
+            assert!(
+                candidates
+                    .iter()
+                    .all(|c| !c.is_empty() && !c.contains('\u{FFFD}'))
+            );
+        }
+
+        assert!(lemmatize_candidates("running").contains(&"run".to_owned()));
+        assert!(lemmatize_candidates("stopped").contains(&"stop".to_owned()));
+        assert!(lemmatize_candidates("swimming").contains(&"swim".to_owned()));
+        assert!(lemmatize_candidates("happiest").contains(&"happy".to_owned()));
+    }
+
+    #[test]
+    fn estimate_vocab_from_counts_matches_state_based_formula() {
+        assert_eq!(estimate_vocab_from_counts(10, 7, Some(1500)), 1513);
+        assert_eq!(estimate_vocab_from_counts(10, 7, None), 13);
+        assert_eq!(estimate_vocab_from_counts(2, 1, Some(-50)), 2);
+
+        let states = vec![
+            UserWordState {
+                lemma: "a".into(),
+                surface_sample: None,
+                state: WordFamiliarity::Known,
+                seen_count: 0,
+                lookup_count: 0,
+                updated_at: 0,
+            },
+            UserWordState {
+                lemma: "b".into(),
+                surface_sample: None,
+                state: WordFamiliarity::Learning,
+                seen_count: 0,
+                lookup_count: 0,
+                updated_at: 0,
+            },
+            UserWordState {
+                lemma: "c".into(),
+                surface_sample: None,
+                state: WordFamiliarity::Learning,
+                seen_count: 0,
+                lookup_count: 0,
+                updated_at: 0,
+            },
+        ];
+        for base in [None, Some(-1), Some(0), Some(2000)] {
+            assert_eq!(
+                estimate_vocab_size(&states, base),
+                estimate_vocab_from_counts(1, 2, base)
+            );
+        }
     }
 
     #[test]

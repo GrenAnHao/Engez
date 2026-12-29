@@ -74,7 +74,9 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
 ];
 
 /// Resolves the final OpenAI Chat Completions endpoint URL from a base URL and chat path.
-/// Handles full URLs in either field, avoids duplicating `/chat/completions`, and preserves Azure query strings.
+/// Handles full URLs in either field, avoids duplicating the chat suffix, and preserves the base
+/// query string (such as Azure's `?api-version=...`). When `chat_path` carries its own `?query`,
+/// that query takes precedence over the base query.
 pub fn resolve_chat_url(base_url: &str, chat_path: &str) -> String {
     let chat_path = chat_path.trim();
     if starts_with_http(chat_path) {
@@ -85,24 +87,57 @@ pub fn resolve_chat_url(base_url: &str, chat_path: &str) -> String {
     let base = if raw_base.is_empty() {
         DEFAULT_BASE_URL
     } else {
-        raw_base.trim_end_matches('/')
+        raw_base
     };
+    let (rel_part, chat_query) = chat_path
+        .split_once('?')
+        .map_or((chat_path, None), |(p, q)| (p, Some(q)));
 
-    let (path_part, _) = base.split_once('?').unwrap_or((base, ""));
-    let path_trimmed = path_part.trim_end_matches('/');
-    let is_default_chat_path =
-        chat_path.is_empty() || chat_path == "/chat/completions" || chat_path == "chat/completions";
-    if path_trimmed.ends_with("/chat/completions") && is_default_chat_path {
-        return base.to_owned();
+    if let Ok(mut url) = reqwest::Url::parse(base)
+        && matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+    {
+        let new_path = resolve_chat_path(url.path(), rel_part);
+        if new_path != url.path() {
+            url.set_path(&new_path);
+        }
+        if let Some(query) = chat_query {
+            url.set_query(if query.is_empty() { None } else { Some(query) });
+        }
+        return url.to_string();
     }
 
-    let rel = chat_path.trim_start_matches('/');
-    let rel = if rel.is_empty() {
-        "chat/completions"
+    // Non-URL custom strings fall back to plain string joining that never slices UTF-8 boundaries.
+    let (base_path, base_query) = base
+        .split_once('?')
+        .map_or((base, None), |(p, q)| (p, Some(q)));
+    let new_path = resolve_chat_path(base_path, rel_part);
+    match chat_query.or(base_query).filter(|q| !q.is_empty()) {
+        Some(query) => format!("{new_path}?{query}"),
+        None => new_path,
+    }
+}
+
+fn resolve_chat_path(base_path: &str, rel_part: &str) -> String {
+    let base_trimmed = base_path.trim_end_matches('/');
+    let rel_for_default = rel_part.trim_matches('/');
+    if rel_for_default.is_empty() || rel_for_default.eq_ignore_ascii_case("chat/completions") {
+        if base_trimmed.ends_with("/chat/completions") {
+            return base_path.to_owned();
+        }
+        if base_trimmed.is_empty() {
+            return DEFAULT_CHAT_PATH.to_owned();
+        }
+        return format!("{base_trimmed}{DEFAULT_CHAT_PATH}");
+    }
+
+    let rel = rel_part.trim_start_matches('/');
+    let suffix = format!("/{rel}");
+    if base_trimmed.ends_with(suffix.trim_end_matches('/')) {
+        base_path.to_owned()
     } else {
-        rel
-    };
-    format!("{base}/{rel}")
+        format!("{base_trimmed}{suffix}")
+    }
 }
 
 /// Resolves the API root URL for sibling endpoints such as `/audio/speech` and `/audio/transcriptions`.
@@ -152,8 +187,13 @@ pub fn provider_supports_remote_audio(base_url: &str) -> bool {
 }
 
 fn starts_with_http(s: &str) -> bool {
-    s.len() >= 7 && s[..7].eq_ignore_ascii_case("http://")
-        || s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://")
+    let bytes = s.as_bytes();
+    bytes
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        || bytes
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -581,4 +621,23 @@ pub fn patch_whisper_paths_in_config(config_path: &Path, bin: &Path, model: &Pat
         let _ = std::fs::remove_file(&prev);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::{resolve_chat_url, starts_with_http};
+
+    #[test]
+    fn starts_with_http_handles_multibyte_boundaries_and_case() {
+        assert!(starts_with_http("http://example.com"));
+        assert!(starts_with_http("HTTPS://example.com/v1"));
+        assert!(!starts_with_http("ftp://example.com"));
+        // Byte index 7 lands inside `文` (bytes 5..8), which used to panic on `s[..7]`.
+        assert!(!starts_with_http("ab中文http://example.com"));
+        assert!(!starts_with_http("中文路径"));
+        assert!(!starts_with_http("é中"));
+        let resolved = resolve_chat_url("https://ignored.example/v1", "ab中文http://example.com");
+        assert!(resolved.starts_with("https://ignored.example/v1/ab"));
+        assert!(reqwest::Url::parse(&resolved).is_ok());
+    }
 }

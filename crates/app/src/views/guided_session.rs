@@ -1025,7 +1025,7 @@ fn render_summary(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
     let score = gs.final_score.unwrap_or(100);
     let has_drills = !gs.active_drill_indices().is_empty();
     let passed_mastery = !has_drills || score >= 60;
-    let next_unit = s.recommended_unit().cloned();
+    let next_unit = s.recommended_unit();
     let sub = format!(
         "单元：{} · 练习得分 {score}% · 新增复习词 {} 个 · 连续学习 {} 天",
         gs.unit.title, gs.words_added_count, s.stats.streak_days

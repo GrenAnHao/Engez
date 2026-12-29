@@ -75,22 +75,27 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             ui,
         )
     } else {
+        let material_titles: std::collections::HashMap<uuid::Uuid, &str> = s
+            .materials
+            .iter()
+            .map(|m| (m.id, m.title.as_str()))
+            .collect();
         let rows: Vec<VocabRow> = s
             .filtered_vocab_items()
             .into_iter()
             .map(|item| {
                 let source = item
                     .source_material_id
-                    .and_then(|mid| s.materials.iter().find(|m| m.id == mid))
-                    .map(|m| m.title.clone())
-                    .unwrap_or_else(|| "-".to_owned());
+                    .and_then(|mid| material_titles.get(&mid).copied())
+                    .unwrap_or("-")
+                    .to_owned();
                 let count = s.card_counts_by_item.get(&item.id).copied().unwrap_or(0);
                 VocabRow {
                     id: item.id.to_string(),
                     kind: item_kind_label(item.kind).to_owned(),
-                    text: item.text,
+                    text: item.text.clone(),
                     source,
-                    tags: item.tags.unwrap_or_else(|| "-".to_owned()),
+                    tags: item.tags.as_deref().unwrap_or("-").to_owned(),
                     card_count: count.to_string(),
                 }
             })
