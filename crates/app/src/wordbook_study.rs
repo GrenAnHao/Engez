@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use english_core::{
     DictationDiff, LexiconEntry, MistakeErrorTag, MistakeSource, classify_spelling_error,
-    compare_dictation, zh_meanings_overlap,
+    compare_dictation, pos_family, primary_pos_label, quiz_gloss_zh, zh_meanings_overlap,
 };
 use rune::TextEdit;
 
@@ -56,17 +56,6 @@ impl Default for WordbookStudyState {
     }
 }
 
-fn short_meaning(raw: &str) -> String {
-    let first = raw.lines().next().unwrap_or(raw).trim();
-    let mut chars = first.chars();
-    let head: String = chars.by_ref().take(28).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
-}
-
 fn deterministic_shuffle<T>(items: &mut [T], seed: &mut u64) {
     if items.len() < 2 {
         return;
@@ -106,13 +95,15 @@ pub fn build_wordbook_choices(
     batch: &[LexiconEntry],
     builtin_lexicon: &[LexiconEntry],
 ) -> (Vec<String>, usize) {
-    let correct = short_meaning(&target.zh_meaning);
-    let mut opts = vec![correct.clone()];
-    let mut exact_seen: HashSet<String> = HashSet::new();
-    exact_seen.insert(correct.clone());
+    let correct = quiz_gloss_zh(&target.zh_meaning);
+    let correct_len = correct.chars().count() as i32;
+    let target_pos_label = primary_pos_label(&target.zh_meaning, target.pos.as_deref());
+    let target_family = target_pos_label
+        .as_deref()
+        .map(pos_family)
+        .unwrap_or("other");
 
     let mut seed = seed_for_lemma(&target.lemma);
-    // Warm up xorshift state.
     seed ^= seed << 13;
     seed ^= seed >> 7;
     seed ^= seed << 17;
@@ -122,7 +113,11 @@ pub fn build_wordbook_choices(
         .filter(|cand| {
             !cand.lemma.eq_ignore_ascii_case(&target.lemma)
                 && ((target.cefr.is_some() && cand.cefr == target.cefr)
-                    || (target.pos.is_some() && cand.pos == target.pos))
+                    || (target_family != "other"
+                        && primary_pos_label(&cand.zh_meaning, cand.pos.as_deref())
+                            .as_deref()
+                            .map(pos_family)
+                            == Some(target_family)))
         })
         .collect();
     deterministic_shuffle(&mut matched_lex, &mut seed);
@@ -139,7 +134,6 @@ pub fn build_wordbook_choices(
         .collect();
     deterministic_shuffle(&mut rest_lex, &mut seed);
 
-    // Deterministic slice from the bundled extended ECDICT lexicon (same CEFR first).
     let mut ext_same_cefr: Vec<&LexiconEntry> = english_storage::seeds::extended_lexicon()
         .values()
         .filter(|cand| {
@@ -148,40 +142,116 @@ pub fn build_wordbook_choices(
         })
         .collect();
     ext_same_cefr.sort_by(|a, b| a.lemma.cmp(&b.lemma));
-    ext_same_cefr.truncate(160);
+    // Deterministic rotating window across the whole sorted pool (instead of always alphabetically
+    // first 160 `a...` entries) so verb/adj targets get enough same-POS distractor candidates.
+    if !ext_same_cefr.is_empty() {
+        let offset = (seed_for_lemma(&target.lemma) as usize) % ext_same_cefr.len();
+        let take_n = ext_same_cefr.len().min(1_200);
+        let windowed: Vec<&LexiconEntry> = ext_same_cefr
+            .iter()
+            .copied()
+            .cycle()
+            .skip(offset)
+            .take(take_n)
+            .collect();
+        ext_same_cefr = windowed;
+    }
     deterministic_shuffle(&mut ext_same_cefr, &mut seed);
 
-    // Pass 1: strict semantic overlap deduplication across shuffled pools.
+    // Flatten and deduplicate cleaned candidate glosses in deterministic shuffled order, keeping
+    // each candidate's primary POS family for semantic category matching.
+    let mut cand_entries: Vec<(String, &'static str)> = Vec::new();
+    let mut seen_cand = HashSet::new();
     for cand in matched_lex
         .iter()
         .chain(batch_pool.iter())
         .chain(rest_lex.iter())
         .chain(ext_same_cefr.iter())
     {
-        if opts.len() >= 4 {
-            break;
+        let m = quiz_gloss_zh(&cand.zh_meaning);
+        if m.is_empty() || m == correct || !seen_cand.insert(m.clone()) {
+            continue;
         }
-        let m = short_meaning(&cand.zh_meaning);
-        if !m.is_empty() && !exact_seen.contains(&m) && !has_semantic_overlap(&opts, &m) {
-            exact_seen.insert(m.clone());
-            opts.push(m);
+        let fam = primary_pos_label(&cand.zh_meaning, cand.pos.as_deref())
+            .as_deref()
+            .map(pos_family)
+            .unwrap_or("other");
+        cand_entries.push((m, fam));
+    }
+
+    // Bucket candidates by length closeness to `correct_len` so options look visually similar in
+    // length (removing the "pick the longest, most detailed option" guessing strategy).
+    let min_band = if correct_len <= 2 {
+        1
+    } else {
+        (correct_len - 3).max(2)
+    };
+    let max_band = (correct_len + 4).min(14);
+
+    let mut b_tight_same_pos: Vec<String> = Vec::new();
+    let mut b_near_same_pos: Vec<String> = Vec::new();
+    let mut b_near_len: Vec<String> = Vec::new();
+    let mut b_band_len: Vec<String> = Vec::new();
+    let mut b_rest: Vec<String> = Vec::new();
+
+    for (m, fam) in cand_entries {
+        let len = m.chars().count() as i32;
+        let close_len = (len - correct_len).abs() <= 2 && len <= 12;
+        let tight_len = (len - correct_len).abs() <= 1 && len <= 12;
+        if tight_len && (fam == target_family || target_family == "other" || fam == "other") {
+            b_tight_same_pos.push(m);
+        } else if close_len && (fam == target_family || target_family == "other" || fam == "other")
+        {
+            b_near_same_pos.push(m);
+        } else if close_len {
+            b_near_len.push(m);
+        } else if len >= min_band && len <= max_band {
+            b_band_len.push(m);
+        } else {
+            b_rest.push(m);
         }
     }
 
-    // Pass 2: exact-string fallback only when fewer than 4 distinct options were found.
-    if opts.len() < 4 {
-        for cand in matched_lex
-            .iter()
-            .chain(batch_pool.iter())
-            .chain(rest_lex.iter())
-            .chain(ext_same_cefr.iter())
-        {
+    let ordered_pools = [
+        &b_tight_same_pos,
+        &b_near_same_pos,
+        &b_near_len,
+        &b_band_len,
+        &b_rest,
+    ];
+
+    // Pass 1: strict semantic overlap deduplication, trying closest length/POS buckets first.
+    let mut opts = vec![correct.clone()];
+    let mut exact_seen: HashSet<String> = HashSet::new();
+    exact_seen.insert(correct.clone());
+    for pool in &ordered_pools {
+        for m in pool.iter() {
             if opts.len() >= 4 {
                 break;
             }
-            let m = short_meaning(&cand.zh_meaning);
-            if !m.is_empty() && exact_seen.insert(m.clone()) {
-                opts.push(m);
+            if !exact_seen.contains(m) && !has_semantic_overlap(&opts, m) {
+                exact_seen.insert(m.clone());
+                opts.push(m.clone());
+            }
+        }
+    }
+
+    // Pass 2: exact-string dedup fallback only when fewer than 4 distinct options exist.
+    if opts.len() < 4 {
+        for pool in [
+            &b_band_len,
+            &b_near_same_pos,
+            &b_tight_same_pos,
+            &b_near_len,
+            &b_rest,
+        ] {
+            for m in pool.iter() {
+                if opts.len() >= 4 {
+                    break;
+                }
+                if exact_seen.insert(m.clone()) {
+                    opts.push(m.clone());
+                }
             }
         }
     }

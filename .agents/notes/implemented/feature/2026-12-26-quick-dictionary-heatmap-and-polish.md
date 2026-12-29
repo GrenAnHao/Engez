@@ -31,7 +31,7 @@ Status: implemented
 ## Consequences
 
 - **收益**：随时随地可通过 `Ctrl+K` 或侧边栏离线查词并衔接发音、四态追踪、FSRS 复习与跟读对比；「学习成长」去除了冗余 KPI 与孤立标题，补齐近 12 周矢量活跃热力图、48 音标与跟读统计；「学习」首页形成每日目标与错题回炉闭环；全站消除原始英文 slug 与重复词书等级后缀；背词书与热身选义不再出现明显重叠干扰项；麦克风设置集中且可与跟读台共享；音标页首屏信息更完整、`README.md` 与现状对齐。
-- **代价与已知上限**：`daily_goal_progress` 的今日时长是基于复习耗时、`speaking_sessions`、`shadowing_attempts` 与单元进度的启发式估算而非精确前台计时；热力图、每日目标与跟读近 7 日在 App 中已改为按本机时区偏移 + 画像 `day_rollover_hour`（默认凌晨 4 点）学习日分桶（纯函数保留 `DayBoundary` 参数与 `DayBoundary::UTC` 默认包装，见互链 v6 笔记）；`zh_meanings_overlap` 仅捕获字面与二元字重叠的近义项，无法拦截完全无共同汉字的近义词；`list_all_shadowing_attempts()` 在启动快照中全量加载跟读元数据（不含音频文件字节）。**重访信号**：当单用户跟读记录突破数万条影响快照耗时、用户明确需要按本地时区划定热力图日界或要求精确前台学习时长计时器时重访。
+- **代价与已知上限**：`daily_goal_progress` 的今日时长是基于复习耗时、`speaking_sessions`、`shadowing_attempts` 与单元进度的启发式估算而非精确前台计时；热力图、每日目标与跟读近 7 日在 App 中已改为按本机时区偏移 + 画像 `day_rollover_hour`（默认凌晨 4 点）学习日分桶（纯函数保留 `DayBoundary` 参数与 `DayBoundary::UTC` 默认包装，见互链 v6 笔记）；选项文本清洗与干扰项反蒙题分桶（后续实机反馈升级）：旧 `wordbook_study::short_meaning` 只按 28 字符截断加省略号，且直接暴露原始 `zh_meaning` 里的 `n.` 前缀，导致 `way` 出现 28 字长选项对 `去`/`小的` 的明显规律；现 `short_meaning` 已删除，词书与热身选义统一调用 `english_core::quiz_gloss_zh`（第一词性分组、去前缀/方括号注记、义项子串与语义去重后最多取 2 项 `、` 连接、≤10 字无省略号），词性与展示标签用 `primary_pos_label`/`pos_family`（优先按释义开头词性修正 ECDICT `pos` 列的次要词性如 `way` 的 `adv.`→`n.`），干扰池先按确定性种子打乱去重再按「长度差 ≤1 同词性 → 长度差 ≤2 → 长度带」分桶，语义去重逻辑不变。扩展词候选池改为按词条种子偏移取 1,200 词旋转窗口（不再固定取字母序前 160 个 `a...` 词）；词书 CEFR/词性徽章用 `subtle_tag_pill`，选项改为防溢出两列 flex 行。`zh_meanings_overlap` 仅捕获字面与二元字重叠的近义项，无法拦截完全无共同汉字的近义词；`list_all_shadowing_attempts()` 在启动快照中全量加载跟读元数据（不含音频文件字节）。**重访信号**：当单用户跟读记录突破数万条影响快照耗时、用户明确需要按本地时区划定热力图日界或要求精确前台学习时长计时器时重访。
 
 ## Verification
 

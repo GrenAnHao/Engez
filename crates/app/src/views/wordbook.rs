@@ -1,13 +1,13 @@
 use antd_rune::icons;
 use antd_rune::prelude::*;
-use english_core::{WordFamiliarity, compare_dictation, goal_tag_label_zh};
+use english_core::{WordFamiliarity, compare_dictation, goal_tag_label_zh, primary_pos_label};
 use rune::{Cursor, El, TextStyle, col, el, row, text};
 
 use crate::state::AppState;
 use crate::views::common::{
-    elevated_card, elevated_card_pad, page, render_wavy_diff_panel, soft_shadow, wavy_error_input,
+    elevated_card, elevated_card_pad, page, render_wavy_diff_panel, soft_shadow, subtle_tag_pill,
+    wavy_error_input,
 };
-use crate::views::word_lookup::cefr_tag_color;
 use crate::wordbook_study::WordbookQuizMode;
 
 pub fn view(s: &AppState, ui: &UiCtx) -> El {
@@ -200,14 +200,10 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 row()
                     .gap(8.0)
                     .center_y()
+                    .children(word.cefr.map(|c| subtle_tag_pill(c.as_str(), ui)))
                     .children(
-                        word.cefr
-                            .map(|c| Tag::new(c.as_str()).color(cefr_tag_color(c)).build(ui)),
-                    )
-                    .children(
-                        word.pos
-                            .as_deref()
-                            .map(|pos| Tag::new(pos).color(TagColor::Default).build(ui)),
+                        primary_pos_label(&word.zh_meaning, word.pos.as_deref())
+                            .map(|pos| subtle_tag_pill(pos, ui)),
                     )
                     .children(word.freq_rank.map(|r| {
                         text(format!("词频 #{r}"))
@@ -268,61 +264,87 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
 
         let quiz_block = (!is_revealed).then(|| match study.mode {
             WordbookQuizMode::Choice => {
-                let opt_cols = study.options.iter().enumerate().map(|(oi, opt)| {
-                    let opt_card = soft_shadow(
-                        el().key(format!("wb-choice-{oi}"))
-                            .w_full()
-                            .radius(10.0)
-                            .fill(theme.color_bg_container)
-                            .border(1.0, theme.color_border_secondary)
-                            .px(16.0)
-                            .py(14.0)
-                            .cursor(Cursor::Pointer)
-                            .on_press(move |st: &mut AppState| st.wordbook_choose_option(oi))
-                            .child(
-                                row()
-                                    .w_full()
-                                    .center_y()
-                                    .gap(12.0)
-                                    .child(
-                                        el().w(26.0)
-                                            .h(26.0)
-                                            .radius(6.0)
-                                            .fill(theme.primary.bg)
-                                            .center()
-                                            .child(
-                                                text((oi + 1).to_string())
-                                                    .font(theme.font_strong())
-                                                    .color(theme.primary.base),
-                                            ),
-                                    )
-                                    .child(
-                                        el().grow(1.0).min_w(0.0).child(
+                let mut option_cards: Vec<El> = Vec::with_capacity(study.options.len());
+                for (oi, opt) in study.options.iter().enumerate() {
+                    let opt_card = el()
+                        .key(format!("wb-choice-{oi}"))
+                        .w_full()
+                        .radius(10.0)
+                        .fill(theme.color_bg_container)
+                        .border(1.0, theme.color_border_secondary)
+                        .px(14.0)
+                        .py(12.0)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |st: &mut AppState| st.wordbook_choose_option(oi))
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .gap(12.0)
+                                .child(
+                                    el().w(26.0)
+                                        .h(26.0)
+                                        .shrink_by(0.0)
+                                        .radius(6.0)
+                                        .fill(theme.primary.bg)
+                                        .center()
+                                        .child(
+                                            text((oi + 1).to_string())
+                                                .font(theme.font_strong())
+                                                .color(theme.primary.base),
+                                        ),
+                                )
+                                .child(
+                                    el().key(format!("wb-choice-text-{oi}"))
+                                        .grow(1.0)
+                                        .flex_basis(0.0)
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .child(
                                             text(opt)
                                                 .font(theme.font_base())
                                                 .color(theme.color_text)
+                                                .w_full()
                                                 .wrap(),
                                         ),
-                                    ),
-                            ),
-                        theme,
+                                ),
+                        );
+                    option_cards.push(opt_card);
+                }
+
+                let mut option_rows = col().w_full().gap(10.0);
+                let mut cards_iter = option_cards.into_iter();
+                while let Some(first) = cards_iter.next() {
+                    let second = cards_iter.next();
+                    let right_cell = match second {
+                        Some(sc) => el().grow(1.0).flex_basis(0.0).shrink().min_w(0.0).child(sc),
+                        None => el().grow(1.0).flex_basis(0.0).shrink().min_w(0.0),
+                    };
+                    option_rows = option_rows.child(
+                        row()
+                            .w_full()
+                            .gap(10.0)
+                            .child(
+                                el().grow(1.0)
+                                    .flex_basis(0.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .child(first),
+                            )
+                            .child(right_cell),
                     );
-                    Col::new(12, opt_card)
-                });
-                col()
-                    .w_full()
-                    .gap(12.0)
-                    .child(Row::new().gutter(12.0, 12.0).cols(opt_cols).build(ui))
-                    .child(
-                        row().justify_end().child(
-                            Button::new("不认识，直接看释义")
-                                .key("wb-reveal-btn")
-                                .text_btn()
-                                .size(ComponentSize::Small)
-                                .on_press(|st: &mut AppState| st.wordbook_reveal_current())
-                                .build(ui),
-                        ),
-                    )
+                }
+
+                col().w_full().gap(12.0).child(option_rows).child(
+                    row().justify_end().child(
+                        Button::new("不认识，直接看释义")
+                            .key("wb-reveal-btn")
+                            .text_btn()
+                            .size(ComponentSize::Small)
+                            .on_press(|st: &mut AppState| st.wordbook_reveal_current())
+                            .build(ui),
+                    ),
+                )
             }
             WordbookQuizMode::Spelling => {
                 let live_ranges = if study.spelling_diff.as_ref().is_some_and(|d| !d.passed)

@@ -30,8 +30,8 @@ pub use dictation::{DictationDiff, compare_dictation, normalize_tokens};
 pub use error::CoreError;
 pub use lexicon::{
     LexiconEntry, TextToken, UserWordState, WordFamiliarity, common_exchange_items, entry_has_tag,
-    entry_tag_labels, estimate_vocab_size, lemmatize_candidates, tokenize_for_reading,
-    zh_meanings_overlap,
+    entry_tag_labels, estimate_vocab_size, lemmatize_candidates, pos_family, primary_pos_label,
+    quiz_gloss_zh, tokenize_for_reading, zh_meanings_overlap,
 };
 pub use model::{
     Card, CardType, DailyPlan, Item, ItemKind, ListeningCardFront, Material, MaterialSourceType,

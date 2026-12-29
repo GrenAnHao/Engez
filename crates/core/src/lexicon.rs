@@ -518,6 +518,174 @@ fn normalize_zh_gloss(raw: &str) -> (String, Vec<String>, Vec<(char, char)>) {
 
 /// Checks whether two Chinese dictionary glosses overlap closely enough to cause confusing
 /// multiple-choice distractors (e.g. `"日常安排"` vs `"日程；安排"`).
+const POS_PREFIXES: &[(&str, &str)] = &[
+    ("interj.", "int."),
+    ("prep.", "prep."),
+    ("conj.", "conj."),
+    ("pron.", "pron."),
+    ("adj.", "adj."),
+    ("adv.", "adv."),
+    ("num.", "num."),
+    ("art.", "art."),
+    ("aux.", "aux."),
+    ("abbr.", "abbr."),
+    ("int.", "int."),
+    ("det.", "det."),
+    ("vt.", "v."),
+    ("vi.", "v."),
+    ("n.", "n."),
+    ("v.", "v."),
+    ("a.", "adj."),
+    ("ad.", "adv."),
+];
+
+/// Strips leading ECDICT-style POS markers (`n.`, `a.`, `vt.`, optional `&` chains) and returns the
+/// canonical POS label plus remaining gloss text.
+fn strip_leading_pos(mut s: &str) -> (Option<&'static str>, &str) {
+    let mut found: Option<&'static str> = None;
+    for _ in 0..2 {
+        let t = s.trim_start();
+        let mut matched = None;
+        for (prefix, canonical) in POS_PREFIXES {
+            if t.len() >= prefix.len()
+                && t.as_bytes()
+                    .get(..prefix.len())
+                    .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+            {
+                matched = Some((*prefix, *canonical));
+                break;
+            }
+        }
+        let Some((prefix, canonical)) = matched else {
+            break;
+        };
+        if found.is_none() {
+            found = Some(canonical);
+        }
+        let rest = t[prefix.len()..].trim_start();
+        s = if let Some(after_amp) = rest.strip_prefix('&') {
+            after_amp
+        } else {
+            rest
+        };
+    }
+    (found, s.trim_start())
+}
+
+pub fn pos_family(label: &str) -> &'static str {
+    let t = label.trim().trim_end_matches('.').to_ascii_lowercase();
+    match t.as_str() {
+        "n" | "noun" => "n",
+        "v" | "vt" | "vi" | "verb" => "v",
+        "adj" | "a" => "adj",
+        "adv" | "ad" => "adv",
+        "prep" => "prep",
+        "conj" => "conj",
+        "pron" => "pron",
+        _ => "other",
+    }
+}
+
+/// Returns an accurate display POS label: prefers the POS prefix actually present on `raw_zh`
+/// (ECDICT's `pos` column is often incomplete or secondary, e.g. `way` has `pos = adv.` but its
+/// primary gloss is `n.`), falling back to `pos_field`.
+pub fn primary_pos_label(raw_zh: &str, pos_field: Option<&str>) -> Option<String> {
+    let (from_gloss, _) = strip_leading_pos(raw_zh);
+    if let Some(p) = from_gloss {
+        return Some(p.to_owned());
+    }
+    let raw = pos_field.map(str::trim).filter(|s| !s.is_empty())?;
+    match pos_family(raw) {
+        "n" => Some("n.".to_owned()),
+        "v" => Some("v.".to_owned()),
+        "adj" => Some("adj.".to_owned()),
+        "adv" => Some("adv.".to_owned()),
+        "prep" => Some("prep.".to_owned()),
+        "conj" => Some("conj.".to_owned()),
+        "pron" => Some("pron.".to_owned()),
+        _ => Some(raw.to_owned()),
+    }
+}
+
+/// Converts a raw dictionary `zh_meaning` string into a clean, concise quiz gloss:
+/// - keeps only the first POS group (so noun and adverb senses don't get dumped together);
+/// - strips POS prefixes (`n.`, `a.`, etc.) and `[...]` subject tags;
+/// - splits senses on `,` / `，` / `、` and picks up to 2 non-redundant senses joined by `、`
+///   (total length <= 10 chars), never appending `...` or `…` truncation markers.
+pub fn quiz_gloss_zh(raw: &str) -> String {
+    let first_line = raw.lines().next().unwrap_or(raw).trim();
+    let first_group = first_line
+        .split(['；', ';'])
+        .next()
+        .unwrap_or(first_line)
+        .trim();
+    let (_, no_pos) = strip_leading_pos(first_group);
+
+    // Strip [...] bracketed domain tags (e.g. [计], [医]).
+    let mut no_brackets = String::with_capacity(no_pos.len());
+    let mut in_bracket = false;
+    for ch in no_pos.chars() {
+        match ch {
+            '[' => in_bracket = true,
+            ']' => in_bracket = false,
+            _ if !in_bracket => no_brackets.push(ch),
+            _ => {}
+        }
+    }
+
+    let mut senses: Vec<String> = Vec::new();
+    for piece in no_brackets.split([',', '，', '、', '/', '／']) {
+        let (_, piece_no_pos) = strip_leading_pos(piece);
+        let cleaned = piece_no_pos.trim();
+        if !cleaned.is_empty() {
+            senses.push(cleaned.to_owned());
+        }
+    }
+
+    let mut chosen: Vec<String> = Vec::new();
+    let has_short = senses.iter().any(|s| s.chars().count() <= 10);
+    for cand in &senses {
+        let clen = cand.chars().count();
+        if has_short && clen > 10 {
+            continue;
+        }
+        let redundant = chosen.iter().any(|ex| {
+            let ex_trim = ex.as_str();
+            (ex_trim.contains(cand.as_str()) || cand.contains(ex_trim))
+                || zh_meanings_overlap(ex_trim, cand.as_str())
+        });
+        if redundant {
+            continue;
+        }
+        let projected: usize =
+            chosen.iter().map(|s| s.chars().count()).sum::<usize>() + chosen.len() + clen;
+        if !chosen.is_empty() && (chosen.len() >= 2 || projected > 10) {
+            break;
+        }
+        if clen <= 12 {
+            chosen.push(cand.clone());
+        }
+        if chosen.len() >= 2 {
+            break;
+        }
+    }
+
+    if !chosen.is_empty() {
+        return chosen.join("、");
+    }
+
+    // Fallback: stripped single-line text trimmed cleanly to <= 10 chars with no ellipsis.
+    let trimmed: String = no_brackets.trim().chars().take(10).collect();
+    let cleaned_tail = trimmed
+        .trim_end_matches([',', '，', '、', '；', ';', '.', ' '])
+        .to_owned();
+    if !cleaned_tail.is_empty() {
+        cleaned_tail
+    } else {
+        first_group.trim().chars().take(10).collect()
+    }
+}
+
 pub fn zh_meanings_overlap(a: &str, b: &str) -> bool {
     let (full_a, senses_a, bigrams_a) = normalize_zh_gloss(a);
     let (full_b, senses_b, bigrams_b) = normalize_zh_gloss(b);

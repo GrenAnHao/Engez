@@ -273,12 +273,18 @@ pub fn extract_warmup_card_meta(
                     lexicon_entry.and_then(|e| non_empty_trimmed(e.example_zh.as_deref())),
                 )
             };
+            let clean_pos = crate::lexicon::primary_pos_label(
+                lexicon_entry
+                    .map(|e| e.zh_meaning.as_str())
+                    .unwrap_or(meaning_zh.as_str()),
+                lexicon_entry.and_then(|e| e.pos.as_deref()),
+            );
             WarmupCardMeta {
                 card_type: card.card_type,
                 english_target,
                 meaning_zh,
                 phonetic,
-                pos,
+                pos: clean_pos,
                 example_en,
                 example_zh,
                 listening_front: None,
@@ -451,7 +457,11 @@ fn build_choice_data(
             },
             meta.english_target.clone(),
             true,
-            meta.meaning_zh.clone(),
+            if word_answer_is_zh {
+                crate::lexicon::quiz_gloss_zh(&meta.meaning_zh)
+            } else {
+                meta.meaning_zh.clone()
+            },
         ),
         CardType::Listening => (
             "点击播放音频，选出对应的英文内容".to_owned(),
@@ -487,7 +497,7 @@ fn build_choice_data(
             };
             let pick_answer = |e: &LexiconEntry| -> String {
                 if word_answer_is_zh {
-                    e.zh_meaning.clone()
+                    crate::lexicon::quiz_gloss_zh(&e.zh_meaning)
                 } else {
                     e.en_brief.clone().unwrap_or_default()
                 }
@@ -509,7 +519,13 @@ fn build_choice_data(
             let mut card_pool: Vec<String> = all_cards
                 .iter()
                 .filter(|c| c.id != card.id && c.card_type == CardType::Word)
-                .map(|c| c.back.clone())
+                .map(|c| {
+                    if word_answer_is_zh {
+                        crate::lexicon::quiz_gloss_zh(&c.back)
+                    } else {
+                        c.back.clone()
+                    }
+                })
                 .filter(|s| lang_ok(s))
                 .collect();
             let mut remaining_lex: Vec<String> = lexicon
@@ -517,6 +533,47 @@ fn build_choice_data(
                 .map(pick_answer)
                 .filter(|s| lang_ok(s))
                 .collect();
+
+            // Pass 0 (length-anti-gaming): prefer distractors whose cleaned gloss length is close
+            // to the correct gloss length (within 2 chars, 1..=12 chars) so the correct option is
+            // never the obvious "longest most detailed" answer.
+            if word_answer_is_zh {
+                let clen = correct_value.chars().count() as i32;
+                let mut near_len_pool: Vec<String> = matched_pool
+                    .iter()
+                    .chain(card_pool.iter())
+                    .chain(remaining_lex.iter())
+                    .filter(|s| {
+                        let len = s.chars().count() as i32;
+                        (1..=12).contains(&len) && (len - clen).abs() <= 2
+                    })
+                    .cloned()
+                    .collect();
+                let mut tight_pool: Vec<String> = near_len_pool
+                    .iter()
+                    .filter(|s| {
+                        let len = s.chars().count() as i32;
+                        (len - clen).abs() <= 1
+                    })
+                    .cloned()
+                    .collect();
+                push_distractors_semantic(
+                    &correct_value,
+                    &mut distractors,
+                    &mut seen,
+                    &mut tight_pool,
+                    &mut rng,
+                    3,
+                );
+                push_distractors_semantic(
+                    &correct_value,
+                    &mut distractors,
+                    &mut seen,
+                    &mut near_len_pool,
+                    &mut rng,
+                    3,
+                );
+            }
 
             // Pass 1: semantic deduplication across all pools.
             push_distractors_semantic(
