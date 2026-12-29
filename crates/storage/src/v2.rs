@@ -1130,6 +1130,19 @@ pub(crate) fn query_all_curriculum_units(conn: &Connection) -> Result<Vec<Curric
     rows.into_iter().map(parse_curriculum_unit).collect()
 }
 
+pub(crate) fn query_ai_generated_curriculum_units(
+    conn: &Connection,
+) -> Result<Vec<CurriculumUnit>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, slug, title, cefr, goal_tag, ord, est_minutes, origin, summary, payload_json, created_at
+         FROM curriculum_units WHERE origin = 'ai_generated' ORDER BY cefr ASC, ord ASC, slug ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| Ok(map_curriculum_unit_raw(row)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    rows.into_iter().map(parse_curriculum_unit).collect()
+}
+
 pub(crate) fn query_all_unit_progress(conn: &Connection) -> Result<Vec<UnitProgress>> {
     let mut stmt = conn.prepare(
         "SELECT unit_id, stage, best_score, last_step_idx, completed_at, updated_at

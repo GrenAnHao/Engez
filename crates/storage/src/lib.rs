@@ -20,7 +20,7 @@ use english_core::{
     LearnerProfile, LexiconEntry, ListeningCardFront, Material, MaterialSourceType, Mistake,
     MistakeSource, PhonemeConfusionStat, PhonemeProgress, PhoneticsDiagnosticRecord, Rating,
     Review, ReviewOutcome, ReviewStatsAggregate, Segment, ShadowingAttempt, SpeakingSession,
-    UnitOrigin, UnitProgress, UserWordState, Wordbook,
+    UnitProgress, UserWordState, Wordbook,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,10 @@ pub use asr_install::{
     WHISPER_WIN_X64_ZIP_URL, commit_prepared_whisper_bin, install_verified_whisper_model,
     official_bin_bundle_for_current_platform, prepare_whisper_bundle_from_archive,
 };
-pub use backup::{ZipBackupLimits, ZipExportReport, ZipImportReport};
+pub use backup::{
+    PreparedZipImport, ZipBackupLimits, ZipExportReport, ZipImportReport, ZipTransferProgress,
+    parse_backup_json_from_reader, prepare_backup_zip_import, write_user_data_zip_from_export,
+};
 pub use ecdict::{
     ECDICT_MAX_UNCOMPRESSED_BYTES, ECDICT_MAX_ZIP_BYTES, ECDICT_MIN_ENTRIES,
     ECDICT_OFFICIAL_ZIP_BYTES, ECDICT_OFFICIAL_ZIP_SHA256, EcdictCandidate, EcdictInstallOptions,
@@ -407,6 +410,10 @@ impl Storage {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    pub fn user_dir(&self) -> &Path {
+        &self.user_dir
     }
 
     pub fn migrate(&self) -> Result<()> {
@@ -1452,10 +1459,7 @@ impl Storage {
             p.external_ecdict_path = None;
         }
         let user_word_states = v2::query_all_word_states(&tx)?;
-        let curriculum_units: Vec<CurriculumUnit> = v2::query_all_curriculum_units(&tx)?
-            .into_iter()
-            .filter(|u| u.origin == UnitOrigin::AiGenerated)
-            .collect();
+        let curriculum_units = v2::query_ai_generated_curriculum_units(&tx)?;
         let unit_progress = v2::query_all_unit_progress(&tx)?;
         let dialogue_sessions = v2::query_all_dialogue_sessions(&tx)?;
         let dialogue_turns = v2::query_all_dialogue_turns(&tx)?;
@@ -1517,24 +1521,16 @@ impl Storage {
         write_database_export_json_to_path(&export, out_path)
     }
 
-    /// Bounded JSON backup import: reads at most `max_bytes + 1` bytes via `take`, rejects files
-    /// exceeding `max_bytes` or invalid UTF-8 before touching SQLite or creating snapshots.
+    /// Bounded streaming JSON backup import: validates UTF-8 and enforces `max_bytes` while
+    /// deserializing directly from `reader` without buffering the whole payload in a `Vec<u8>`.
+    /// Rejects oversized/invalid inputs before touching SQLite or creating snapshots.
     pub fn import_backup_json_from_reader<R: Read>(
         &self,
         reader: R,
         max_bytes: u64,
     ) -> Result<ImportBackupReport> {
-        let mut limited = reader.take(max_bytes.saturating_add(1));
-        let mut buf = Vec::new();
-        limited.read_to_end(&mut buf)?;
-        if (buf.len() as u64) > max_bytes {
-            return Err(StorageError::InvalidBackup(format!(
-                "JSON 备份文件超过大小上限（{max_bytes} 字节），已拒绝导入"
-            )));
-        }
-        let raw = std::str::from_utf8(&buf)
-            .map_err(|e| StorageError::InvalidBackup(format!("JSON 备份不是有效 UTF-8：{e}")))?;
-        self.import_backup_json(raw)
+        let export = crate::backup::parse_backup_json_from_reader(reader, max_bytes)?;
+        self.import_backup_export(&export)
     }
 
     /// Validates and merges a v1/v2 JSON backup inside a single SQLite transaction.

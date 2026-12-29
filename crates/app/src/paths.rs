@@ -48,7 +48,7 @@ fn is_stale_temp_entry_file_name(name: &str) -> bool {
 }
 
 fn is_stale_staging_dir_name(name: &str) -> bool {
-    name.starts_with(".asr-staging-")
+    name.starts_with(".asr-staging-") || name.starts_with(".zip-import-")
 }
 
 /// Newest modification time among the files inside a staging dir (falling back to the dir's own

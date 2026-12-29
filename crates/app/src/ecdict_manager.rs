@@ -134,8 +134,8 @@ impl AppState {
     }
 
     pub fn import_backup_from_path(&mut self, path: PathBuf) {
-        if self.import_status.is_loading() {
-            self.messages.warning("正在恢复备份，请勿重复触发");
+        if self.import_status.is_loading() || self.export_status.is_loading() {
+            self.messages.warning("正在导入或导出备份，请勿重复触发");
             return;
         }
         self.import_status = AsyncStatus::Loading("正在校验并恢复 JSON 备份...".to_owned());
@@ -157,9 +157,11 @@ impl AppState {
                 }
                 let file = std::fs::File::open(&path)
                     .map_err(|e| format!("打开备份文件失败 {}: {e}", path.display()))?;
+                // Stream-parse and validate JSON completely outside `storage.lock()`.
+                let export = english_storage::parse_backup_json_from_reader(file, limit)
+                    .map_err(|e| e.to_string())?;
                 let st = storage.lock().map_err(|e| e.to_string())?;
-                st.import_backup_json_from_reader(file, limit)
-                    .map_err(|e| e.to_string())
+                st.import_backup_export(&export).map_err(|e| e.to_string())
             })
             .await;
 
@@ -188,6 +190,13 @@ impl AppState {
         });
     }
 
+    /// Requests cooperative cancellation of an in-flight ZIP export or ZIP import staging job.
+    pub fn cancel_backup_transfer(&mut self) {
+        if let Some(ref flag) = self.backup_cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
     pub fn export_user_data_zip_to_path(&mut self, out_path: PathBuf) {
         if self.export_status.is_loading() || self.import_status.is_loading() {
             self.messages
@@ -196,17 +205,61 @@ impl AppState {
         }
         self.export_status =
             AsyncStatus::Loading("正在导出完整 ZIP 备份（含个人音频）...".to_owned());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.backup_cancel_flag = Some(Arc::clone(&cancel));
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
 
         self.runtime.spawn(async move {
             let out_for_worker = out_path.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                st.export_user_data_zip(&out_for_worker, now_utc_ms())
-                    .map_err(|e| e.to_string())
-            })
+            let tx_prog = tx.clone();
+            let waker_prog = waker.clone();
+            let res = tokio::task::spawn_blocking(
+                move || -> Result<english_storage::ZipExportReport, english_storage::StorageError> {
+                    // Phase 1 (short lock): snapshot personal database records only.
+                    let (export, user_dir) = {
+                        let st = storage.lock().map_err(|e| {
+                            english_storage::StorageError::InvalidBackup(format!(
+                                "获取数据库锁失败：{e}"
+                            ))
+                        })?;
+                        (
+                            st.export_user_data(now_utc_ms())?,
+                            st.user_dir().to_path_buf(),
+                        )
+                    };
+                    // Phase 2 (lock-free): stream JSON + audio into temp ZIP and replace atomically.
+                    let mut last_emit = std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(1))
+                        .unwrap_or_else(std::time::Instant::now);
+                    let mut last_files_done = usize::MAX;
+                    english_storage::write_user_data_zip_from_export(
+                        &export,
+                        &user_dir,
+                        &out_for_worker,
+                        Some(&cancel),
+                        |prog| {
+                            let now = std::time::Instant::now();
+                            if prog.files_done != last_files_done
+                                || now.duration_since(last_emit)
+                                    >= std::time::Duration::from_millis(100)
+                            {
+                                last_emit = now;
+                                last_files_done = prog.files_done;
+                                let msg = format_zip_transfer_progress("打包音频", prog);
+                                let _ = tx_prog.send(AppEvent::BackupTransferProgress {
+                                    is_import: false,
+                                    message: msg,
+                                });
+                                if let Some(ref w) = waker_prog {
+                                    w();
+                                }
+                            }
+                        },
+                    )
+                },
+            )
             .await;
             match res {
                 Ok(Ok(rep)) => {
@@ -215,10 +268,13 @@ impl AppState {
                         audio_files: rep.audio_files,
                     });
                 }
-                Ok(Err(message)) => {
+                Ok(Err(english_storage::StorageError::Cancelled)) => {
+                    let _ = tx.send(AppEvent::BackupTransferCancelled { is_import: false });
+                }
+                Ok(Err(e)) => {
                     let _ = tx.send(AppEvent::Error {
                         scope: ErrorScope::Export,
-                        message,
+                        message: e.to_string(),
                         retryable: true,
                     });
                 }
@@ -237,20 +293,65 @@ impl AppState {
     }
 
     pub fn import_backup_zip_from_path(&mut self, path: PathBuf) {
-        if self.import_status.is_loading() {
-            self.messages.warning("正在恢复备份，请勿重复触发");
+        if self.import_status.is_loading() || self.export_status.is_loading() {
+            self.messages.warning("正在导入或导出备份，请勿重复触发");
             return;
         }
         self.import_status = AsyncStatus::Loading("正在校验并恢复 ZIP 备份...".to_owned());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.backup_cancel_flag = Some(Arc::clone(&cancel));
         let storage = Arc::clone(&self.storage);
+        let user_dir = self.paths.user_dir.clone();
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
 
         self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || {
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                st.import_backup_zip(&path).map_err(|e| e.to_string())
-            })
+            let tx_prog = tx.clone();
+            let waker_prog = waker.clone();
+            let res = tokio::task::spawn_blocking(
+                move || -> Result<english_storage::ZipImportReport, english_storage::StorageError> {
+                    // Phase 1 (lock-free): validate archive, stream-parse JSON, stage new audio.
+                    let mut last_emit = std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(1))
+                        .unwrap_or_else(std::time::Instant::now);
+                    let mut last_files_done = usize::MAX;
+                    let prepared = english_storage::prepare_backup_zip_import(
+                        &path,
+                        &user_dir,
+                        &english_storage::ZipBackupLimits::default(),
+                        Some(&cancel),
+                        |prog| {
+                            let now = std::time::Instant::now();
+                            if prog.files_done != last_files_done
+                                || now.duration_since(last_emit)
+                                    >= std::time::Duration::from_millis(100)
+                            {
+                                last_emit = now;
+                                last_files_done = prog.files_done;
+                                let msg = format_zip_transfer_progress("解压音频", prog);
+                                let _ = tx_prog.send(AppEvent::BackupTransferProgress {
+                                    is_import: true,
+                                    message: msg,
+                                });
+                                if let Some(ref w) = waker_prog {
+                                    w();
+                                }
+                            }
+                        },
+                    )?;
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(english_storage::StorageError::Cancelled);
+                    }
+                    // Phase 2 (short lock): pre-import snapshot + atomic promote + DB tx commit
+                    // with compensating rollback of newly promoted audio on failure.
+                    let st = storage.lock().map_err(|e| {
+                        english_storage::StorageError::InvalidBackup(format!(
+                            "获取数据库锁失败：{e}"
+                        ))
+                    })?;
+                    st.commit_prepared_zip_import(prepared)
+                },
+            )
             .await;
             match res {
                 Ok(Ok(rep)) => {
@@ -260,10 +361,13 @@ impl AppState {
                         skipped_audio: rep.skipped_existing_audio_files,
                     });
                 }
-                Ok(Err(message)) => {
+                Ok(Err(english_storage::StorageError::Cancelled)) => {
+                    let _ = tx.send(AppEvent::BackupTransferCancelled { is_import: true });
+                }
+                Ok(Err(e)) => {
                     let _ = tx.send(AppEvent::Error {
                         scope: ErrorScope::Import,
-                        message,
+                        message: e.to_string(),
                         retryable: false,
                     });
                 }
@@ -746,5 +850,26 @@ impl AppState {
                 w();
             }
         });
+    }
+}
+
+fn format_zip_transfer_progress(verb: &str, prog: english_storage::ZipTransferProgress) -> String {
+    if prog.files_total == 0 {
+        return format!("正在{verb}备份数据...");
+    }
+    let done_mb = prog.bytes_done as f64 / (1024.0 * 1024.0);
+    let total_mb = prog.bytes_total as f64 / (1024.0 * 1024.0);
+    if prog.bytes_total >= 1024 * 1024 {
+        format!(
+            "正在{verb} {}/{}（{done_mb:.1} / {total_mb:.1} MB）...",
+            prog.files_done, prog.files_total
+        )
+    } else {
+        let done_kb = (prog.bytes_done as f64 / 1024.0).round();
+        let total_kb = (prog.bytes_total as f64 / 1024.0).max(1.0).round();
+        format!(
+            "正在{verb} {}/{}（{done_kb:.0} / {total_kb:.0} KB）...",
+            prog.files_done, prog.files_total
+        )
     }
 }

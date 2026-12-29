@@ -378,6 +378,13 @@ pub enum AppEvent {
         extracted_audio: usize,
         skipped_audio: usize,
     },
+    BackupTransferProgress {
+        is_import: bool,
+        message: String,
+    },
+    BackupTransferCancelled {
+        is_import: bool,
+    },
     AsrInstallProgress {
         percent: f32,
         stage: String,

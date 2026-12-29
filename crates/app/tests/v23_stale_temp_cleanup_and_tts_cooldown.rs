@@ -345,3 +345,78 @@ fn refresh_bounds_in_memory_reviews_to_heatmap_window_while_preserving_all_time_
     );
     assert_eq!(state.mistakes.len(), 1);
 }
+
+#[test]
+fn startup_cleanup_removes_stale_zip_import_staging_dir_and_app_zip_round_trip_works() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    paths.ensure_dirs().unwrap();
+    let old = Duration::from_secs(48 * 60 * 60);
+    let fresh = Duration::from_secs(60);
+
+    let stale_zip_stage = paths.audio_dir.join(".zip-import-stale");
+    write_backdated(&stale_zip_stage.join("clip.wav"), b"partial", old);
+    let fresh_zip_stage = paths.audio_dir.join(".zip-import-fresh");
+    write_backdated(&fresh_zip_stage.join("clip.wav"), b"active", fresh);
+
+    let report = paths.cleanup_stale_temp_files(STALE_TEMP_MAX_AGE);
+    assert_eq!(report.dirs_removed, 1, "report={report:?}");
+    assert!(!stale_zip_stage.exists());
+    assert!(fresh_zip_stage.join("clip.wav").is_file());
+
+    // App-level two-phase lock-free ZIP export & restore round-trip.
+    let src_dir = tempdir().unwrap();
+    let mut src_state = new_state(src_dir.path());
+    let src_audio_name = format!("{}.mp3", uuid::Uuid::new_v4());
+    let src_audio = src_state.paths.audio_dir.join(&src_audio_name);
+    std::fs::write(&src_audio, vec![0x5Au8; 16 * 1024]).unwrap();
+    let zip_out = src_dir.path().join("app-bundle.zip");
+    src_state.export_user_data_zip_to_path(zip_out.clone());
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while !matches!(
+        src_state.export_status,
+        english_app::events::AsyncStatus::Ready(_)
+    ) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ZIP export timed out: {:?}",
+            src_state.export_status
+        );
+        src_state.drain_events();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(zip_out.is_file());
+
+    let dst_dir = tempdir().unwrap();
+    let mut dst_state = new_state(dst_dir.path());
+    dst_state.import_backup_zip_from_path(zip_out);
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while !matches!(
+        dst_state.import_status,
+        english_app::events::AsyncStatus::Ready(_)
+    ) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ZIP import timed out: {:?}",
+            dst_state.import_status
+        );
+        dst_state.drain_events();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(dst_state.paths.audio_dir.join(&src_audio_name).is_file());
+
+    // Calling `import_backup_from_path` while an export is Loading must be rejected so it cannot
+    // race with or clear an active export's `backup_cancel_flag`.
+    dst_state.export_status = english_app::events::AsyncStatus::Loading("导出中...".to_owned());
+    dst_state.import_status = english_app::events::AsyncStatus::Idle;
+    let fake_json = dst_dir.path().join("ignored.json");
+    std::fs::write(&fake_json, b"{}").unwrap();
+    dst_state.import_backup_from_path(fake_json);
+    assert!(
+        matches!(
+            dst_state.import_status,
+            english_app::events::AsyncStatus::Idle
+        ),
+        "import_backup_from_path must refuse when export_status is Loading"
+    );
+}

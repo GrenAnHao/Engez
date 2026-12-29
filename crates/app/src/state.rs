@@ -420,10 +420,11 @@ pub struct AppState {
     pub review_last_recording_path: Option<PathBuf>,
     pub(crate) active_recording_kind: Option<ActiveRecordingKind>,
 
-    // JSON export & restore state
+    // JSON/ZIP export & restore state
     pub export_status: AsyncStatus<PathBuf>,
     pub import_status: AsyncStatus<ImportBackupReport>,
     pub pending_restore_path: Option<PathBuf>,
+    pub(crate) backup_cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -715,6 +716,7 @@ impl AppState {
             export_status: AsyncStatus::Idle,
             import_status: AsyncStatus::Idle,
             pending_restore_path: None,
+            backup_cancel_flag: None,
         }
     }
 
@@ -1526,6 +1528,7 @@ impl AppState {
                 self.refresh_mistakes();
             }
             AppEvent::DataExported(path) => {
+                self.backup_cancel_flag = None;
                 self.logger
                     .info(&format!("JSON backup exported to {}", path.display()));
                 self.export_status = AsyncStatus::Ready(path.clone());
@@ -1533,6 +1536,7 @@ impl AppState {
                     .success(format!("数据已导出至 {}", path.display()));
             }
             AppEvent::BackupImported(report) => {
+                self.backup_cancel_flag = None;
                 let summary = report.summary_zh();
                 self.logger
                     .info(&format!("JSON backup imported: {summary}"));
@@ -1541,6 +1545,7 @@ impl AppState {
                 self.refresh_all();
             }
             AppEvent::ZipBackupExported { path, audio_files } => {
+                self.backup_cancel_flag = None;
                 self.logger.info(&format!(
                     "ZIP backup exported ({} audio files) to {}",
                     audio_files,
@@ -1556,12 +1561,32 @@ impl AppState {
                 extracted_audio,
                 skipped_audio,
             } => {
+                self.backup_cancel_flag = None;
                 self.logger.info(&format!("ZIP backup imported: extracted_audio={extracted_audio}, skipped_audio={skipped_audio}, records={}", report.summary_zh()));
                 self.import_status = AsyncStatus::Ready(report);
                 self.messages.success(format!(
                     "ZIP 备份恢复完成：新增 {extracted_audio} 个音频文件、跳过已存在 {skipped_audio} 个；本机较新记录已保留"
                 ));
                 self.refresh_all();
+            }
+            AppEvent::BackupTransferProgress { is_import, message } => {
+                if is_import {
+                    if self.import_status.is_loading() {
+                        self.import_status = AsyncStatus::Loading(message);
+                    }
+                } else if self.export_status.is_loading() {
+                    self.export_status = AsyncStatus::Loading(message);
+                }
+            }
+            AppEvent::BackupTransferCancelled { is_import } => {
+                self.backup_cancel_flag = None;
+                if is_import {
+                    self.import_status = AsyncStatus::Idle;
+                    self.messages.info("已取消备份恢复");
+                } else {
+                    self.export_status = AsyncStatus::Idle;
+                    self.messages.info("已取消备份导出");
+                }
             }
             AppEvent::ProfileSaved {
                 profile,
@@ -2204,11 +2229,13 @@ impl AppState {
                         retryable,
                     };
                 } else if scope == ErrorScope::Export {
+                    self.backup_cancel_flag = None;
                     self.export_status = AsyncStatus::Error {
                         message: message.clone(),
                         retryable,
                     };
                 } else if scope == ErrorScope::Import {
+                    self.backup_cancel_flag = None;
                     self.import_status = AsyncStatus::Error {
                         message: message.clone(),
                         retryable,
