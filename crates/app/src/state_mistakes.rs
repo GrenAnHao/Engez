@@ -500,7 +500,7 @@ impl AppState {
         self.messages.error(message);
     }
 
-    fn upsert_cached_mistake(&mut self, mistake: Mistake) {
+    pub(crate) fn upsert_cached_mistake(&mut self, mistake: Mistake) {
         if let Some(existing) = self.mistakes.iter_mut().find(|m| m.id == mistake.id) {
             *existing = mistake;
         } else {

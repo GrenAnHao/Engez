@@ -2128,6 +2128,7 @@ impl AppState {
                         next_due_ms,
                         requeue_card: None,
                         from_review_queue: false,
+                        captured_mistake: None,
                     });
                 }
                 Ok(Err(message)) => {

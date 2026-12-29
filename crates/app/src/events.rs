@@ -148,6 +148,7 @@ pub enum AppEvent {
         next_due_ms: i64,
         requeue_card: Option<Card>,
         from_review_queue: bool,
+        captured_mistake: Option<Mistake>,
     },
     CardRatingFailed {
         card_id: Uuid,

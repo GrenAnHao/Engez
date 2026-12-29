@@ -10,15 +10,17 @@ pub mod schema;
 pub mod seeds;
 pub mod v2;
 
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use english_core::{
-    Card, CardType, CurriculumUnit, DialogueSession, DialogueTurn, Item, ItemKind, LearnerProfile,
-    LexiconEntry, Material, MaterialSourceType, Mistake, MistakeSource, PhonemeConfusionStat,
-    PhonemeProgress, PhoneticsDiagnosticRecord, Rating, Review, ReviewOutcome, Segment,
-    ShadowingAttempt, SpeakingSession, UnitOrigin, UnitProgress, UserWordState, Wordbook,
+    Card, CardType, CurriculumUnit, DayBoundary, DialogueSession, DialogueTurn, Item, ItemKind,
+    LearnerProfile, LexiconEntry, ListeningCardFront, Material, MaterialSourceType, Mistake,
+    MistakeSource, PhonemeConfusionStat, PhonemeProgress, PhoneticsDiagnosticRecord, Rating,
+    Review, ReviewOutcome, ReviewStatsAggregate, Segment, ShadowingAttempt, SpeakingSession,
+    UnitOrigin, UnitProgress, UserWordState, Wordbook,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -45,6 +47,71 @@ pub use v2::{ImportBackupReport, SeedReport, WordbookProgress, WordbookWord};
 /// Default maximum accepted JSON backup size (512 MiB). Bounds memory use while comfortably
 /// fitting large personal study histories; oversized files are rejected before JSON parsing.
 pub const DEFAULT_JSON_IMPORT_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum number of historical schema-migration snapshots (`<db>.v<N>.bak`) kept next to the
+/// live SQLite file. Older snapshots are pruned after migration and during background startup
+/// cleanup; `<db>.pre-import.bak` is never affected.
+pub const MAX_RETAINED_MIGRATION_BACKUPS: usize = 2;
+
+const EXPECTED_SECONDARY_INDEX_COUNT: i64 = 10;
+const SECONDARY_INDEX_COUNT_SQL: &str =
+    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN (
+    'idx_items_kind_text',
+    'idx_cards_item_id',
+    'idx_cards_reps_created_at',
+    'idx_reviews_card_id',
+    'idx_reviews_reviewed_at',
+    'idx_speaking_sessions_item_id',
+    'idx_materials_audio_path',
+    'idx_speaking_sessions_audio_path',
+    'idx_shadowing_attempts_user_audio_path',
+    'idx_dialogue_turns_audio_path'
+)";
+
+/// Prunes older `<db>.v<N>.bak` schema-migration backup files beside `db_path`, keeping the
+/// `keep_latest` highest-version snapshots (and never touching `.pre-import.bak` or live WAL/SHM).
+/// Returns the number of backup files removed.
+pub fn prune_old_migration_backups(db_path: &Path, keep_latest: usize) -> Result<usize> {
+    let Some(parent) = db_path.parent() else {
+        return Ok(0);
+    };
+    let Some(db_name) = db_path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(0);
+    };
+    let prefix = format!("{db_name}.v");
+    let entries = match std::fs::read_dir(parent) {
+        Ok(e) => e,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(StorageError::Io(err)),
+    };
+    let mut versioned: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(rest) = name_str.strip_prefix(&prefix)
+            && let Some(ver_str) = rest.strip_suffix(".bak")
+            && !ver_str.is_empty()
+            && ver_str.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(ver) = ver_str.parse::<u32>()
+            && entry.file_type().is_ok_and(|ft| ft.is_file())
+        {
+            versioned.push((ver, entry.path()));
+        }
+    }
+    if versioned.len() <= keep_latest {
+        return Ok(0);
+    }
+    versioned.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut removed = 0usize;
+    for (_, path) in versioned.into_iter().skip(keep_latest) {
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
 
 /// Atomically replaces `target` with an already-written sibling temporary file `tmp`.
 ///
@@ -269,9 +336,86 @@ impl Storage {
         Ok(ver)
     }
 
+    fn create_migration_backup_if_missing(&self, backup_path: &Path) -> Result<()> {
+        if backup_path.exists() {
+            return Ok(());
+        }
+        self.vacuum_into_atomic(
+            backup_path,
+            ".migrate-bak",
+            "迁移前快照文件为空，已中止迁移",
+        )
+    }
+
+    /// Cheap read-only B-tree range probe checking whether any indexed audio column still stores
+    /// an absolute path inside `<user_dir>/audio/` instead of a portable `audio/<name>` key.
+    fn has_indexed_legacy_audio_path(&self) -> Result<bool> {
+        let audio_root = crate::backup::normalize_lexical(&self.user_dir).join("audio");
+        let root_str = audio_root.to_string_lossy();
+        if root_str.is_empty() {
+            return Ok(false);
+        }
+        let slash_root = root_str.replace('\\', "/");
+        let fwd_lo = format!("{slash_root}/");
+        let fwd_hi = format!("{slash_root}0");
+        let bslash_root = root_str.replace('/', "\\");
+        let bwd_lo = format!("{bslash_root}\\");
+        let bwd_hi = format!("{bslash_root}]");
+
+        const PROBES: [&str; 4] = [
+            "SELECT EXISTS(SELECT 1 FROM materials WHERE audio_path >= ?1 AND audio_path < ?2)",
+            "SELECT EXISTS(SELECT 1 FROM speaking_sessions WHERE audio_path >= ?1 AND audio_path < ?2)",
+            "SELECT EXISTS(SELECT 1 FROM shadowing_attempts WHERE user_audio_path >= ?1 AND user_audio_path < ?2)",
+            "SELECT EXISTS(SELECT 1 FROM dialogue_turns WHERE audio_path >= ?1 AND audio_path < ?2)",
+        ];
+        for sql in PROBES {
+            let mut stmt = self.conn.prepare_cached(sql)?;
+            if stmt.query_row(params![&fwd_lo, &fwd_hi], |r| r.get::<_, bool>(0))? {
+                return Ok(true);
+            }
+            if bwd_lo != fwd_lo
+                && stmt.query_row(params![&bwd_lo, &bwd_hi], |r| r.get::<_, bool>(0))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Fast read-only check when `PRAGMA user_version` already equals `SCHEMA_VERSION`.
+    /// Avoids opening a write transaction, re-running DDL batches, and full-table path scans on
+    /// every startup while still catching pre-index v6 databases and legacy absolute audio rows.
+    fn is_up_to_date_without_migration(&self, current_ver: u32) -> Result<bool> {
+        if current_ver != SCHEMA_VERSION {
+            return Ok(false);
+        }
+        let index_count: i64 = self
+            .conn
+            .query_row(SECONDARY_INDEX_COUNT_SQL, [], |r| r.get(0))?;
+        if index_count < EXPECTED_SECONDARY_INDEX_COUNT {
+            return Ok(false);
+        }
+        let has_legacy_edge_tts: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM learner_profile WHERE tts_mode = 'edge')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_legacy_edge_tts {
+            return Ok(false);
+        }
+        if self.has_indexed_legacy_audio_path()? {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     pub fn migrate(&self) -> Result<()> {
         self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         let current_ver = self.schema_version()?;
+        if self.is_up_to_date_without_migration(current_ver)? {
+            return Ok(());
+        }
+
         let has_v1_materials: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'materials')",
             [],
@@ -293,58 +437,35 @@ impl Storage {
             && let Some(ref db_path) = self.db_path
             && db_path.is_file()
         {
-            let backup_path = backup_v1_path(db_path);
-            if !backup_path.exists() {
-                // Flush WAL checkpoint so the backup copy captures committed v1 rows.
-                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-                std::fs::copy(db_path, &backup_path)?;
-            }
+            self.create_migration_backup_if_missing(&backup_v1_path(db_path))?;
         }
         if current_ver == 2
             && has_v2_profile
             && let Some(ref db_path) = self.db_path
             && db_path.is_file()
         {
-            let backup_path = backup_v2_path(db_path);
-            if !backup_path.exists() {
-                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-                std::fs::copy(db_path, &backup_path)?;
-            }
+            self.create_migration_backup_if_missing(&backup_v2_path(db_path))?;
         }
         if current_ver == 3
             && has_v3_phonetics
             && let Some(ref db_path) = self.db_path
             && db_path.is_file()
         {
-            let backup_path = backup_v3_path(db_path);
-            if !backup_path.exists() {
-                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-                std::fs::copy(db_path, &backup_path)?;
-            }
+            self.create_migration_backup_if_missing(&backup_v3_path(db_path))?;
         }
-
         if current_ver == 4
             && has_v2_profile
             && let Some(ref db_path) = self.db_path
             && db_path.is_file()
         {
-            let backup_path = backup_v4_path(db_path);
-            if !backup_path.exists() {
-                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-                std::fs::copy(db_path, &backup_path)?;
-            }
+            self.create_migration_backup_if_missing(&backup_v4_path(db_path))?;
         }
-
         if current_ver == 5
             && has_v2_profile
             && let Some(ref db_path) = self.db_path
             && db_path.is_file()
         {
-            let backup_path = backup_v5_path(db_path);
-            if !backup_path.exists() {
-                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-                std::fs::copy(db_path, &backup_path)?;
-            }
+            self.create_migration_backup_if_missing(&backup_v5_path(db_path))?;
         }
 
         let tx = self.conn.unchecked_transaction()?;
@@ -426,6 +547,9 @@ impl Storage {
         crate::backup::normalize_paths_in_tx(&tx, &self.user_dir)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
+        if let Some(ref db_path) = self.db_path {
+            let _ = prune_old_migration_backups(db_path, MAX_RETAINED_MIGRATION_BACKUPS);
+        }
         Ok(())
     }
 
@@ -524,6 +648,12 @@ impl Storage {
             .query_map(params![id.to_string()], |row| Ok(map_segment_raw(row)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         rows.into_iter().map(parse_segment).collect()
+    }
+
+    /// Loads all segments across all materials in a single query ordered by `(material_id, idx)`,
+    /// avoiding N+1 per-material queries during snapshot refresh.
+    pub fn list_all_segments(&self) -> Result<Vec<Segment>> {
+        query_all_segments(&self.conn)
     }
 
     pub fn insert_item(&self, item: &Item) -> Result<()> {
@@ -740,6 +870,119 @@ impl Storage {
         Ok(false)
     }
 
+    /// Batched version of [`Self::is_audio_path_referenced`]: returns the subset of `candidates`
+    /// (deduplicated, preserving first-seen order, skipping empty strings) that are not referenced
+    /// by any live row or listening-card front.
+    ///
+    /// Queries each indexed audio column in batched `IN (...)` chunks instead of `5 * K` per-path
+    /// lookups, and scans `cards.front` at most once even when deleting many items/materials.
+    pub fn filter_unreferenced_audio_paths(&self, candidates: &[String]) -> Result<Vec<String>> {
+        let mut deduped: Vec<(String, String)> = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in candidates {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+                continue;
+            }
+            let stored = self.to_stored_audio(trimmed);
+            deduped.push((trimmed.to_owned(), stored));
+        }
+        if deduped.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut lookup_keys: Vec<&str> = Vec::with_capacity(deduped.len() * 2);
+        let mut key_seen = HashSet::new();
+        for (disp, stored) in &deduped {
+            if key_seen.insert(disp.as_str()) {
+                lookup_keys.push(disp.as_str());
+            }
+            if key_seen.insert(stored.as_str()) {
+                lookup_keys.push(stored.as_str());
+            }
+        }
+
+        let mut referenced_keys: HashSet<String> = HashSet::new();
+        const INDEXED_TABLES: [(&str, &str); 4] = [
+            ("materials", "audio_path"),
+            ("speaking_sessions", "audio_path"),
+            ("shadowing_attempts", "user_audio_path"),
+            ("dialogue_turns", "audio_path"),
+        ];
+        const CHUNK_SIZE: usize = 400;
+        for (table, col) in INDEXED_TABLES {
+            for chunk in lookup_keys.chunks(CHUNK_SIZE) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql =
+                    format!("SELECT DISTINCT {col} FROM {table} WHERE {col} IN ({placeholders})");
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(chunk.iter().copied()), |r| {
+                        r.get::<_, String>(0)
+                    })?;
+                for row in rows {
+                    referenced_keys.insert(row?);
+                }
+            }
+        }
+
+        let mut remaining: Vec<(String, String)> = deduped
+            .into_iter()
+            .filter(|(disp, stored)| {
+                !referenced_keys.contains(disp.as_str())
+                    && !referenced_keys.contains(stored.as_str())
+            })
+            .collect();
+        if remaining.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Single pass over cards for any still-unreferenced candidates. Listening cards store
+        // structured JSON with `audio_path` (checked via HashSet in O(1)); non-JSON fronts fall
+        // back to substring matching so behavior stays identical to `is_audio_path_referenced`.
+        let mut card_audio_keys: HashSet<String> = HashSet::new();
+        let mut matched_idx = vec![false; remaining.len()];
+        {
+            let mut stmt = self.conn.prepare("SELECT front FROM cards")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let front = row?;
+                if front.starts_with('{')
+                    && let Ok(slice) = ListeningCardFront::from_json(&front)
+                    && !slice.audio_path.trim().is_empty()
+                {
+                    let trimmed = slice.audio_path.trim();
+                    card_audio_keys.insert(trimmed.to_owned());
+                    card_audio_keys.insert(self.to_stored_audio(trimmed));
+                    continue;
+                }
+                if front.contains('/') || front.contains('\\') || front.contains('.') {
+                    for (i, (disp, stored)) in remaining.iter().enumerate() {
+                        if !matched_idx[i]
+                            && (front.contains(disp.as_str()) || front.contains(stored.as_str()))
+                        {
+                            matched_idx[i] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for (i, (disp, stored)) in remaining.drain(..).enumerate() {
+            if !matched_idx[i]
+                && !card_audio_keys.contains(disp.as_str())
+                && !card_audio_keys.contains(stored.as_str())
+            {
+                out.push(disp);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn insert_card(&self, card: &Card) -> Result<()> {
         self.conn.execute(
             "INSERT INTO cards (id, item_id, card_type, front, back, due, stability, difficulty, reps, lapses, last_review, created_at)
@@ -925,6 +1168,97 @@ impl Storage {
             .query_map([], |row| Ok(map_review_raw(row)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         rows.into_iter().map(parse_review).collect()
+    }
+
+    /// Aggregates review counts and distinct active study dates directly in SQLite so hot refresh
+    /// paths do not materialize the entire historical `reviews` table in memory.
+    ///
+    /// Matches [`english_core::compute_study_stats_with_boundary`] for `reviews_today`,
+    /// `reviews_this_week`, `reviews_by_card_type`, and review-contributed active dates.
+    pub fn review_stats_aggregate(
+        &self,
+        now_ms: i64,
+        boundary: DayBoundary,
+    ) -> Result<ReviewStatsAggregate> {
+        let (today_start, tomorrow_start, week_start) = boundary.stats_window_bounds_ms(now_ms);
+        let (reviews_today, reviews_this_week): (i64, i64) = self.conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN reviewed_at >= ?2 THEN 1 ELSE 0 END), 0),
+                COUNT(*)
+             FROM reviews
+             WHERE reviewed_at >= ?1 AND reviewed_at < ?3",
+            params![week_start, today_start, tomorrow_start],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        let mut reviews_by_card_type = BTreeMap::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT c.card_type, COUNT(*)
+                 FROM reviews r
+                 INNER JOIN cards c ON c.id = r.card_id
+                 GROUP BY c.card_type",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (raw_type, cnt) = row?;
+                if let Ok(ct) = CardType::from_str(&raw_type) {
+                    reviews_by_card_type.insert(ct, cnt.max(0) as usize);
+                }
+            }
+        }
+
+        let shift_ms = boundary.shift_ms();
+        let mut active_review_dates = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT DISTINCT
+                    CASE
+                        WHEN (reviewed_at + ?1) >= 0 THEN (reviewed_at + ?1) / 86400000
+                        ELSE ((reviewed_at + ?1) - 86399999) / 86400000
+                    END
+                 FROM reviews",
+            )?;
+            let rows = stmt.query_map(params![shift_ms], |row| row.get::<_, i64>(0))?;
+            for row in rows {
+                if let Some(date) = DayBoundary::date_from_epoch_day(row?) {
+                    active_review_dates.insert(date);
+                }
+            }
+        }
+
+        Ok(ReviewStatsAggregate {
+            reviews_today: reviews_today.max(0) as usize,
+            reviews_this_week: reviews_this_week.max(0) as usize,
+            reviews_by_card_type,
+            active_review_dates,
+            unresolved_mistakes_by_error_type: BTreeMap::new(),
+        })
+    }
+
+    /// Returns unresolved mistake counts grouped by normalized `error_type` (identical to
+    /// [`english_core::count_unresolved_mistakes_by_error_type`]) without materializing every row.
+    pub fn unresolved_mistake_counts_by_error_type(&self) -> Result<BTreeMap<String, usize>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT error_type, COUNT(*) FROM mistakes WHERE resolved = 0 GROUP BY error_type",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            let (raw_type, cnt) = row?;
+            let key = raw_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unspecified")
+                .to_owned();
+            *counts.entry(key).or_insert(0) += cnt.max(0) as usize;
+        }
+        Ok(counts)
     }
 
     pub fn insert_mistake(&self, m: &Mistake) -> Result<()> {

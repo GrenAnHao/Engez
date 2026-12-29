@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 
 /// Pure local study-day boundary configuration.
 ///
@@ -60,6 +60,43 @@ impl DayBoundary {
     pub fn date_key_from_ms(self, ts_ms: i64) -> Option<String> {
         self.date_from_ms(ts_ms)
             .map(|d| d.format("%Y-%m-%d").to_string())
+    }
+
+    /// Millisecond offset added to a UTC epoch timestamp before Euclidean division by
+    /// `86_400_000` yields the exact study-day epoch day index matching [`Self::date_from_ms`].
+    pub fn shift_ms(self) -> i64 {
+        (i64::from(self.tz_offset_secs) - i64::from(self.rollover_hour) * 3_600) * 1_000
+    }
+
+    /// Converts a signed day offset from `1970-01-01` back into a `NaiveDate`.
+    pub fn date_from_epoch_day(epoch_day: i64) -> Option<NaiveDate> {
+        NaiveDate::from_ymd_opt(1970, 1, 1)?.checked_add_signed(chrono::Duration::days(epoch_day))
+    }
+
+    /// Returns `(today_start_ms, tomorrow_start_ms, week_start_ms)` for `now_ms`, where the
+    /// 7-day window spans `[today - 6 days, today]` inclusive.
+    pub fn stats_window_bounds_ms(self, now_ms: i64) -> (i64, i64, i64) {
+        let today = self.date_or_epoch_from_ms(now_ms);
+        let tomorrow = today + chrono::Duration::days(1);
+        let week_start = today - chrono::Duration::days(6);
+        (
+            self.day_start_ms(today),
+            self.day_start_ms(tomorrow),
+            self.day_start_ms(week_start),
+        )
+    }
+
+    /// Returns the earliest timestamp needed to populate a `weeks`-week activity heatmap plus a
+    /// 1-day safety margin for local day-boundary adjustments.
+    pub fn heatmap_window_start_ms(self, now_ms: i64, weeks: usize) -> i64 {
+        let weeks = weeks.max(1);
+        let today = self.date_or_epoch_from_ms(now_ms);
+        let current_week_monday =
+            today - chrono::Duration::days(i64::from(today.weekday().num_days_from_monday()));
+        let start_date = current_week_monday
+            - chrono::Duration::days((weeks.saturating_sub(1) as i64) * 7)
+            - chrono::Duration::days(1);
+        self.day_start_ms(start_date)
     }
 }
 

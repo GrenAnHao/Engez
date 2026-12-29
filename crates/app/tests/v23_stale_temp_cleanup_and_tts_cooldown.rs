@@ -215,3 +215,133 @@ fn tts_cooldown_only_for_unrecoverable_errors_and_transient_failures_retry_immed
         "auth failure must set the long cooldown"
     );
 }
+
+#[test]
+fn startup_cleanup_prunes_excess_migration_backups_and_preserves_latest_two_plus_pre_import() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    paths.ensure_dirs().unwrap();
+
+    for v in 1..=5 {
+        let p = paths.user_dir.join(format!("user-data.db.v{v}.bak"));
+        std::fs::write(&p, format!("snap-v{v}")).unwrap();
+    }
+    let pre_import = paths.user_dir.join("user-data.db.pre-import.bak");
+    std::fs::write(&pre_import, b"pre-import").unwrap();
+
+    let report = paths.cleanup_stale_temp_files(STALE_TEMP_MAX_AGE);
+    assert_eq!(report.migration_backups_removed, 3, "report={report:?}");
+    for v in 1..=3 {
+        assert!(
+            !paths
+                .user_dir
+                .join(format!("user-data.db.v{v}.bak"))
+                .exists()
+        );
+    }
+    assert!(paths.user_dir.join("user-data.db.v4.bak").is_file());
+    assert!(paths.user_dir.join("user-data.db.v5.bak").is_file());
+    assert!(pre_import.is_file());
+}
+
+#[test]
+fn refresh_bounds_in_memory_reviews_to_heatmap_window_while_preserving_all_time_sql_stats() {
+    use english_core::{Card, CardType, Item, ItemKind, Rating, Review};
+    use uuid::Uuid;
+
+    let dir = tempdir().unwrap();
+    let mut state = new_state(dir.path());
+    let now_ms = english_app::state::now_utc_ms();
+    let day_ms: i64 = 86_400_000;
+
+    let item_id = Uuid::new_v4();
+    let card_id = Uuid::new_v4();
+    {
+        let st = state.storage.lock().unwrap();
+        st.insert_item(&Item {
+            id: item_id,
+            kind: ItemKind::Word,
+            text: "resilient".to_owned(),
+            translation: Some("有韧性的".to_owned()),
+            note: None,
+            source_material_id: None,
+            source_segment_id: None,
+            tags: None,
+            created_at: now_ms - 400 * day_ms,
+        })
+        .unwrap();
+        st.insert_card(&Card {
+            id: card_id,
+            item_id,
+            card_type: CardType::Word,
+            front: "resilient".to_owned(),
+            back: "有韧性的".to_owned(),
+            due: now_ms - 1_000,
+            stability: 1.0,
+            difficulty: 5.0,
+            reps: 1,
+            lapses: 0,
+            last_review: Some(now_ms - 400 * day_ms),
+            created_at: now_ms - 400 * day_ms,
+        })
+        .unwrap();
+        // Historical review 400 days ago (outside 12-week window) + one today.
+        st.insert_review(&Review {
+            id: Uuid::new_v4(),
+            card_id,
+            rating: Rating::Good,
+            reviewed_at: now_ms - 400 * day_ms,
+            elapsed_ms: Some(1_000),
+        })
+        .unwrap();
+        st.insert_review(&Review {
+            id: Uuid::new_v4(),
+            card_id,
+            rating: Rating::Good,
+            reviewed_at: now_ms - 5_000,
+            elapsed_ms: Some(1_000),
+        })
+        .unwrap();
+    }
+
+    state.refresh_all();
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while state.snapshot_seq == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "refresh_all timed out"
+        );
+        state.drain_events();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // In-memory reviews only carry the 12-week heatmap window (1 review), while all-time
+    // reviews_by_card_type computed in SQLite counts both reviews!
+    assert_eq!(state.reviews.len(), 1);
+    assert_eq!(state.stats.reviews_today, 1);
+    assert_eq!(
+        state.stats.reviews_by_card_type.get(&CardType::Word),
+        Some(&2)
+    );
+
+    // Rating Again persists both the card review and the captured mistake in one flow.
+    state.current_review = state.review_queue.first().cloned();
+    assert_eq!(state.current_review.as_ref().map(|c| c.id), Some(card_id));
+    state.rate_current_card(Rating::Again);
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while state.stats.reviews_today < 2 || state.mistakes.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for merged Again rating + mistake refresh (today={}, mistakes={})",
+            state.stats.reviews_today,
+            state.mistakes.len()
+        );
+        state.drain_events();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        state.stats.reviews_by_card_type.get(&CardType::Word),
+        Some(&3)
+    );
+    assert_eq!(state.mistakes.len(), 1);
+}

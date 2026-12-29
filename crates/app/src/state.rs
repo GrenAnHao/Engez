@@ -328,6 +328,7 @@ pub struct AppState {
     pub mistakes: Vec<Mistake>,
     pub speaking_sessions: Vec<SpeakingSession>,
     pub segments_by_material: HashMap<Uuid, Vec<Segment>>,
+    pub(crate) ordered_segments_cache: Arc<[(Uuid, Vec<Segment>)]>,
     pub stats: StudyStats,
 
     // Reader / Materials state
@@ -626,6 +627,7 @@ impl AppState {
             mistakes: Vec::new(),
             speaking_sessions: Vec::new(),
             segments_by_material: HashMap::new(),
+            ordered_segments_cache: Arc::from([]),
             stats: compute_study_stats_with_boundary(
                 now_ms,
                 &[],
@@ -754,11 +756,16 @@ impl AppState {
             })
             .await;
             if let Ok(report) = res
-                && (report.files_removed > 0 || report.dirs_removed > 0)
+                && (report.files_removed > 0
+                    || report.dirs_removed > 0
+                    || report.migration_backups_removed > 0)
             {
                 logger.info(&format!(
-                    "startup temp cleanup removed {} stale file(s) and {} staging dir(s), reclaimed {} bytes",
-                    report.files_removed, report.dirs_removed, report.bytes_reclaimed
+                    "startup temp cleanup removed {} stale file(s), {} staging dir(s), and {} old migration backup(s), reclaimed {} bytes",
+                    report.files_removed,
+                    report.dirs_removed,
+                    report.migration_backups_removed,
+                    report.bytes_reclaimed
                 ));
             }
         });
@@ -1091,6 +1098,7 @@ impl AppState {
                 self.mistakes = snap.mistakes;
                 self.speaking_sessions = snap.speaking_sessions;
                 self.segments_by_material = snap.segments_by_material;
+                self.rebuild_ordered_segments_cache();
                 self.plan = snap.plan;
                 self.stats = snap.stats;
 
@@ -1265,6 +1273,7 @@ impl AppState {
                 self.active_material_id = Some(mat.id);
                 self.reader_import_open = false;
                 self.materials.insert(0, mat.clone());
+                self.rebuild_ordered_segments_cache();
                 self.material_title_edit = TextEdit::default();
                 self.material_paste_edit = TextEdit::default();
                 self.messages.success(format!("已创建材料：{}", mat.title));
@@ -1276,6 +1285,7 @@ impl AppState {
             } => {
                 self.segments_by_material
                     .insert(material_id, segments.clone());
+                self.rebuild_ordered_segments_cache();
                 if self.listening_material_id == Some(material_id) {
                     self.listening_segments = segments;
                 }
@@ -1372,6 +1382,7 @@ impl AppState {
                 next_due_ms: _,
                 requeue_card,
                 from_review_queue,
+                captured_mistake,
             } => {
                 self.review_rating_pending.remove(&card_id);
                 self.guided_rate_snapshots.remove(&card_id);
@@ -1392,7 +1403,12 @@ impl AppState {
                     self.current_review = self.review_queue.first().cloned();
                     self.refresh_review_challenge();
                 }
-                self.refresh_cards_and_stats();
+                if let Some(mistake) = captured_mistake {
+                    self.upsert_cached_mistake(mistake);
+                    self.refresh_cards_and_stats_with_mistakes();
+                } else {
+                    self.refresh_cards_and_stats();
+                }
             }
             AppEvent::CardRatingFailed { card_id, message } => {
                 self.review_rating_pending.remove(&card_id);
@@ -1428,6 +1444,7 @@ impl AppState {
                 self.listening_material_id = Some(material.id);
                 self.listening_segments = segments.clone();
                 self.segments_by_material.insert(material.id, segments);
+                self.rebuild_ordered_segments_cache();
                 self.listening_import_title_edit = TextEdit::default();
                 self.listening_import_audio_path = None;
                 self.listening_import_sub_path = None;
@@ -2279,15 +2296,23 @@ impl AppState {
                     .total_builtin_lexicon_count()
                     .map_err(|e| e.to_string())?;
 
+                let review_window_start = day_boundary
+                    .heatmap_window_start_ms(now_ms, crate::refresh::HEATMAP_REVIEW_WEEKS);
                 let materials = st.list_materials().map_err(|e| e.to_string())?;
                 let items = st.list_items(None, None).map_err(|e| e.to_string())?;
                 let cards = st.list_cards().map_err(|e| e.to_string())?;
-                let reviews = st.list_all_reviews().map_err(|e| e.to_string())?;
+                let reviews = st
+                    .list_reviews_since(review_window_start)
+                    .map_err(|e| e.to_string())?;
+                let mut review_agg = st
+                    .review_stats_aggregate(now_ms, day_boundary)
+                    .map_err(|e| e.to_string())?;
                 let mistakes = st.list_mistakes().map_err(|e| e.to_string())?;
                 let speaking_sessions = st.list_speaking_sessions().map_err(|e| e.to_string())?;
                 let has_v1_history = !materials.is_empty()
                     || !cards.is_empty()
                     || !reviews.is_empty()
+                    || !review_agg.active_review_dates.is_empty()
                     || !mistakes.is_empty()
                     || items.iter().any(|i| i.kind != ItemKind::SpeakingPrompt);
 
@@ -2338,24 +2363,33 @@ impl AppState {
                 let shadowing_attempts = st
                     .list_all_shadowing_attempts()
                     .map_err(|e| e.to_string())?;
+                let all_segments = st.list_all_segments().map_err(|e| e.to_string())?;
+                let due_cards = st.due_cards(now_ms, 50).map_err(|e| e.to_string())?;
+                let new_cards = st.new_cards(20).map_err(|e| e.to_string())?;
+                drop(st); // release Storage lock before grouping, disk WAV probing, and stats
 
                 let mut card_counts_by_item = HashMap::new();
                 for c in &cards {
                     *card_counts_by_item.entry(c.item_id).or_insert(0) += 1;
                 }
 
-                let mut segments_by_material = HashMap::new();
+                let mut grouped_segments: HashMap<Uuid, Vec<Segment>> =
+                    HashMap::with_capacity(materials.len());
+                for seg in all_segments {
+                    grouped_segments
+                        .entry(seg.material_id)
+                        .or_default()
+                        .push(seg);
+                }
+                let mut segments_by_material = HashMap::with_capacity(materials.len());
                 let mut ordered_segs = Vec::new();
                 for m in &materials {
-                    let segs = st.segments_by_material(m.id).map_err(|e| e.to_string())?;
+                    let segs = grouped_segments.remove(&m.id).unwrap_or_default();
                     if !segs.is_empty() {
                         ordered_segs.push((m.id, segs.clone()));
                     }
                     segments_by_material.insert(m.id, segs);
                 }
-
-                let due_cards = st.due_cards(now_ms, 50).map_err(|e| e.to_string())?;
-                let new_cards = st.new_cards(20).map_err(|e| e.to_string())?;
 
                 let today_start = day_boundary.day_start_ms_for_ts(now_ms);
                 let completed_speaking_item_ids_today: HashSet<Uuid> = speaking_sessions
@@ -2401,11 +2435,11 @@ impl AppState {
                         session_durations_ms.insert(s.id, dur);
                     }
                 }
-                let stats = compute_study_stats_with_boundary(
+                review_agg.unresolved_mistakes_by_error_type =
+                    english_core::count_unresolved_mistakes_by_error_type(&mistakes);
+                let stats = english_core::compute_study_stats_from_aggregates(
                     now_ms,
-                    &cards,
-                    &reviews,
-                    &mistakes,
+                    review_agg,
                     &speaking_sessions,
                     &session_durations_ms,
                     day_boundary,
@@ -2984,7 +3018,7 @@ impl AppState {
             return;
         }
         let now_ms = now_utc_ms();
-        if rating == english_core::Rating::Again {
+        let again_mistake = (rating == english_core::Rating::Again).then(|| {
             let (source, error_tag, detail_json, orig, corr) = match card.card_type {
                 CardType::Word => {
                     let target = self
@@ -3042,7 +3076,7 @@ impl AppState {
                     card.back.clone(),
                 ),
             };
-            let m = crate::state_mistakes::new_mistake(
+            crate::state_mistakes::new_mistake(
                 orig,
                 corr,
                 Some("复习忘记".to_owned()),
@@ -3052,9 +3086,8 @@ impl AppState {
                 None,
                 detail_json,
                 now_ms,
-            );
-            self.capture_mistake_async(m, None, None);
-        }
+            )
+        });
         let elapsed_ms = (self.review_recall.card_started_at_ms > 0)
             .then(|| (now_ms - self.review_recall.card_started_at_ms).max(0));
         let outcome = match schedule(
@@ -3095,21 +3128,38 @@ impl AppState {
         self.review_rating_pending.insert(card.id);
         self.standalone_last_rated_card = Some(card.id);
         self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> Result<i64, String> {
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                st.record_card_review_tx(&outcome, &review)
-                    .map_err(|e| e.to_string())?;
-                Ok(outcome.next_due_ms)
-            })
+            let res = tokio::task::spawn_blocking(
+                move || -> Result<(i64, Option<Mistake>, Option<String>), String> {
+                    let st = storage.lock().map_err(|e| e.to_string())?;
+                    st.record_card_review_tx(&outcome, &review)
+                        .map_err(|e| e.to_string())?;
+                    let mut captured_mistake = None;
+                    let mut mistake_err = None;
+                    if let Some(ref m) = again_mistake {
+                        match st.record_or_bump_mistake(m) {
+                            Ok(saved) => captured_mistake = Some(saved),
+                            Err(e) => mistake_err = Some(format!("写入错题本失败：{e}")),
+                        }
+                    }
+                    Ok((outcome.next_due_ms, captured_mistake, mistake_err))
+                },
+            )
             .await;
 
             match res {
-                Ok(Ok(next_due_ms)) => {
+                Ok(Ok((next_due_ms, captured_mistake, mistake_err))) => {
+                    if let Some(message) = mistake_err {
+                        let _ = tx.send(AppEvent::MistakePersistenceFailed {
+                            kind: crate::events::MistakeFailureKind::Capture,
+                            message,
+                        });
+                    }
                     let _ = tx.send(AppEvent::CardRated {
                         card_id: card.id,
                         next_due_ms,
                         requeue_card,
                         from_review_queue: true,
+                        captured_mistake,
                     });
                 }
                 Ok(Err(message)) => {

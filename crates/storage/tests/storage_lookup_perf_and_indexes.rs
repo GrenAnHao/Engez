@@ -1,8 +1,18 @@
+use std::collections::HashMap;
 use std::path::Path;
 
-use english_core::{Item, ItemKind};
+use english_core::{
+    Card, CardType, CefrLevel, DayBoundary, DialogueMode, DialogueRole, DialogueSession,
+    DialogueTurn, Item, ItemKind, ListeningCardFront, Material, MaterialSourceType, Mistake,
+    MistakeSource, Rating, Review, Segment, ShadowingAttempt, ShadowingSourceKind, SpeakingSession,
+    compute_study_stats_from_aggregates, compute_study_stats_with_boundary,
+    count_unresolved_mistakes_by_error_type,
+};
 use english_storage::v2::STARDICT_LOOKUP_EXACT_SQL;
-use english_storage::{SCHEMA_VERSION, Storage, schema, seeds};
+use english_storage::{
+    MAX_RETAINED_MIGRATION_BACKUPS, SCHEMA_VERSION, Storage, prune_old_migration_backups, schema,
+    seeds,
+};
 use rusqlite::{Connection, params};
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -640,5 +650,463 @@ fn find_item_by_text_uses_new_composite_index_in_query_plan_and_results() {
     assert!(
         !plan.contains("SCAN items"),
         "unexpected table scan: {plan}"
+    );
+}
+
+#[test]
+fn review_stats_aggregate_matches_full_in_memory_computation_across_boundaries_and_uses_index() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("user-data.db");
+    let st = open_migrated_storage(dir.path());
+
+    // Create one item and one card per CardType.
+    let mut cards = Vec::new();
+    for ct in [
+        CardType::Word,
+        CardType::Listening,
+        CardType::Speaking,
+        CardType::Sentence,
+    ] {
+        let item_id = Uuid::new_v4();
+        st.insert_item(&Item {
+            id: item_id,
+            kind: ItemKind::Word,
+            text: format!("word-{ct}"),
+            translation: None,
+            note: None,
+            source_material_id: None,
+            source_segment_id: None,
+            tags: None,
+            created_at: 1_000,
+        })
+        .unwrap();
+        let card = Card {
+            id: Uuid::new_v4(),
+            item_id,
+            card_type: ct,
+            front: format!("front-{ct}"),
+            back: format!("back-{ct}"),
+            due: 0,
+            stability: 1.0,
+            difficulty: 5.0,
+            reps: 1,
+            lapses: 0,
+            last_review: None,
+            created_at: 1_000,
+        };
+        st.insert_card(&card).unwrap();
+        cards.push(card);
+    }
+
+    // Reference instant: 2026-12-29 10:00:00 UTC (18:00:00 Beijing, 05:00:00 New York).
+    let now_ms: i64 = 1_798_538_400_000;
+    let day_ms: i64 = 86_400_000;
+    // Beijing 2026-12-29 03:59:59.999 vs 04:00:00.000 (UTC 2026-12-28 19:59:59.999 vs 20:00:00.000).
+    let bj_boundary = DayBoundary::new(28_800, 4);
+    let bj_today_start = bj_boundary.day_start_ms_for_ts(now_ms);
+    let timestamps = [
+        -1_000i64,             // pre-epoch negative ms
+        0i64,                  // exact epoch
+        now_ms - 400 * day_ms, // > 1 year old (outside 12-week heatmap window)
+        now_ms - 100 * day_ms, // > 12 weeks old
+        now_ms - 7 * day_ms,   // outside 7-day window
+        now_ms - 6 * day_ms,   // inside 7-day window
+        now_ms - 2 * day_ms,   // streak day -2
+        now_ms - day_ms,       // streak day -1
+        bj_today_start - 1,    // 03:59:59.999 Beijing -> belongs to yesterday!
+        bj_today_start,        // 04:00:00.000 Beijing -> belongs to today!
+        now_ms - 1_000,        // today
+        now_ms + 2 * day_ms,   // future timestamp (should not inflate today/week)
+    ];
+    for (idx, ts) in timestamps.iter().enumerate() {
+        st.insert_review(&Review {
+            id: Uuid::new_v4(),
+            card_id: cards[idx % cards.len()].id,
+            rating: Rating::Good,
+            reviewed_at: *ts,
+            elapsed_ms: Some(1_200),
+        })
+        .unwrap();
+    }
+
+    // Add mistakes including whitespace-only and trimmed labels + resolved rows.
+    for (err_type, resolved) in [
+        (Some(" grammar "), false),
+        (Some("\tgrammar\n"), false),
+        (Some("   "), false),
+        (None, false),
+        (Some("grammar"), true),
+    ] {
+        st.insert_mistake(&Mistake {
+            id: Uuid::new_v4(),
+            original: "orig".to_owned(),
+            corrected: "corr".to_owned(),
+            error_type: err_type.map(str::to_owned),
+            source: Some(MistakeSource::Grammar),
+            material_id: None,
+            created_at: now_ms,
+            resolved,
+            error_tag: None,
+            phoneme_pair_key: None,
+            detail_json: None,
+            occurrence_count: 1,
+            correct_streak: 0,
+            last_practiced_day: None,
+            last_drill_kind: None,
+            updated_at: now_ms,
+        })
+        .unwrap();
+    }
+
+    let all_cards = st.list_cards().unwrap();
+    let all_reviews = st.list_all_reviews().unwrap();
+    let all_mistakes = st.list_mistakes().unwrap();
+    let speaking = vec![SpeakingSession {
+        id: Uuid::new_v4(),
+        item_id: cards[0].item_id,
+        audio_path: "audio/sp.wav".to_owned(),
+        transcript: None,
+        feedback_json: None,
+        created_at: now_ms - 500,
+    }];
+    let mut durations = HashMap::new();
+    durations.insert(speaking[0].id, 4_500);
+
+    for boundary in [
+        DayBoundary::UTC,
+        DayBoundary::new(28_800, 4),
+        DayBoundary::new(-18_000, 3),
+    ] {
+        let expected = compute_study_stats_with_boundary(
+            now_ms,
+            &all_cards,
+            &all_reviews,
+            &all_mistakes,
+            &speaking,
+            &durations,
+            boundary,
+        );
+        let mut agg = st.review_stats_aggregate(now_ms, boundary).unwrap();
+        agg.unresolved_mistakes_by_error_type =
+            st.unresolved_mistake_counts_by_error_type().unwrap();
+        assert_eq!(
+            agg.unresolved_mistakes_by_error_type,
+            count_unresolved_mistakes_by_error_type(&all_mistakes)
+        );
+        let actual =
+            compute_study_stats_from_aggregates(now_ms, agg, &speaking, &durations, boundary);
+        assert_eq!(actual, expected, "mismatch for boundary {boundary:?}");
+    }
+
+    // Confirm the SQL time-window query uses idx_reviews_reviewed_at.
+    let raw = Connection::open(&db_path).unwrap();
+    let (today_start, tomorrow_start, week_start) = bj_boundary.stats_window_bounds_ms(now_ms);
+    let plan = explain_plan(
+        &raw,
+        "SELECT COALESCE(SUM(CASE WHEN reviewed_at >= ?2 THEN 1 ELSE 0 END), 0), COUNT(*)
+         FROM reviews WHERE reviewed_at >= ?1 AND reviewed_at < ?3",
+        params![week_start, today_start, tomorrow_start],
+    );
+    assert!(
+        plan.contains("idx_reviews_reviewed_at"),
+        "expected idx_reviews_reviewed_at in query plan, got: {plan}"
+    );
+}
+
+#[test]
+fn list_all_segments_and_batched_audio_reference_filter_match_single_queries() {
+    let dir = tempdir().unwrap();
+    let st = open_migrated_storage(dir.path());
+    let audio_dir = dir.path().join("audio");
+    std::fs::create_dir_all(&audio_dir).unwrap();
+
+    let mat_audio = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    let sp_audio = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    let sh_audio = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    let dlg_audio = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    let card_audio = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    let orphan_a = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    let orphan_b = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+
+    let mat1_id = Uuid::new_v4();
+    let mat2_id = Uuid::new_v4();
+    for (mid, audio) in [
+        (mat1_id, Some(mat_audio.to_string_lossy().into_owned())),
+        (mat2_id, None),
+    ] {
+        st.insert_material(&Material {
+            id: mid,
+            title: format!("mat-{mid}"),
+            source_type: MaterialSourceType::Audio,
+            source_uri: None,
+            raw_text: Some("hello".to_owned()),
+            audio_path: audio,
+            duration_ms: None,
+            created_at: 100,
+            updated_at: 100,
+        })
+        .unwrap();
+        let segs = vec![
+            Segment {
+                id: Uuid::new_v4(),
+                material_id: mid,
+                idx: 1,
+                start_ms: 1000,
+                end_ms: 2000,
+                text: "second".to_owned(),
+                translation: None,
+            },
+            Segment {
+                id: Uuid::new_v4(),
+                material_id: mid,
+                idx: 0,
+                start_ms: 0,
+                end_ms: 1000,
+                text: "first".to_owned(),
+                translation: None,
+            },
+        ];
+        st.replace_segments(mid, &segs).unwrap();
+    }
+
+    // list_all_segments returns every segment grouped in ascending (material_id, idx) order.
+    let all_segs = st.list_all_segments().unwrap();
+    assert_eq!(all_segs.len(), 4);
+    let mut by_mat: HashMap<Uuid, Vec<Segment>> = HashMap::new();
+    for seg in all_segs {
+        by_mat.entry(seg.material_id).or_default().push(seg);
+    }
+    for mid in [mat1_id, mat2_id] {
+        assert_eq!(by_mat[&mid], st.segments_by_material(mid).unwrap());
+    }
+
+    // Seed references across speaking_sessions, shadowing_attempts, dialogue_turns, and cards.front.
+    let item_id = Uuid::new_v4();
+    st.insert_item(&Item {
+        id: item_id,
+        kind: ItemKind::ListeningClip,
+        text: "clip".to_owned(),
+        translation: None,
+        note: None,
+        source_material_id: Some(mat1_id),
+        source_segment_id: None,
+        tags: None,
+        created_at: 100,
+    })
+    .unwrap();
+    st.insert_speaking_session(&SpeakingSession {
+        id: Uuid::new_v4(),
+        item_id,
+        audio_path: sp_audio.to_string_lossy().into_owned(),
+        transcript: None,
+        feedback_json: None,
+        created_at: 100,
+    })
+    .unwrap();
+    st.insert_shadowing_attempt(&ShadowingAttempt {
+        id: Uuid::new_v4(),
+        source_kind: ShadowingSourceKind::Custom,
+        target_text: "hello".to_owned(),
+        ref_audio_path: Some(orphan_b.to_string_lossy().into_owned()), // ref_audio_path does not pin user recordings
+        ref_start_ms: None,
+        ref_end_ms: None,
+        user_audio_path: sh_audio.to_string_lossy().into_owned(),
+        contour_score: None,
+        duration_ratio: None,
+        voiced_ratio: None,
+        transcript: None,
+        missed_words: Vec::new(),
+        created_at: 100,
+    })
+    .unwrap();
+    let dlg_session_id = Uuid::new_v4();
+    st.insert_dialogue_session(&DialogueSession {
+        id: dlg_session_id,
+        scenario_id: "cafe".to_owned(),
+        scenario_title: "Cafe".to_owned(),
+        cefr: CefrLevel::B1,
+        mode: DialogueMode::AiRoleplay,
+        created_at: 100,
+        updated_at: 100,
+    })
+    .unwrap();
+    st.insert_dialogue_turn(&DialogueTurn {
+        id: Uuid::new_v4(),
+        session_id: dlg_session_id,
+        turn_idx: 0,
+        role: DialogueRole::User,
+        text: "hi".to_owned(),
+        translation: None,
+        natural_rewrite: None,
+        issues_json: None,
+        hints_json: None,
+        audio_path: Some(dlg_audio.to_string_lossy().into_owned()),
+        created_at: 100,
+    })
+    .unwrap();
+    let front_json = ListeningCardFront {
+        material_id: mat1_id,
+        segment_id: None,
+        audio_path: card_audio.to_string_lossy().into_owned(),
+        start_ms: 0,
+        end_ms: 1000,
+    }
+    .to_json()
+    .unwrap();
+    st.insert_card(&Card {
+        id: Uuid::new_v4(),
+        item_id,
+        card_type: CardType::Listening,
+        front: front_json,
+        back: "clip".to_owned(),
+        due: 0,
+        stability: 1.0,
+        difficulty: 5.0,
+        reps: 0,
+        lapses: 0,
+        last_review: None,
+        created_at: 100,
+    })
+    .unwrap();
+
+    let candidates = vec![
+        String::new(),
+        "   ".to_owned(),
+        mat_audio.to_string_lossy().into_owned(),
+        sp_audio.to_string_lossy().into_owned(),
+        sh_audio.to_string_lossy().into_owned(),
+        dlg_audio.to_string_lossy().into_owned(),
+        card_audio.to_string_lossy().into_owned(),
+        orphan_a.to_string_lossy().into_owned(),
+        orphan_a.to_string_lossy().into_owned(), // duplicate must be deduped
+        orphan_b.to_string_lossy().into_owned(),
+    ];
+    let batched = st.filter_unreferenced_audio_paths(&candidates).unwrap();
+    let expected: Vec<String> = vec![
+        orphan_a.to_string_lossy().into_owned(),
+        orphan_b.to_string_lossy().into_owned(),
+    ];
+    assert_eq!(batched, expected);
+    for c in &candidates {
+        let trimmed = c.trim();
+        let single_ref = st.is_audio_path_referenced(trimmed).unwrap();
+        let in_batched = batched.iter().any(|p| p == trimmed);
+        assert_eq!(
+            !single_ref, in_batched,
+            "batched result must agree with is_audio_path_referenced for {trimmed:?}"
+        );
+    }
+}
+
+#[test]
+fn migrate_fast_path_vacuum_into_wal_backup_and_retention_pruning() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("legacy-v5.db");
+    let row1_id = Uuid::new_v4().to_string();
+    let row2_id = Uuid::new_v4().to_string();
+
+    // Build a v5 WAL database and hold an open read snapshot while committing row2 to WAL so a
+    // naive `wal_checkpoint(PASSIVE)` + `fs::copy` would omit row2 from `.v5.bak`.
+    let reader_conn = {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+        raw.execute_batch(schema::MIGRATION_SQL_V1).unwrap();
+        raw.execute_batch(schema::MIGRATION_SQL_V2).unwrap();
+        raw.execute_batch(schema::MIGRATION_SQL_V3).unwrap();
+        raw.execute_batch(schema::MIGRATION_SQL_V4).unwrap();
+        raw.execute(
+            "INSERT INTO items (id, kind, text, translation, created_at)
+             VALUES (?1, 'word', 'row_one', '主文件行', 100)",
+            params![row1_id],
+        )
+        .unwrap();
+        raw.execute_batch("PRAGMA user_version = 5; PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+
+        // Hold an active reader snapshot BEFORE inserting row2 into WAL.
+        let reader = Connection::open(&db_path).unwrap();
+        reader.execute_batch("BEGIN;").unwrap();
+        let seen_by_reader: i64 = reader
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seen_by_reader, 1);
+
+        // Commit row2 exclusively to the uncheckpointed WAL file.
+        raw.execute(
+            "INSERT INTO items (id, kind, text, translation, created_at)
+             VALUES (?1, 'word', 'row_two_in_wal', 'WAL 未刷盘行', 200)",
+            params![row2_id],
+        )
+        .unwrap();
+        reader
+    };
+
+    // Pre-populate older `.v1.bak`..`.v4.bak` and `.pre-import.bak` to verify post-migrate pruning.
+    for v in 1..=4 {
+        std::fs::write(dir.path().join(format!("legacy-v5.db.v{v}.bak")), b"old").unwrap();
+    }
+    let pre_import = dir.path().join("legacy-v5.db.pre-import.bak");
+    std::fs::write(&pre_import, b"pre-import-keep").unwrap();
+
+    let storage = Storage::open(&db_path).unwrap();
+    storage.migrate().unwrap();
+    drop(reader_conn);
+
+    // `.v5.bak` created by VACUUM INTO must be standalone and contain BOTH row1 and row2.
+    let v5_bak = dir.path().join("legacy-v5.db.v5.bak");
+    assert!(
+        v5_bak.is_file(),
+        ".v5.bak must exist after v5->v6 migration"
+    );
+    let isolated_dir = tempdir().unwrap();
+    let isolated_bak = isolated_dir.path().join("standalone.db");
+    std::fs::copy(&v5_bak, &isolated_bak).unwrap();
+    {
+        let bak_conn = Connection::open(&isolated_bak).unwrap();
+        let bak_ver: u32 = bak_conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            bak_ver, 5,
+            "VACUUM INTO snapshot preserves pre-migration v5"
+        );
+        let count: i64 = bak_conn
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            count, 2,
+            "VACUUM INTO migration backup must capture committed WAL rows even under active reader"
+        );
+    }
+
+    // Retention policy keeps only the latest MAX_RETAINED_MIGRATION_BACKUPS (v4 & v5) + pre-import.
+    assert_eq!(MAX_RETAINED_MIGRATION_BACKUPS, 2);
+    assert!(!dir.path().join("legacy-v5.db.v1.bak").exists());
+    assert!(!dir.path().join("legacy-v5.db.v2.bak").exists());
+    assert!(!dir.path().join("legacy-v5.db.v3.bak").exists());
+    assert!(dir.path().join("legacy-v5.db.v4.bak").is_file());
+    assert!(v5_bak.is_file());
+    assert!(pre_import.is_file());
+    assert_eq!(
+        prune_old_migration_backups(&db_path, MAX_RETAINED_MIGRATION_BACKUPS).unwrap(),
+        0
+    );
+
+    // Second migrate() hits the read-only fast path without running any write transaction:
+    // verify by opening an independent handle and checking data_version does not advance.
+    let observer = Connection::open(&db_path).unwrap();
+    let dv_before: i64 = observer
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .unwrap();
+    storage.migrate().unwrap();
+    let dv_after: i64 = observer
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        dv_before, dv_after,
+        "up-to-date migrate() fast path must not open a write transaction"
     );
 }

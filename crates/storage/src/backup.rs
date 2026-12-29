@@ -317,18 +317,18 @@ impl Storage {
         }
     }
 
-    /// Writes `<db>.pre-import.bak` via SQLite `VACUUM INTO` to a fresh temp file followed by
-    /// atomic replacement. Must be called outside any open transaction. Aborts on failure.
-    pub fn create_pre_import_backup(&self) -> crate::Result<Option<PathBuf>> {
-        let Some(db_path) = self.db_path.as_deref() else {
-            return Ok(None);
-        };
-        if !db_path.is_file() {
-            return Ok(None);
-        }
-        let target = pre_import_bak_path(db_path);
-        let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
-        let tmp = parent.join(format!(".pre-import-{}.tmp", Uuid::new_v4()));
+    /// Atomically snapshots the live SQLite database (including all committed WAL pages) to
+    /// `target` using `VACUUM INTO` into a fresh sibling temp file followed by atomic replace.
+    /// Must be called outside any open transaction.
+    pub(crate) fn vacuum_into_atomic(
+        &self,
+        target: &Path,
+        tmp_prefix: &str,
+        empty_err_msg: &str,
+    ) -> crate::Result<()> {
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!("{tmp_prefix}-{}.tmp", Uuid::new_v4()));
         let tmp_str = tmp.to_string_lossy().into_owned();
 
         let res = (|| -> crate::Result<()> {
@@ -348,18 +348,30 @@ impl Storage {
             }
             let meta = std::fs::metadata(&tmp)?;
             if meta.len() == 0 {
-                return Err(StorageError::InvalidBackup(
-                    "预导入快照文件为空，已中止导入".to_owned(),
-                ));
+                return Err(StorageError::InvalidBackup(empty_err_msg.to_owned()));
             }
-            crate::atomic_replace_file(&tmp, &target)?;
+            crate::atomic_replace_file(&tmp, target)?;
             Ok(())
         })();
 
-        if res.is_err() && target.is_file() {
+        if res.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
-        res.map(|()| Some(target))
+        res
+    }
+
+    /// Writes `<db>.pre-import.bak` via SQLite `VACUUM INTO` to a fresh temp file followed by
+    /// atomic replacement. Must be called outside any open transaction. Aborts on failure.
+    pub fn create_pre_import_backup(&self) -> crate::Result<Option<PathBuf>> {
+        let Some(db_path) = self.db_path.as_deref() else {
+            return Ok(None);
+        };
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let target = pre_import_bak_path(db_path);
+        self.vacuum_into_atomic(&target, ".pre-import", "预导入快照文件为空，已中止导入")?;
+        Ok(Some(target))
     }
 
     pub fn import_backup_export(

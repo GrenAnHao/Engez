@@ -93,19 +93,7 @@ pub fn compute_study_stats_with_boundary(
         }
     }
 
-    let mut unresolved_mistakes_by_error_type = BTreeMap::new();
-    for m in mistakes {
-        if !m.resolved {
-            let key = m
-                .error_type
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("unspecified")
-                .to_owned();
-            *unresolved_mistakes_by_error_type.entry(key).or_insert(0) += 1;
-        }
-    }
+    let unresolved_mistakes_by_error_type = count_unresolved_mistakes_by_error_type(mistakes);
 
     let mut speaking_sessions_today = 0usize;
     let mut speaking_duration_ms_today = 0i64;
@@ -129,6 +117,76 @@ pub fn compute_study_stats_with_boundary(
         reviews_this_week,
         reviews_by_card_type,
         unresolved_mistakes_by_error_type,
+        speaking_sessions_today,
+        speaking_duration_ms_today,
+        streak_days,
+    }
+}
+
+/// Counts unresolved mistakes grouped by normalized `error_type` (trimming Unicode whitespace
+/// and mapping empty/missing labels to `"unspecified"`).
+pub fn count_unresolved_mistakes_by_error_type(mistakes: &[Mistake]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for m in mistakes {
+        if !m.resolved {
+            let key = m
+                .error_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unspecified")
+                .to_owned();
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// Pre-aggregated review and mistake inputs computed in SQLite so hot refresh paths do not
+/// materialize the entire historical `reviews` or `mistakes` tables in memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewStatsAggregate {
+    pub reviews_today: usize,
+    pub reviews_this_week: usize,
+    pub reviews_by_card_type: BTreeMap<CardType, usize>,
+    pub active_review_dates: HashSet<NaiveDate>,
+    pub unresolved_mistakes_by_error_type: BTreeMap<String, usize>,
+}
+
+/// Computes `StudyStats` from SQL pre-aggregated review/mistake statistics combined with
+/// speaking sessions and their durations (identical semantics to `compute_study_stats_with_boundary`).
+pub fn compute_study_stats_from_aggregates(
+    now_ms: i64,
+    agg: ReviewStatsAggregate,
+    speaking_sessions: &[SpeakingSession],
+    session_durations_ms: &HashMap<Uuid, i64>,
+    boundary: DayBoundary,
+) -> StudyStats {
+    let today = boundary
+        .date_from_ms(now_ms)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
+    let mut active_days = agg.active_review_dates;
+    let mut speaking_sessions_today = 0usize;
+    let mut speaking_duration_ms_today = 0i64;
+    for s in speaking_sessions {
+        if let Some(day) = boundary.date_from_ms(s.created_at) {
+            active_days.insert(day);
+            if day == today {
+                speaking_sessions_today += 1;
+                if let Some(&dur) = session_durations_ms.get(&s.id) {
+                    speaking_duration_ms_today =
+                        speaking_duration_ms_today.saturating_add(dur.max(0));
+                }
+            }
+        }
+    }
+
+    let streak_days = compute_streak(today, &active_days);
+    StudyStats {
+        reviews_today: agg.reviews_today,
+        reviews_this_week: agg.reviews_this_week,
+        reviews_by_card_type: agg.reviews_by_card_type,
+        unresolved_mistakes_by_error_type: agg.unresolved_mistakes_by_error_type,
         speaking_sessions_today,
         speaking_duration_ms_today,
         streak_days,
