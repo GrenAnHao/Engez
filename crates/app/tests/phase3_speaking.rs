@@ -1,5 +1,6 @@
+mod common;
+
 use std::rc::Rc;
-use std::time::Duration;
 
 use antd_rune::prelude::*;
 use english_ai::AiConfig;
@@ -12,21 +13,6 @@ use rune::FakeMicrophone;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-fn wait_for_events(state: &mut AppState, expected_min: usize) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut seen = 0;
-    while seen < expected_min && std::time::Instant::now() < deadline {
-        seen += state.drain_events();
-        if seen < expected_min {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    assert!(
-        seen >= expected_min,
-        "expected >= {expected_min} events, got {seen}"
-    );
-}
 
 async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
     let mut buf = Vec::new();
@@ -144,7 +130,11 @@ fn phase3_speaking_recording_transcribe_correct_mistakes_and_resolve() {
 
     // 1. Seed speaking prompts and verify default prompt selection with zero autoplay.
     state.seed_speaking_prompts();
-    wait_for_events(&mut state, 2); // SpeakingPromptsSeeded + SnapshotLoaded
+    common::wait_until(
+        &mut state,
+        "speaking prompts seeded and target selected",
+        |s| !s.speaking_target_text.is_empty() && s.speaking_selected_item_id.is_some(),
+    );
     assert!(!state.speaking_target_text.is_empty());
     assert!(state.speaking_selected_item_id.is_some());
     assert!(!state.hybrid_audio.lock().unwrap().audio().is_playing());
@@ -166,7 +156,16 @@ fn phase3_speaking_recording_transcribe_correct_mistakes_and_resolve() {
     assert!(dur_ms >= 4_500, "dur_ms={dur_ms}");
 
     // 3. Auto pipeline: transcribe -> correct_speaking -> insert speaking_session.
-    wait_for_events(&mut state, 3); // SpeakingTranscribed + SpeakingFeedbackReady + SnapshotLoaded
+    common::wait_until(
+        &mut state,
+        "speaking transcript, feedback and session ready",
+        |s| {
+            s.speaking_transcript.as_deref()
+                == Some("Yesterday I go to office and make a big discuss.")
+                && matches!(&s.speaking_status, AsyncStatus::Ready(fb) if fb.issues.len() == 2)
+                && s.speaking_sessions.len() == 1
+        },
+    );
     assert_eq!(
         state.speaking_transcript.as_deref(),
         Some("Yesterday I go to office and make a big discuss.")
@@ -185,7 +184,25 @@ fn phase3_speaking_recording_transcribe_correct_mistakes_and_resolve() {
     // 4. Save issues to mistakes + optionally create a speaking review card.
     state.speaking_create_card_with_mistakes = true;
     state.save_speaking_issues_to_mistakes();
-    wait_for_events(&mut state, 2); // MistakesSaved + SnapshotLoaded
+    common::wait_until(&mut state, "speaking mistakes and review card saved", |s| {
+        s.mistakes.len() == 2
+            && s.cards
+                .iter()
+                .filter(|c| c.card_type == CardType::Speaking)
+                .count()
+                == 1
+            && s.stats
+                .unresolved_mistakes_by_error_type
+                .get("grammar")
+                .copied()
+                == Some(1)
+            && s.stats
+                .unresolved_mistakes_by_error_type
+                .get("collocation")
+                .copied()
+                == Some(1)
+            && s.stats.speaking_duration_ms_today >= 4_500
+    });
     assert_eq!(state.mistakes.len(), 2);
     assert_eq!(
         state
@@ -220,7 +237,16 @@ fn phase3_speaking_recording_transcribe_correct_mistakes_and_resolve() {
     // 5. Resolve one mistake and confirm unresolved count decreases.
     let first_mistake_id = state.mistakes[0].id;
     state.resolve_mistake(first_mistake_id);
-    wait_for_events(&mut state, 2); // MistakeResolved + SnapshotLoaded
+    common::wait_until(
+        &mut state,
+        "mistake resolved and unresolved count updated",
+        |s| {
+            s.mistakes
+                .iter()
+                .any(|m| m.id == first_mistake_id && m.resolved)
+                && s.mistakes.iter().filter(|m| !m.resolved).count() == 1
+        },
+    );
     let unresolved_count = state.mistakes.iter().filter(|m| !m.resolved).count();
     assert_eq!(unresolved_count, 1);
 

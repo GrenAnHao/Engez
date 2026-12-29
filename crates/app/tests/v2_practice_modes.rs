@@ -1,5 +1,6 @@
+mod common;
+
 use std::rc::Rc;
-use std::time::Duration;
 
 use antd_rune::prelude::*;
 use english_ai::AiConfig;
@@ -20,34 +21,6 @@ use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use uuid::Uuid;
-
-fn wait_until(state: &mut AppState, label: &str, mut pred: impl FnMut(&AppState) -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        state.drain_events();
-        if pred(state) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    state.drain_events();
-    assert!(pred(state), "timed out waiting for condition: {label}");
-}
-
-fn wait_for_events(state: &mut AppState, expected_min: usize) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut seen = 0;
-    while seen < expected_min && std::time::Instant::now() < deadline {
-        seen += state.drain_events();
-        if seen < expected_min {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    assert!(
-        seen >= expected_min,
-        "expected >= {expected_min} events, got {seen}"
-    );
-}
 
 async fn spawn_roleplay_server() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -100,18 +73,30 @@ fn wordbook_graded_reader_listening_and_library_flows() {
     ]);
     state.set_tts_engine(TtsEngine::with_speech(Speech::fake(&fake)));
 
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     // 1. Wordbook: switch wordbook, mark known, add word to review (deduplicated).
     state.select_wordbook("a1-survival".to_owned());
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "wordbook batch loaded for a1-survival", |s| {
+        !s.active_wordbook_batch.is_empty() && s.active_wordbook_progress.is_some()
+    });
     let batch = state.active_wordbook_batch.clone();
     assert!(!batch.is_empty());
 
     let w0 = batch[0].lemma.clone();
     state.mark_word_familiarity(w0.clone(), Some(w0.clone()), WordFamiliarity::Known, false);
-    wait_for_events(&mut state, 2); // WordStateUpdated + WordbookBatchLoaded
+    common::wait_until(&mut state, "w0 marked Known in memory and sqlite", |s| {
+        s.word_states
+            .get(&w0)
+            .is_some_and(|ws| ws.state == WordFamiliarity::Known)
+            && s.storage
+                .lock()
+                .unwrap()
+                .get_word_state(&w0)
+                .ok()
+                .flatten()
+                .is_some_and(|ws| ws.state == WordFamiliarity::Known)
+    });
     assert_eq!(state.word_states[&w0].state, WordFamiliarity::Known);
 
     let w1 = batch[1].clone();
@@ -122,7 +107,7 @@ fn wordbook_graded_reader_listening_and_library_flows() {
         Some("wordbook".to_owned()),
     );
     let w1_lemma = w1.lemma.clone();
-    wait_until(&mut state, "first word card inserted", |st| {
+    common::wait_until(&mut state, "first word card inserted", |st| {
         st.storage
             .lock()
             .unwrap()
@@ -131,13 +116,44 @@ fn wordbook_graded_reader_listening_and_library_flows() {
             .iter()
             .any(|c| c.card_type == CardType::Word && c.front == w1_lemma)
     });
+    // The second call must run its background task to completion (detected via the
+    // SQLite lookup_count bump, since add_word_to_review holds the storage lock across
+    // set_word_familiarity + ensure_word_card) before asserting deduplication.
+    let w1_lookup_before = state
+        .storage
+        .lock()
+        .unwrap()
+        .get_word_state(&w1_lemma)
+        .unwrap()
+        .map(|ws| ws.lookup_count)
+        .unwrap_or(0);
     state.add_word_to_review(
         w1.lemma.clone(),
         w1.zh_meaning.clone(),
         w1.example_en.clone(),
         Some("wordbook".to_owned()),
     );
-    wait_for_events(&mut state, 2);
+    common::wait_until(
+        &mut state,
+        "second add_word_to_review finished without duplicate card",
+        |s| {
+            let st = s.storage.lock().unwrap();
+            let lookup_now = st
+                .get_word_state(&w1_lemma)
+                .ok()
+                .flatten()
+                .map(|ws| ws.lookup_count)
+                .unwrap_or(0);
+            lookup_now > w1_lookup_before
+                && st
+                    .list_cards()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|c| c.card_type == CardType::Word && c.front == w1_lemma)
+                    .count()
+                    == 1
+        },
+    );
     let matching_cards = state
         .storage
         .lock()
@@ -157,7 +173,7 @@ fn wordbook_graded_reader_listening_and_library_flows() {
         0,
         1,
     );
-    wait_until(&mut state, "lookup popover ready", |st| {
+    common::wait_until(&mut state, "lookup popover ready", |st| {
         st.reader_lookup_popover
             .as_ref()
             .and_then(|p| p.entry.as_ref())
@@ -172,7 +188,7 @@ fn wordbook_graded_reader_listening_and_library_flows() {
         WordFamiliarity::Learning,
         true,
     );
-    wait_until(&mut state, "study marked Learning", |st| {
+    common::wait_until(&mut state, "study marked Learning", |st| {
         st.word_states
             .get("study")
             .map(|s| s.state == WordFamiliarity::Learning)
@@ -186,7 +202,7 @@ fn wordbook_graded_reader_listening_and_library_flows() {
 
     // Marking base lemma updates inflected reading highlights without clicking the inflected token.
     state.mark_word_familiarity("near".to_owned(), None, WordFamiliarity::Known, true);
-    wait_until(&mut state, "near marked Known", |st| {
+    common::wait_until(&mut state, "near marked Known", |st| {
         st.word_states
             .get("near")
             .map(|s| s.state == WordFamiliarity::Known)
@@ -199,7 +215,7 @@ fn wordbook_graded_reader_listening_and_library_flows() {
 
     // Guard against prefix/substring false positives ("for" must not color "forest").
     state.mark_word_familiarity("for".to_owned(), None, WordFamiliarity::Known, true);
-    wait_until(&mut state, "for marked Known", |st| {
+    common::wait_until(&mut state, "for marked Known", |st| {
         st.word_states
             .get("for")
             .map(|s| s.state == WordFamiliarity::Known)
@@ -235,7 +251,7 @@ fn wordbook_graded_reader_listening_and_library_flows() {
         .filter(|c| c.card_type == CardType::Listening)
         .count();
     state.submit_graded_listening_attempt(&unit, 0, "wrong sentence".to_owned());
-    wait_until(&mut state, "listening dictation card created", |st| {
+    common::wait_until(&mut state, "listening dictation card created", |st| {
         st.storage
             .lock()
             .unwrap()
@@ -259,7 +275,7 @@ fn wordbook_graded_reader_listening_and_library_flows() {
 
     // Confirm graded listening dictation failure auto-captured a listening mistake,
     // then resolve it so the library resolution test below isolates m1 and m2.
-    wait_until(&mut state, "auto-captured listening mistake", |st| {
+    common::wait_until(&mut state, "auto-captured listening mistake", |st| {
         st.mistakes
             .iter()
             .any(|m| !m.resolved && m.source == Some(MistakeSource::Listening))
@@ -314,7 +330,7 @@ fn wordbook_graded_reader_listening_and_library_flows() {
         st.insert_mistake(&m2).unwrap();
     }
     state.refresh_all();
-    wait_until(&mut state, "m1 and m2 loaded into state", |st| {
+    common::wait_until(&mut state, "m1 and m2 loaded into state", |st| {
         st.mistakes.iter().any(|m| m.id == m1.id && !m.resolved)
             && st.mistakes.iter().any(|m| m.id == m2.id && !m.resolved)
             && st.mistakes.iter().filter(|m| !m.resolved).count() == 2
@@ -322,7 +338,7 @@ fn wordbook_graded_reader_listening_and_library_flows() {
 
     state.open_library(LibraryTab::Mistakes);
     state.resolve_mistake(m1.id);
-    wait_until(&mut state, "mistake m1 resolved", |st| {
+    common::wait_until(&mut state, "mistake m1 resolved", |st| {
         st.mistakes.iter().any(|m| m.id == m1.id && m.resolved)
             && st.mistakes.iter().any(|m| m.id == m2.id && !m.resolved)
             && st.mistakes.iter().filter(|m| !m.resolved).count() == 1
@@ -330,7 +346,7 @@ fn wordbook_graded_reader_listening_and_library_flows() {
     assert_eq!(state.mistakes.iter().filter(|m| !m.resolved).count(), 1);
 
     state.launch_mistake_review_queue();
-    wait_until(&mut state, "mistake review queue ready", |st| {
+    common::wait_until(&mut state, "mistake review queue ready", |st| {
         st.route == NavRoute::ReviewQueue && !st.review_queue.is_empty()
     });
     assert_eq!(state.route, NavRoute::ReviewQueue);
@@ -348,12 +364,18 @@ fn roleplay_supports_mocked_ai_multiturn_and_offline_no_key_mode() {
         Rc::new(antd_rune::NoopHost),
     );
     off_state.speaking_seed_attempted = true;
-    off_state.refresh_all();
-    wait_for_events(&mut off_state, 1);
+    common::refresh_and_wait(&mut off_state);
 
     let sc_id = off_state.roleplay_scenarios[0].id.clone();
     off_state.start_roleplay_scenario(sc_id.clone());
-    wait_for_events(&mut off_state, 1);
+    let off_session_id = off_state.roleplay.session.as_ref().unwrap().id;
+    common::wait_until(&mut off_state, "offline roleplay session started", |s| {
+        s.roleplay
+            .session
+            .as_ref()
+            .is_some_and(|sess| sess.id == off_session_id)
+            && s.dialogue_sessions.iter().any(|d| d.id == off_session_id)
+    });
     off_state.send_roleplay_turn("Hello!".to_owned());
     assert!(matches!(
         off_state.roleplay.reply_status,
@@ -375,13 +397,26 @@ fn roleplay_supports_mocked_ai_multiturn_and_offline_no_key_mode() {
         Rc::new(antd_rune::NoopHost),
     );
     ai_state.speaking_seed_attempted = true;
-    ai_state.refresh_all();
-    wait_for_events(&mut ai_state, 1);
+    common::refresh_and_wait(&mut ai_state);
 
     ai_state.start_roleplay_scenario(sc_id);
-    wait_for_events(&mut ai_state, 1);
+    let ai_session_id = ai_state.roleplay.session.as_ref().unwrap().id;
+    common::wait_until(&mut ai_state, "mock roleplay session started", |s| {
+        s.roleplay
+            .session
+            .as_ref()
+            .is_some_and(|sess| sess.id == ai_session_id)
+            && s.dialogue_sessions.iter().any(|d| d.id == ai_session_id)
+            && s.roleplay.turns.len() == 1
+    });
     ai_state.send_roleplay_turn("I want latte".to_owned());
-    wait_for_events(&mut ai_state, 1); // RoleplayReplyReady
+    common::wait_until(&mut ai_state, "roleplay AI reply ready with 3 turns", |s| {
+        s.roleplay.turns.len() == 3
+            && matches!(
+                s.roleplay.reply_status,
+                english_app::events::AsyncStatus::Ready(_)
+            )
+    });
     assert_eq!(ai_state.roleplay.turns.len(), 3); // starter + user + assistant
 
     let reply = match &ai_state.roleplay.reply_status {
@@ -390,7 +425,11 @@ fn roleplay_supports_mocked_ai_multiturn_and_offline_no_key_mode() {
     };
     assert_eq!(reply.issues.len(), 1);
     ai_state.save_roleplay_issue_to_mistake(reply.issues[0].clone(), true);
-    wait_for_events(&mut ai_state, 2); // MistakesSaved + SnapshotLoaded
+    common::wait_until(
+        &mut ai_state,
+        "roleplay mistake saved and speaking card created",
+        |s| s.mistakes.len() == 1 && s.cards.iter().any(|c| c.card_type == CardType::Speaking),
+    );
 
     assert_eq!(ai_state.mistakes.len(), 1);
     assert!(
@@ -415,8 +454,7 @@ fn graded_listening_choice_shuffle_cloze_dual_match_tts_fallback_and_auto_meanin
     ]);
     state.set_tts_engine(TtsEngine::with_speech(Speech::fake(&fake)));
 
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     let unit = state.curriculum_units[0].clone();
 
@@ -547,7 +585,7 @@ fn graded_listening_choice_shuffle_cloze_dual_match_tts_fallback_and_auto_meanin
         None,
         Some("library".to_owned()),
     );
-    wait_until(&mut state, "algorithm card created", |st| {
+    common::wait_until(&mut state, "algorithm card created", |st| {
         st.storage
             .lock()
             .unwrap()
@@ -578,11 +616,15 @@ fn wordbook_quiz_first_choice_spelling_browse_and_shortcuts() {
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
     state.speaking_seed_attempted = true;
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     state.select_wordbook("a1-survival".to_owned());
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "wordbook batch and progress loaded", |s| {
+        s.active_wordbook_progress
+            .as_ref()
+            .is_some_and(|p| p.total >= 500)
+            && !s.active_wordbook_batch.is_empty()
+    });
     assert!(state.active_wordbook_progress.as_ref().unwrap().total >= 500);
     assert_eq!(state.wordbook_study.mode, WordbookQuizMode::Choice);
     assert!(!state.wordbook_study.revealed);
@@ -641,8 +683,7 @@ fn reader_popover_detects_phrase_collocations_and_guided_speaking_switches_promp
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
     state.speaking_seed_attempted = true;
-    state.refresh_all();
-    wait_for_events(&mut state, 1);
+    common::refresh_and_wait(&mut state);
 
     // 1. Reader popover detects unit & built-in collocation "pay by card".
     let cafe = state
