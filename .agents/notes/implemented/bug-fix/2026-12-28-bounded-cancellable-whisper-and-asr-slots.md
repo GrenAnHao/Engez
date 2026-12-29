@@ -10,7 +10,7 @@ Status: implemented
 
 ## Decision
 
-1. **独立本地转写超时配置与结构化取消错误**：`AiConfig`（`crates/ai/src/config.rs`）新增 `whisper_timeout_secs: u64`（`DEFAULT_WHISPER_TIMEOUT_SECS = 180`，最小 `1` 秒），支持 `config.toml` `[ai].whisper_timeout_secs` 与环境变量 `ENGLISH_STUDIO_WHISPER_TIMEOUT_SECS`；`save_to_file` 写入该键并保留 `[audio]` 等无关节，且 `ecdict_manager.rs` 保存 AI 设置时从 `settings_draft.whisper_timeout_secs_edit` 读取（输入无效时回退当前 `ai_config.whisper_timeout_secs`），设置页提供「本地转写超时秒数」输入框。`AiError` 新增 `Cancelled`，`is_retryable()` 恒为 `false`。
+1. **独立本地转写超时配置与结构化取消错误**：`AiConfig`（`crates/ai/src/config.rs`）新增 `whisper_timeout_secs: u64`（`DEFAULT_WHISPER_TIMEOUT_SECS = 180`，最小 `1` 秒），支持 `config.toml` `[ai].whisper_timeout_secs` 与环境变量 `ENGLISH_STUDIO_WHISPER_TIMEOUT_SECS`；`save_to_file` 与设置页使用的 `save_ai_settings_to_file` 均写入该键并保留 `[audio]` 等无关节（统一经 `update_config_toml` 加锁原子更新，见 [配置原子并发更新笔记](2026-12-29-config-toml-atomic-update-and-credential-protection.md)），且 `ecdict_manager.rs` 保存 AI 设置时从 `settings_draft.whisper_timeout_secs_edit` 读取（输入无效时回退当前 `ai_config.whisper_timeout_secs`），设置页提供「本地转写超时秒数」输入框。`AiError` 新增 `Cancelled`，`is_retryable()` 恒为 `false`。
 2. **`tokio::process` 托管子进程 + 并发管道排空 + 显式 kill 与收割**：`AiClient::transcribe_with_cancel(&self, audio_path: &Path, cancel: Option<Arc<AtomicBool>>) -> Result<String>`（`transcribe(audio_path)` 委托传 `None`）在 `crates/ai/src/client.rs` 实现：
    - 入口先查取消标志，再校验音频文件存在（不存在仍返回 `Io` 错误）。
    - 本地分支设置 `.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true)`，把 `child.stdout`/`child.stderr` take 到两个 `tokio::spawn` 读取任务并发 `read_to_end`（避免 stderr 超管道容量写满阻塞子进程）。主循环 `tokio::select!` 监听 `child.wait()` 与 50ms ticker（检查 `AtomicBool` 取消与 `Instant` deadline）。

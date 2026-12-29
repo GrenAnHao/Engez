@@ -12,7 +12,7 @@ pub use config::{
     AiConfig, AiConfigSources, ConfigValueSource, DEFAULT_BASE_URL, DEFAULT_CHAT_PATH,
     DEFAULT_MODEL, DEFAULT_TIMEOUT_SECS, DEFAULT_WHISPER_MODEL, DEFAULT_WHISPER_TIMEOUT_SECS,
     PROVIDER_PRESETS, ProviderPreset, patch_whisper_paths_in_config,
-    provider_supports_remote_audio, resolve_api_root, resolve_chat_url,
+    provider_supports_remote_audio, resolve_api_root, resolve_chat_url, update_config_toml,
 };
 pub use download::{DownloadOutcome, DownloadRequest, download_to_file_with_progress};
 pub use error::{AiError, Result};

@@ -303,46 +303,39 @@ pub fn load_input_device_id(config_path: &Path) -> Option<String> {
 /// Persists (or clears) `[audio].input_device_id` in `config.toml` while preserving `[ai]`
 /// and all unrelated TOML sections.
 pub fn save_input_device_id(config_path: &Path, device_id: Option<&str>) -> io::Result<()> {
-    if let Some(parent) = config_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut root: toml::map::Map<String, toml::Value> = std::fs::read_to_string(config_path)
-        .ok()
-        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
-        .and_then(|val| match val {
-            toml::Value::Table(tbl) => Some(tbl),
-            _ => None,
-        })
-        .unwrap_or_default();
+    english_ai::update_config_toml(config_path, |root| {
+        let trimmed = device_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut audio = root
+            .remove("audio")
+            .and_then(|v| match v {
+                toml::Value::Table(tbl) => Some(tbl),
+                _ => None,
+            })
+            .unwrap_or_default();
 
-    let trimmed = device_id.map(str::trim).filter(|s| !s.is_empty());
-    let mut audio = root
-        .remove("audio")
-        .and_then(|v| match v {
-            toml::Value::Table(tbl) => Some(tbl),
-            _ => None,
-        })
-        .unwrap_or_default();
-
-    match trimmed {
-        Some(id) => {
-            audio.insert(
-                "input_device_id".to_owned(),
-                toml::Value::String(id.to_owned()),
-            );
-            root.insert("audio".to_owned(), toml::Value::Table(audio));
-        }
-        None => {
-            audio.remove("input_device_id");
-            if !audio.is_empty() {
+        match trimmed {
+            Some(id) => {
+                audio.insert(
+                    "input_device_id".to_owned(),
+                    toml::Value::String(id.to_owned()),
+                );
                 root.insert("audio".to_owned(), toml::Value::Table(audio));
             }
+            None => {
+                audio.remove("input_device_id");
+                if !audio.is_empty() {
+                    root.insert("audio".to_owned(), toml::Value::Table(audio));
+                }
+            }
         }
-    }
-
-    let rendered = toml::to_string_pretty(&toml::Value::Table(root))
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    std::fs::write(config_path, rendered)
+        Ok(())
+    })
+    .map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("解析失败") {
+            io::Error::new(io::ErrorKind::InvalidData, msg)
+        } else {
+            io::Error::other(msg)
+        }
+    })
 }

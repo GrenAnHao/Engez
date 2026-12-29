@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -256,7 +257,7 @@ struct AiFileSection {
 
 /// External AI/ASR configuration loaded from environment variables or a local TOML file.
 /// Credentials are never persisted to SQLite.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AiConfig {
     pub base_url: String,
     pub chat_path: String,
@@ -267,6 +268,27 @@ pub struct AiConfig {
     pub whisper_cpp_model: Option<PathBuf>,
     pub timeout_secs: u64,
     pub whisper_timeout_secs: u64,
+}
+
+impl std::fmt::Debug for AiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let api_key = if self.api_key.is_empty() {
+            ""
+        } else {
+            "***REDACTED***"
+        };
+        f.debug_struct("AiConfig")
+            .field("base_url", &self.base_url)
+            .field("chat_path", &self.chat_path)
+            .field("api_key", &api_key)
+            .field("model", &self.model)
+            .field("whisper_model", &self.whisper_model)
+            .field("whisper_cpp_bin", &self.whisper_cpp_bin)
+            .field("whisper_cpp_model", &self.whisper_cpp_model)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("whisper_timeout_secs", &self.whisper_timeout_secs)
+            .finish()
+    }
 }
 
 impl Default for AiConfig {
@@ -393,97 +415,100 @@ impl AiConfig {
         (cfg, sources)
     }
 
-    /// Updates only the `[ai]` section in `config_path`, preserving any unrelated TOML sections.
+    /// Writes the full `[ai]` section (including `api_key` and whisper.cpp paths) to `config_path`
+    /// via the locked atomic updater, preserving any unrelated TOML sections.
+    ///
+    /// UI screens saving chat/AI settings should prefer [`Self::save_ai_settings_to_file`] with
+    /// `write_api_key = false` (when the key came from env or is not being edited) and
+    /// `write_whisper_paths = false` so they do not persist env secrets or clobber ASR-owned paths.
     pub fn save_to_file(&self, config_path: &Path) -> Result<()> {
-        if let Some(parent) = config_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| AiError::Io(format!("failed to create config dir: {e}")))?;
-        }
+        self.save_ai_settings_to_file(config_path, true, true)
+    }
 
-        let mut root: toml::map::Map<String, Value> = if config_path.is_file() {
-            let raw = std::fs::read_to_string(config_path)
-                .map_err(|e| AiError::Io(format!("failed to read config: {e}")))?;
-            toml::from_str::<Value>(&raw)
-                .ok()
-                .and_then(|v| v.as_table().cloned())
-                .unwrap_or_default()
-        } else {
-            toml::map::Map::new()
-        };
+    /// Selectively updates `[ai]` settings in `config_path` under the shared config lock and
+    /// atomically replaces the file, preserving all other sections and unselected keys.
+    ///
+    /// `write_api_key = false` leaves `api_key` completely untouched; `write_whisper_paths = false`
+    /// leaves `whisper_cpp_bin` and `whisper_cpp_model` completely untouched.
+    pub fn save_ai_settings_to_file(
+        &self,
+        config_path: &std::path::Path,
+        write_api_key: bool,
+        write_whisper_paths: bool,
+    ) -> crate::Result<()> {
+        update_config_toml(config_path, |root| {
+            let mut ai = root
+                .get("ai")
+                .and_then(Value::as_table)
+                .cloned()
+                .unwrap_or_default();
 
-        let mut ai = root
-            .get("ai")
-            .and_then(Value::as_table)
-            .cloned()
-            .unwrap_or_default();
+            let base_url = self.base_url.trim().trim_end_matches('/');
+            if base_url.is_empty() {
+                ai.remove("base_url");
+            } else {
+                ai.insert("base_url".to_owned(), Value::String(base_url.to_owned()));
+            }
+            let chat_path = self.chat_path.trim();
+            if chat_path.is_empty() {
+                ai.remove("chat_path");
+            } else {
+                ai.insert("chat_path".to_owned(), Value::String(chat_path.to_owned()));
+            }
+            if write_api_key {
+                let key = self.api_key.trim();
+                if key.is_empty() {
+                    ai.remove("api_key");
+                } else {
+                    ai.insert("api_key".to_owned(), Value::String(key.to_owned()));
+                }
+            }
+            let model = self.model.trim();
+            if model.is_empty() {
+                ai.remove("model");
+            } else {
+                ai.insert("model".to_owned(), Value::String(model.to_owned()));
+            }
+            ai.insert(
+                "whisper_model".to_owned(),
+                Value::String(self.whisper_model.trim().to_owned()),
+            );
+            if write_whisper_paths {
+                match &self.whisper_cpp_bin {
+                    Some(p) if !p.as_os_str().is_empty() => {
+                        ai.insert(
+                            "whisper_cpp_bin".to_owned(),
+                            Value::String(p.to_string_lossy().into_owned()),
+                        );
+                    }
+                    _ => {
+                        ai.remove("whisper_cpp_bin");
+                    }
+                }
+                match &self.whisper_cpp_model {
+                    Some(p) if !p.as_os_str().is_empty() => {
+                        ai.insert(
+                            "whisper_cpp_model".to_owned(),
+                            Value::String(p.to_string_lossy().into_owned()),
+                        );
+                    }
+                    _ => {
+                        ai.remove("whisper_cpp_model");
+                    }
+                }
+            }
+            ai.insert(
+                "timeout_secs".to_owned(),
+                Value::Integer(self.timeout_secs.max(1) as i64),
+            );
+            ai.insert(
+                "whisper_timeout_secs".to_owned(),
+                Value::Integer(self.whisper_timeout_secs.max(1) as i64),
+            );
 
-        let base_url = self.base_url.trim().trim_end_matches('/');
-        if base_url.is_empty() {
-            ai.remove("base_url");
-        } else {
-            ai.insert("base_url".to_owned(), Value::String(base_url.to_owned()));
-        }
-        let chat_path = self.chat_path.trim();
-        if chat_path.is_empty() {
-            ai.remove("chat_path");
-        } else {
-            ai.insert("chat_path".to_owned(), Value::String(chat_path.to_owned()));
-        }
-        let key = self.api_key.trim();
-        if key.is_empty() {
-            ai.remove("api_key");
-        } else {
-            ai.insert("api_key".to_owned(), Value::String(key.to_owned()));
-        }
-        let model = self.model.trim();
-        if model.is_empty() {
-            ai.remove("model");
-        } else {
-            ai.insert("model".to_owned(), Value::String(model.to_owned()));
-        }
-        ai.insert(
-            "whisper_model".to_owned(),
-            Value::String(self.whisper_model.trim().to_owned()),
-        );
-        match &self.whisper_cpp_bin {
-            Some(p) if !p.as_os_str().is_empty() => {
-                ai.insert(
-                    "whisper_cpp_bin".to_owned(),
-                    Value::String(p.to_string_lossy().into_owned()),
-                );
-            }
-            _ => {
-                ai.remove("whisper_cpp_bin");
-            }
-        }
-        match &self.whisper_cpp_model {
-            Some(p) if !p.as_os_str().is_empty() => {
-                ai.insert(
-                    "whisper_cpp_model".to_owned(),
-                    Value::String(p.to_string_lossy().into_owned()),
-                );
-            }
-            _ => {
-                ai.remove("whisper_cpp_model");
-            }
-        }
-        ai.insert(
-            "timeout_secs".to_owned(),
-            Value::Integer(self.timeout_secs.max(1) as i64),
-        );
-        ai.insert(
-            "whisper_timeout_secs".to_owned(),
-            Value::Integer(self.whisper_timeout_secs.max(1) as i64),
-        );
-
-        root.insert("ai".to_owned(), Value::Table(ai));
-        let rendered = toml::to_string_pretty(&Value::Table(root))
-            .map_err(|e| AiError::Io(format!("failed to serialize config: {e}")))?;
-        std::fs::write(config_path, rendered)
-            .map_err(|e| AiError::Io(format!("failed to write config: {e}")))?;
-        Ok(())
+            root.insert("ai".to_owned(), Value::Table(ai));
+            Ok(())
+        })
     }
 }
 
@@ -552,75 +577,223 @@ fn env_non_empty(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Patches ONLY `whisper_cpp_bin` and `whisper_cpp_model` in `[ai]` of `config.toml`, preserving
-/// every other key/section verbatim (`api_key`, `base_url`, `custom` keys, `[audio]`, etc.).
-/// Atomic replacement via sibling temp file and `.prev` backup rename (Windows-safe).
-pub fn patch_whisper_paths_in_config(config_path: &Path, bin: &Path, model: &Path) -> Result<()> {
-    let mut root: toml::map::Map<String, Value> = if config_path.is_file() {
-        let raw = std::fs::read_to_string(config_path)
-            .map_err(|e| AiError::Io(format!("failed to read config: {e}")))?;
-        toml::from_str::<Value>(&raw)
-            .ok()
-            .and_then(|v| v.as_table().cloned())
-            .unwrap_or_default()
-    } else {
-        toml::map::Map::new()
-    };
+/// Shared process-wide mutex guarding every `config.toml` read-modify-write transaction.
+static CONFIG_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+/// Runs one-time cleanup of stale `.config-prev-*` / `.config-tmp-*` files per process.
+static CLEANUP_ONCE: std::sync::Once = std::sync::Once::new();
+/// Monotonic counter so concurrent temp names never collide within the same nanosecond.
+static CONFIG_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    let mut ai = root
-        .get("ai")
-        .and_then(Value::as_table)
-        .cloned()
-        .unwrap_or_default();
-    ai.insert(
-        "whisper_cpp_bin".to_owned(),
-        Value::String(bin.to_string_lossy().into_owned()),
-    );
-    ai.insert(
-        "whisper_cpp_model".to_owned(),
-        Value::String(model.to_string_lossy().into_owned()),
-    );
-    root.insert("ai".to_owned(), Value::Table(ai));
+/// Applies `update` to the TOML table at `config_path` under a process-wide shared lock and
+/// atomically replaces the file with 0600 permissions on Unix.
+///
+/// - Missing or whitespace-only files start from an empty table; parent directories are created.
+/// - Malformed TOML (or a non-table root) returns `AiError::Io` and never touches the original file.
+/// - If `update` returns `Err` (or panics before writing), nothing is written to disk.
+/// - Unrelated sections/keys are preserved by callers mutating only their target keys in `root`.
+pub fn update_config_toml<F>(config_path: &std::path::Path, update: F) -> crate::Result<()>
+where
+    F: FnOnce(&mut toml::map::Map<String, toml::Value>) -> crate::Result<()>,
+{
+    let lock = CONFIG_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let rendered = toml::to_string_pretty(&Value::Table(root))
-        .map_err(|e| AiError::Io(format!("failed to serialize config: {e}")))?;
     let parent = config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .map_err(|e| AiError::Io(format!("failed to create config dir: {e}")))?;
 
-    let stamp = std::time::SystemTime::now()
+    CLEANUP_ONCE.call_once(|| cleanup_stale_config_temps(parent));
+
+    let mut root: toml::map::Map<String, Value> = if config_path.is_file() {
+        let raw = std::fs::read_to_string(config_path)
+            .map_err(|e| AiError::Io(format!("failed to read config: {e}")))?;
+        if raw.trim().is_empty() {
+            toml::map::Map::new()
+        } else {
+            match toml::from_str::<Value>(&raw) {
+                Ok(Value::Table(tbl)) => tbl,
+                Ok(_) => {
+                    return Err(AiError::Io(
+                        "config.toml 解析失败，拒绝覆盖原文件：根节点不是 TOML table".to_owned(),
+                    ));
+                }
+                Err(e) => {
+                    return Err(AiError::Io(format!(
+                        "config.toml 解析失败，拒绝覆盖原文件：{e}"
+                    )));
+                }
+            }
+        }
+    } else {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| AiError::Io(format!("failed to create config dir: {e}")))?;
+        toml::map::Map::new()
+    };
+
+    update(&mut root)?;
+
+    let rendered = toml::to_string_pretty(&Value::Table(root))
+        .map_err(|e| AiError::Io(format!("failed to serialize config: {e}")))?;
+
+    write_config_atomically(config_path, parent, &rendered)
+}
+
+fn unique_config_sibling(parent: &Path, prefix: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let counter = CONFIG_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pid = std::process::id();
-    let tmp = config_path.with_file_name(format!(".config-tmp-{pid}-{stamp}.toml"));
-    let prev = config_path.with_file_name(format!(".config-prev-{pid}-{stamp}.toml"));
+    parent.join(format!(".{prefix}-{pid}-{nanos}-{counter}.toml"))
+}
 
-    if let Err(e) = std::fs::write(&tmp, rendered.as_bytes()) {
+/// Removes only hidden `.config-prev-*.toml` / `.config-tmp-*.toml` files older than 24 hours.
+/// Recent temp files (possibly in use by another process instance) and normal dotless files
+/// are never touched. All IO errors are intentionally ignored.
+fn cleanup_stale_config_temps(dir: &Path) {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !(name_str.starts_with(".config-prev-") || name_str.starts_with(".config-tmp-"))
+            || !name_str.ends_with(".toml")
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age > MAX_AGE);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn write_config_atomically(config_path: &Path, parent: &Path, rendered: &str) -> Result<()> {
+    std::fs::create_dir_all(parent)
+        .map_err(|e| AiError::Io(format!("failed to create config dir: {e}")))?;
+
+    let tmp = unique_config_sibling(parent, "config-tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| AiError::Io(format!("failed to create temp config: {e}")))?;
+
+    if let Err(e) = file
+        .write_all(rendered.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
         let _ = std::fs::remove_file(&tmp);
         return Err(AiError::Io(format!("failed to write temp config: {e}")));
     }
+    drop(file);
 
-    let had_old = config_path.exists();
-    if had_old && let Err(e) = std::fs::rename(config_path, &prev) {
+    #[cfg(unix)]
+    if let Err(e) =
+        std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+    {
         let _ = std::fs::remove_file(&tmp);
-        return Err(AiError::Io(format!("failed to backup config.toml: {e}")));
+        return Err(AiError::Io(format!(
+            "failed to set config permissions: {e}"
+        )));
     }
 
-    if let Err(e) = std::fs::rename(&tmp, config_path) {
-        if had_old {
-            let _ = std::fs::rename(&prev, config_path);
-        }
-        let _ = std::fs::remove_file(&tmp);
+    replace_config_file(&tmp, config_path, parent)
+}
+
+#[cfg(unix)]
+fn replace_config_file(tmp: &Path, config_path: &Path, parent: &Path) -> Result<()> {
+    // POSIX rename atomically replaces an existing destination without a missing-file window.
+    if let Err(e) = std::fs::rename(tmp, config_path) {
+        let _ = std::fs::remove_file(tmp);
         return Err(AiError::Io(format!("failed to replace config.toml: {e}")));
     }
-    if had_old {
+    let _ = std::fs::File::open(parent).and_then(|f| f.sync_all());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_config_file(tmp: &Path, config_path: &Path, parent: &Path) -> Result<()> {
+    if let Err(first_err) = std::fs::rename(tmp, config_path) {
+        if !config_path.exists() {
+            let _ = std::fs::remove_file(tmp);
+            return Err(AiError::Io(format!(
+                "failed to replace config.toml: {first_err}"
+            )));
+        }
+
+        // Fallback for filesystems where rename refuses to overwrite an existing file.
+        let prev = unique_config_sibling(parent, "config-prev");
+        if let Err(e) = std::fs::rename(config_path, &prev) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(AiError::Io(format!("failed to backup config.toml: {e}")));
+        }
+
+        if let Err(e) = std::fs::rename(tmp, config_path) {
+            // Never delete the sole copy of the previous config: restore it best-effort.
+            let _ = std::fs::rename(&prev, config_path);
+            let _ = std::fs::remove_file(tmp);
+            return Err(AiError::Io(format!("failed to replace config.toml: {e}")));
+        }
         let _ = std::fs::remove_file(&prev);
     }
     Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn replace_config_file(tmp: &Path, config_path: &Path, _parent: &Path) -> Result<()> {
+    if let Err(e) = std::fs::rename(tmp, config_path) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(AiError::Io(format!("failed to replace config.toml: {e}")));
+    }
+    Ok(())
+}
+
+/// Patches ONLY `whisper_cpp_bin` and `whisper_cpp_model` in `[ai]` of `config.toml`, preserving
+/// every other key/section verbatim (`api_key`, `base_url`, `custom` keys, `[audio]`, etc.).
+/// Uses the shared locked atomic updater (Unix direct atomic rename + 0600, Windows-safe fallback).
+pub fn patch_whisper_paths_in_config(config_path: &Path, bin: &Path, model: &Path) -> Result<()> {
+    update_config_toml(config_path, |root| {
+        let mut ai = root
+            .get("ai")
+            .and_then(Value::as_table)
+            .cloned()
+            .unwrap_or_default();
+        ai.insert(
+            "whisper_cpp_bin".to_owned(),
+            Value::String(bin.to_string_lossy().into_owned()),
+        );
+        ai.insert(
+            "whisper_cpp_model".to_owned(),
+            Value::String(model.to_string_lossy().into_owned()),
+        );
+        root.insert("ai".to_owned(), Value::Table(ai));
+        Ok(())
+    })
 }
 
 #[cfg(test)]
