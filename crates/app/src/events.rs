@@ -123,10 +123,17 @@ pub enum AppEvent {
         word: String,
         context: String,
         result: WordExplanation,
+        request_seq: u64,
     },
     AiSentenceSplit {
         sentence: String,
         result: SentenceAnalysis,
+        request_seq: u64,
+    },
+    AiDraftRequestFailed {
+        request_seq: u64,
+        message: String,
+        retryable: bool,
     },
     ItemSaved {
         item: Item,
@@ -189,6 +196,7 @@ pub enum AppEvent {
         wordbook_id: String,
         progress: WordbookProgress,
         batch: Vec<LexiconEntry>,
+        request_seq: u64,
     },
     WordStateUpdated(UserWordState),
     WordStateWriteFailed {
@@ -214,21 +222,29 @@ pub enum AppEvent {
         tok_idx: usize,
         entry: Option<LexiconEntry>,
         state: Option<UserWordState>,
+        request_seq: u64,
     },
     UnitProgressSaved(UnitProgress),
     CustomUnitGenerated(CurriculumUnit),
     RoleplaySessionStarted {
         session: DialogueSession,
         turns: Vec<DialogueTurn>,
+        request_seq: u64,
     },
     RoleplayReplyReady {
         session_id: Uuid,
         user_turn: DialogueTurn,
         assistant_turn: DialogueTurn,
         reply: RoleplayReply,
+        request_seq: u64,
     },
     RoleplayTranscribed {
         transcript: String,
+        seq: u64,
+    },
+    RoleplayIssueSaveFailed {
+        key: String,
+        message: String,
     },
     EcdictDownloadProgress {
         downloaded_bytes: u64,
@@ -250,6 +266,7 @@ pub enum AppEvent {
         path: PathBuf,
         text: String,
         line_idx: Option<usize>,
+        play_gen: u64,
     },
     TtsFallbackLocal {
         text: String,

@@ -472,7 +472,8 @@ impl Storage {
                 state = excluded.state,
                 seen_count = excluded.seen_count,
                 lookup_count = excluded.lookup_count,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at
+             WHERE user_word_states.updated_at <= excluded.updated_at",
             params![
                 lemma,
                 state.surface_sample,
@@ -497,6 +498,12 @@ impl Storage {
         self.with_transaction(|st| {
             let key = lemma.trim().to_ascii_lowercase();
             let existing = st.get_word_state(&key)?;
+            let effective_now_ms = now_ms.max(
+                existing
+                    .as_ref()
+                    .map(|p| p.updated_at.saturating_add(1))
+                    .unwrap_or(now_ms),
+            );
             let next = match existing {
                 Some(prev) => UserWordState {
                     lemma: key,
@@ -504,7 +511,7 @@ impl Storage {
                     state: familiarity,
                     seen_count: prev.seen_count + i32::from(inc_seen),
                     lookup_count: prev.lookup_count + i32::from(inc_lookup),
-                    updated_at: now_ms,
+                    updated_at: effective_now_ms,
                 },
                 None => UserWordState {
                     lemma: key,
@@ -512,7 +519,7 @@ impl Storage {
                     state: familiarity,
                     seen_count: i32::from(inc_seen),
                     lookup_count: i32::from(inc_lookup),
-                    updated_at: now_ms,
+                    updated_at: effective_now_ms,
                 },
             };
             st.upsert_word_state(&next)?;

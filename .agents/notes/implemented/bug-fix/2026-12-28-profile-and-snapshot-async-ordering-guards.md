@@ -34,7 +34,7 @@ Status: implemented
 ## Consequences
 
 - **收益**：画像快速连改后再也不会被旧完成事件或旧快照回滚内存字段（模型/音色/语速/保持率等保持一致，下一次 `speak_english` 必定使用最新模型与音色）；后台多路刷新并发完成时状态永远收敛到最新发起的刷新结果，旧快照不覆盖新列表；任何快照或删除时序交叉后 `review_queue` 与 `current_review` 都不含已删除卡片；保持既有 keyed toast 不叠加与刷新完成计数兼容。
-- **代价与已知上限**：增加 6 个轻量 `u64` 计数字段与每载荷一个 `u64` 字段（内存与运行开销可忽略）；`SnapshotLoaded` 收到过期快照时仍递增 `snapshot_seq`（明确约定它是交付完成计数而非应用计数）；旧快照跳过画像应用时，若该旧快照恰携带了其他来源对 `onboarding_completed` 的外部修改，画像相关字段以较新的本地/DB 画像为准（画像保存入口统一走 `save_learner_profile_opts` 时该限制自然一致）。**重访信号**：当未来支持插件或多窗口并发修改画像时引入按字段版本向量或修改来源 ID 的合并规则；当出现新的后台列表快照事件类型时统一复用同一套 `refresh_id` 派发/丢弃辅助函数和 `prune_review_queue_to_existing_cards` 不变量检查。
+- **代价与已知上限**：增加 6 个轻量 `u64` 计数字段与每载荷一个 `u64` 字段（内存与运行开销可忽略）；`SnapshotLoaded` 收到过期快照时仍递增 `snapshot_seq`（明确约定它是交付完成计数而非应用计数）；旧快照跳过画像应用时，若该旧快照恰携带了其他来源对 `onboarding_completed` 的外部修改，画像相关字段以较新的本地/DB 画像为准（画像保存入口统一走 `save_learner_profile_opts` 时该限制自然一致）。**重访信号**：当未来支持插件或多窗口并发修改画像时引入按字段版本向量或修改来源 ID 的合并规则；当出现新的后台列表快照事件类型时统一复用同一套 `refresh_id` 派发/丢弃辅助函数和 `prune_review_queue_to_existing_cards` 不变量检查。背词书批次、查词 popover、AI 解读/拆句、TTS 播放代次与角色扮演会话/回合/转写等请求级迟到守卫已按同一「过滤写入但保留 `drain_events` 到达计数」原则在 [异步竞态守卫与 `LatestRequestGuard` 笔记](../../implemented/bug-fix/2026-12-29-async-race-guards-and-latest-request-guard.md) 中统一落地（本笔记的 `snapshot_seq` 交付计数约定与之完全一致）。
 
 ## Verification
 

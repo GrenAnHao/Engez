@@ -6,6 +6,7 @@ pub mod events;
 pub mod logging;
 pub mod paths;
 pub mod refresh;
+pub mod request_guard;
 pub mod review_engine;
 pub mod shortcuts;
 pub mod state;
@@ -21,6 +22,7 @@ pub mod wordbook_study;
 use antd_rune::prelude::*;
 use rune::AppSpec;
 
+pub use request_guard::LatestRequestGuard;
 pub use state::{AppState, GrowthTab, LibraryTab, NavRoute, PracticeTab};
 
 pub const TITLEBAR_H: f32 = 44.0;

@@ -352,6 +352,16 @@ pub struct AppState {
     pub review_queue: Vec<Card>,
     pub review_rating_pending: HashSet<Uuid>,
     pub guided_rate_snapshots: HashMap<Uuid, GuidedWarmupRateSnapshot>,
+    pub lexicon_lookup_guard: crate::LatestRequestGuard,
+    pub tts_play_guard: crate::LatestRequestGuard,
+    pub tts_fallback_allowed: bool,
+    pub ai_draft_guard: crate::LatestRequestGuard,
+    pub wordbook_batch_guard: crate::LatestRequestGuard,
+    pub wordbook_latest_req_id: Option<String>,
+    pub wordbook_apply_watermark: u64,
+    pub wordbook_pending_known: HashSet<String>,
+    pub roleplay_session_guard: crate::LatestRequestGuard,
+    pub roleplay_turn_guard: crate::LatestRequestGuard,
     pub(crate) guided_warmup_last_rated_card: Option<Uuid>,
     pub(crate) standalone_last_rated_card: Option<Uuid>,
     pub review_answer_shown: bool,
@@ -618,6 +628,16 @@ impl AppState {
             review_queue: Vec::new(),
             review_rating_pending: HashSet::new(),
             guided_rate_snapshots: HashMap::new(),
+            lexicon_lookup_guard: crate::LatestRequestGuard::new(),
+            tts_play_guard: crate::LatestRequestGuard::new(),
+            tts_fallback_allowed: true,
+            ai_draft_guard: crate::LatestRequestGuard::new(),
+            wordbook_batch_guard: crate::LatestRequestGuard::new(),
+            wordbook_latest_req_id: None,
+            wordbook_apply_watermark: 0,
+            wordbook_pending_known: HashSet::new(),
+            roleplay_session_guard: crate::LatestRequestGuard::new(),
+            roleplay_turn_guard: crate::LatestRequestGuard::new(),
             guided_warmup_last_rated_card: None,
             standalone_last_rated_card: None,
             review_answer_shown: false,
@@ -1206,7 +1226,11 @@ impl AppState {
                 word,
                 context,
                 result,
+                request_seq,
             } => {
+                if !self.ai_draft_guard.is_current(request_seq) {
+                    return;
+                }
                 let meanings = result.meanings.join("；");
                 let note = format!(
                     "{}{}",
@@ -1233,7 +1257,14 @@ impl AppState {
                 });
                 self.ai_draft_open = true;
             }
-            AppEvent::AiSentenceSplit { sentence, result } => {
+            AppEvent::AiSentenceSplit {
+                sentence,
+                result,
+                request_seq,
+            } => {
+                if !self.ai_draft_guard.is_current(request_seq) {
+                    return;
+                }
                 let trans = result.translation.clone();
                 let clause_summary = result
                     .clauses
@@ -1252,11 +1283,27 @@ impl AppState {
                 });
                 self.ai_draft_open = true;
             }
+            AppEvent::AiDraftRequestFailed {
+                request_seq,
+                message,
+                retryable,
+            } => {
+                if self.ai_draft_guard.is_current(request_seq) {
+                    self.ai_status = AsyncStatus::Error {
+                        message: message.clone(),
+                        retryable,
+                    };
+                    self.logger.error(&format!("AI 解读/拆句失败: {message}"));
+                    self.last_error = Some((ErrorScope::Ai, message.clone(), retryable));
+                    self.messages.error(message);
+                }
+            }
             AppEvent::ItemSaved { item: _, message } => {
                 self.messages.success(message);
                 self.refresh_cards_and_stats();
             }
             AppEvent::CardSaved { item: _, card } => {
+                self.ai_draft_guard.invalidate();
                 self.ai_draft_open = false;
                 self.messages
                     .success(format!("已保存词句并生成 {} 卡片", card.card_type));
@@ -1466,16 +1513,29 @@ impl AppState {
                 }
             }
             AppEvent::WordbookBatchLoaded {
-                wordbook_id: _,
+                wordbook_id,
                 progress,
                 batch,
+                request_seq,
             } => {
-                self.active_wordbook_progress = Some(progress);
-                self.active_wordbook_batch = batch;
-                self.sync_wordbook_quiz_for_current();
+                if (self.wordbook_latest_req_id.is_none()
+                    || self.wordbook_latest_req_id.as_deref() == Some(wordbook_id.as_str()))
+                    && request_seq >= self.wordbook_apply_watermark
+                {
+                    self.wordbook_apply_watermark = request_seq;
+                    let filtered = batch
+                        .into_iter()
+                        .filter(|e| !self.wordbook_pending_known.contains(&e.lemma))
+                        .collect();
+                    self.active_wordbook_progress = Some(progress);
+                    self.active_wordbook_batch = filtered;
+                    self.sync_wordbook_quiz_for_current();
+                }
             }
             AppEvent::WordStateUpdated(state) => {
-                self.word_states.insert(state.lemma.clone(), state);
+                let lemma_key = state.lemma.clone();
+                self.word_states.insert(lemma_key.clone(), state);
+                self.wordbook_pending_known.remove(&lemma_key);
                 if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
                     let limit = self.profile.daily_new_words.max(1) as usize;
                     self.load_wordbook_batch(wb_id, limit);
@@ -1494,9 +1554,14 @@ impl AppState {
                         self.word_states.remove(&lemma);
                     }
                 }
+                self.wordbook_pending_known.remove(&lemma);
                 self.logger
                     .error(&format!("词态写库失败已回滚 (lemma={lemma}): {message}"));
                 self.messages.error(message);
+                if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
+                    let limit = self.profile.daily_new_words.max(1) as usize;
+                    self.load_wordbook_batch(wb_id, limit);
+                }
             }
             AppEvent::WordAddedToReview {
                 lemma,
@@ -1570,6 +1635,7 @@ impl AppState {
                 tok_idx,
                 entry,
                 state,
+                request_seq,
             } => {
                 let surface_key = surface.trim().to_ascii_lowercase();
                 if !surface_key.is_empty() {
@@ -1578,6 +1644,9 @@ impl AppState {
                         .map(|e| e.lemma.clone())
                         .unwrap_or_else(|| surface_key.clone());
                     self.resolved_lemmas.insert(surface_key, resolved_key);
+                }
+                if !self.lexicon_lookup_guard.is_current(request_seq) {
+                    return;
                 }
                 let lookup = WordLookupState {
                     surface,
@@ -1606,7 +1675,14 @@ impl AppState {
                 self.curriculum_units.push(unit);
                 self.messages.success(format!("已生成 AI 定制课：{title}"));
             }
-            AppEvent::RoleplaySessionStarted { session, turns } => {
+            AppEvent::RoleplaySessionStarted {
+                session,
+                turns,
+                request_seq,
+            } => {
+                if !self.roleplay_session_guard.is_current(request_seq) {
+                    return;
+                }
                 self.roleplay.session = Some(session.clone());
                 self.roleplay.turns = turns;
                 self.dialogue_sessions.insert(0, session);
@@ -1616,16 +1692,30 @@ impl AppState {
                 user_turn,
                 assistant_turn,
                 reply,
+                request_seq,
             } => {
-                if self.roleplay.session.as_ref().map(|s| s.id) == Some(session_id) {
+                if self.roleplay.session.as_ref().map(|s| s.id) == Some(session_id)
+                    && self.roleplay_turn_guard.is_current(request_seq)
+                    && !self.roleplay.turns.iter().any(|t| t.id == user_turn.id)
+                {
                     self.roleplay.turns.push(user_turn);
                     self.roleplay.turns.push(assistant_turn);
+                    self.roleplay.reply_status = AsyncStatus::Ready(reply);
                 }
-                self.roleplay.reply_status = AsyncStatus::Ready(reply);
             }
-            AppEvent::RoleplayTranscribed { transcript } => {
+            AppEvent::RoleplayTranscribed { transcript, seq } => {
+                if !self.asr_roleplay.is_current(seq) {
+                    return;
+                }
+                self.roleplay.reply_status = AsyncStatus::Idle;
                 self.roleplay.input_edit = TextEdit::new(&transcript);
                 self.send_roleplay_turn(transcript);
+            }
+            AppEvent::RoleplayIssueSaveFailed { key, message } => {
+                self.roleplay.saved_issue_keys.remove(&key);
+                self.logger
+                    .error(&format!("口语问题保存失败已释放重试占位: {message}"));
+                self.messages.error(message);
             }
             AppEvent::EcdictDownloadProgress {
                 downloaded_bytes,
@@ -1696,7 +1786,11 @@ impl AppState {
                 path,
                 text,
                 line_idx,
+                play_gen,
             } => {
+                if play_gen != self.tts_play_guard.current() {
+                    return;
+                }
                 self.tts_state.notice = None;
                 let rate = self.profile.tts_rate.clamp(0.5, 1.5);
                 if let Ok(mut hybrid) = self.hybrid_audio.lock() {
@@ -1721,21 +1815,25 @@ impl AppState {
                     } else {
                         now_utc_ms() + 60_000
                     };
-                let rate = self.profile.tts_rate.clamp(0.5, 1.5);
-                // Play local first; speak_local_now may overwrite notice if local engine is unavailable.
-                self.speak_local_now(&text, rate, line_idx);
-                let local_also_failed = self
-                    .tts_state
-                    .notice
-                    .as_deref()
-                    .is_some_and(|n| n != reason);
-                let shown_reason = if local_also_failed {
-                    format!("{reason}（本地语音引擎当前也不可用）")
+                if self.tts_fallback_allowed {
+                    let rate = self.profile.tts_rate.clamp(0.5, 1.5);
+                    // Play local first; speak_local_now may overwrite notice if local engine is unavailable.
+                    self.speak_local_now(&text, rate, line_idx);
+                    let local_also_failed = self
+                        .tts_state
+                        .notice
+                        .as_deref()
+                        .is_some_and(|n| n != reason);
+                    let shown_reason = if local_also_failed {
+                        format!("{reason}（本地语音引擎当前也不可用）")
+                    } else {
+                        reason
+                    };
+                    self.tts_state.notice = Some(shown_reason.clone());
+                    self.toast_keyed("tts-fallback", NoticeKind::Warning, shown_reason);
                 } else {
-                    reason
-                };
-                self.tts_state.notice = Some(shown_reason.clone());
-                self.toast_keyed("tts-fallback", NoticeKind::Warning, shown_reason);
+                    self.tts_state.notice = Some(reason);
+                }
             }
             AppEvent::MistakeQueueReady { cards } => {
                 self.review_queue = cards;
@@ -2528,6 +2626,7 @@ impl AppState {
     }
 
     pub fn close_ai_explain_panel(&mut self) {
+        self.ai_draft_guard.invalidate();
         self.ai_draft_open = false;
         self.ai_status = AsyncStatus::Idle;
         self.pending_ai_retry = None;
@@ -2560,6 +2659,7 @@ impl AppState {
         });
         self.ai_status = AsyncStatus::Loading(format!("正在解释单词 \"{word}\"..."));
         self.ai_draft_open = true;
+        let req_seq = self.ai_draft_guard.begin();
 
         let ai = Arc::clone(&self.ai);
         let tx = self.event_tx.clone();
@@ -2572,11 +2672,12 @@ impl AppState {
                         word,
                         context,
                         result,
+                        request_seq: req_seq,
                     });
                 }
                 Err(err) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Ai,
+                    let _ = tx.send(AppEvent::AiDraftRequestFailed {
+                        request_seq: req_seq,
                         message: err.to_string(),
                         retryable: err.is_retryable(),
                     });
@@ -2596,6 +2697,7 @@ impl AppState {
         });
         self.ai_status = AsyncStatus::Loading("正在拆分句子...".to_owned());
         self.ai_draft_open = true;
+        let req_seq = self.ai_draft_guard.begin();
 
         let ai = Arc::clone(&self.ai);
         let tx = self.event_tx.clone();
@@ -2604,11 +2706,15 @@ impl AppState {
         self.runtime.spawn(async move {
             match ai.split_sentence(&sentence).await {
                 Ok(result) => {
-                    let _ = tx.send(AppEvent::AiSentenceSplit { sentence, result });
+                    let _ = tx.send(AppEvent::AiSentenceSplit {
+                        sentence,
+                        result,
+                        request_seq: req_seq,
+                    });
                 }
                 Err(err) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Ai,
+                    let _ = tx.send(AppEvent::AiDraftRequestFailed {
+                        request_seq: req_seq,
                         message: err.to_string(),
                         retryable: err.is_retryable(),
                     });

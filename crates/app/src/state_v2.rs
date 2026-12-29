@@ -964,6 +964,7 @@ impl AppState {
         prof.tts_mode = mode;
         prof.updated_at = now_utc_ms();
         self.profile.tts_mode = mode;
+        self.stop_all_audio();
         self.openai_tts_cooldown_until_ms = 0;
         if mode == TtsMode::Local {
             self.tts_state.notice = None;
@@ -1145,6 +1146,8 @@ impl AppState {
         let rate = rate_override
             .unwrap_or(self.profile.tts_rate)
             .clamp(0.5, 1.5);
+        self.tts_fallback_allowed = true;
+        let tts_gen = self.tts_play_guard.begin();
 
         match self.profile.tts_mode {
             TtsMode::Local => {
@@ -1212,6 +1215,7 @@ impl AppState {
                                     path: cache_path,
                                     text: text_owned,
                                     line_idx,
+                                    play_gen: tts_gen,
                                 });
                             } else {
                                 let _ = tx.send(AppEvent::TtsFallbackLocal {
@@ -1272,6 +1276,8 @@ impl AppState {
         if lines.is_empty() {
             return;
         }
+        self.tts_fallback_allowed = true;
+        let _ = self.tts_play_guard.begin();
         let rate = self.profile.tts_rate.clamp(0.5, 1.5);
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             hybrid.set_rate(rate);
@@ -1304,6 +1310,8 @@ impl AppState {
         self.tts_state.active_line_idx = None;
         self.tts_state.active_word = None;
         self.tts_state.active_sentence = None;
+        self.tts_fallback_allowed = false;
+        self.tts_play_guard.invalidate();
     }
 
     // ─── Guided 15-Minute Session ─────────────────────────────────────────
@@ -2446,12 +2454,15 @@ impl AppState {
 
     pub fn select_wordbook(&mut self, wordbook_id: String) {
         self.profile.active_wordbook_id = Some(wordbook_id.clone());
-        self.profile.updated_at = now_utc_ms();
+        let now_ms = now_utc_ms();
+        self.profile.updated_at = now_ms.max(self.profile.updated_at.saturating_add(1));
         let limit = self.profile.daily_new_words.max(1) as usize;
         let profile = self.profile.clone();
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
+        let req_seq = self.wordbook_batch_guard.begin();
+        self.wordbook_latest_req_id = Some(wordbook_id.clone());
 
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
@@ -2476,6 +2487,7 @@ impl AppState {
                         wordbook_id,
                         progress,
                         batch,
+                        request_seq: req_seq,
                     });
                 }
                 Ok(Err(message)) => {
@@ -2503,6 +2515,8 @@ impl AppState {
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
+        let req_seq = self.wordbook_batch_guard.begin();
+        self.wordbook_latest_req_id = Some(wordbook_id.clone());
 
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
@@ -2516,12 +2530,29 @@ impl AppState {
                 Ok((wordbook_id, progress, batch))
             })
             .await;
-            if let Ok(Ok((wordbook_id, progress, batch))) = res {
-                let _ = tx.send(AppEvent::WordbookBatchLoaded {
-                    wordbook_id,
-                    progress,
-                    batch,
-                });
+            match res {
+                Ok(Ok((wordbook_id, progress, batch))) => {
+                    let _ = tx.send(AppEvent::WordbookBatchLoaded {
+                        wordbook_id,
+                        progress,
+                        batch,
+                        request_seq: req_seq,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Wordbook,
+                        message: format!("词书批次加载失败：{message}"),
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Wordbook,
+                        message: format!("词书批次加载后台异常：{e}"),
+                        retryable: true,
+                    });
+                }
             }
             if let Some(w) = waker {
                 w();
@@ -2585,9 +2616,13 @@ impl AppState {
                 lp.state = Some(next_optimistic);
             }
         }
-        // Remove word from active wordbook batch when handled.
+        // Remove word from active wordbook batch when handled and prevent in-flight batch reloads
+        // from resurrecting a word just marked Known before the DB commit lands.
         if familiarity != WordFamiliarity::New {
             self.active_wordbook_batch.retain(|e| e.lemma != clean);
+            if familiarity == WordFamiliarity::Known {
+                self.wordbook_pending_known.insert(clean.to_owned());
+            }
         }
     }
 
@@ -2910,6 +2945,7 @@ impl AppState {
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
+        let req_seq = self.lexicon_lookup_guard.begin();
 
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(
@@ -2948,6 +2984,7 @@ impl AppState {
                         tok_idx,
                         entry,
                         state,
+                        request_seq: req_seq,
                     });
                 }
                 Ok(Err(message)) => {
@@ -3037,6 +3074,7 @@ impl AppState {
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
+        let req_seq = self.lexicon_lookup_guard.begin();
 
         self.runtime.spawn(async move {
             let s_lookup = surface.clone();
@@ -3062,6 +3100,7 @@ impl AppState {
                         tok_idx,
                         entry,
                         state,
+                        request_seq: req_seq,
                     });
                 }
                 Ok(Err(message)) => {
@@ -3257,6 +3296,9 @@ impl AppState {
             return;
         };
         self.stop_all_audio();
+        let req_seq = self.roleplay_session_guard.begin();
+        self.roleplay_turn_guard.invalidate();
+        let _ = self.asr_roleplay.begin();
         let mode = if self.ai.has_api_key() {
             DialogueMode::AiRoleplay
         } else {
@@ -3300,16 +3342,37 @@ impl AppState {
             let res = tokio::task::spawn_blocking(
                 move || -> Result<(DialogueSession, Vec<DialogueTurn>), String> {
                     let st = storage.lock().map_err(|e| e.to_string())?;
-                    st.insert_dialogue_session(&session)
-                        .map_err(|e| e.to_string())?;
-                    st.insert_dialogue_turn(&starter)
-                        .map_err(|e| e.to_string())?;
-                    Ok((session, vec![starter]))
+                    st.with_transaction(|st| {
+                        st.insert_dialogue_session(&session)?;
+                        st.insert_dialogue_turns_tx(std::slice::from_ref(&starter))?;
+                        Ok((session, vec![starter]))
+                    })
+                    .map_err(|e| e.to_string())
                 },
             )
             .await;
-            if let Ok(Ok((session, turns))) = res {
-                let _ = tx.send(AppEvent::RoleplaySessionStarted { session, turns });
+            match res {
+                Ok(Ok((session, turns))) => {
+                    let _ = tx.send(AppEvent::RoleplaySessionStarted {
+                        session,
+                        turns,
+                        request_seq: req_seq,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Roleplay,
+                        message: format!("创建角色扮演会话失败：{message}"),
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Roleplay,
+                        message: format!("创建角色扮演会话后台任务异常：{e}"),
+                        retryable: true,
+                    });
+                }
             }
             if let Some(w) = waker {
                 w();
@@ -3330,6 +3393,9 @@ impl AppState {
             self.start_roleplay_scenario(sc.id);
             return;
         };
+        if self.roleplay.reply_status.is_loading() {
+            return;
+        }
         if !self.ai.has_api_key() {
             self.roleplay.reply_status = AsyncStatus::Error {
                 message: "尚未配置 AI API Key，当前可使用下方离线跟读模式。".to_owned(),
@@ -3337,6 +3403,7 @@ impl AppState {
             };
             return;
         }
+        let req_seq = self.roleplay_turn_guard.begin();
 
         let next_idx = self
             .roleplay
@@ -3423,8 +3490,8 @@ impl AppState {
                     let at_db = assistant_turn.clone();
                     let saved = tokio::task::spawn_blocking(move || -> Result<(), String> {
                         let st = storage.lock().map_err(|e| e.to_string())?;
-                        st.insert_dialogue_turn(&ut_db).map_err(|e| e.to_string())?;
-                        st.insert_dialogue_turn(&at_db).map_err(|e| e.to_string())?;
+                        st.insert_dialogue_turns_tx(&[ut_db, at_db])
+                            .map_err(|e| e.to_string())?;
                         Ok(())
                     })
                     .await;
@@ -3435,6 +3502,7 @@ impl AppState {
                                 user_turn,
                                 assistant_turn,
                                 reply,
+                                request_seq: req_seq,
                             });
                         }
                         Ok(Err(message)) => {
@@ -3476,7 +3544,7 @@ impl AppState {
         if self.roleplay.saved_issue_keys.contains(&key) {
             return;
         }
-        self.roleplay.saved_issue_keys.insert(key);
+        self.roleplay.saved_issue_keys.insert(key.clone());
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
@@ -3498,47 +3566,64 @@ impl AppState {
                     None,
                     now_ms,
                 );
-                st.record_or_bump_mistake(&mistake)
-                    .map_err(|e| e.to_string())?;
-                let mut card_created = false;
-                if create_speaking_card {
-                    let item = Item {
-                        id: Uuid::new_v4(),
-                        kind: ItemKind::SpeakingPrompt,
-                        text: issue.corrected.clone(),
-                        translation: Some(issue.explanation.clone()),
-                        note: Some(format!("原句：{}", issue.original)),
-                        source_material_id: None,
-                        source_segment_id: None,
-                        tags: Some("roleplay,mistake".to_owned()),
-                        created_at: now_ms,
-                    };
-                    let card = Card {
-                        id: Uuid::new_v4(),
-                        item_id: item.id,
-                        card_type: CardType::Speaking,
-                        front: format!("如何更自然地表达：{}", issue.original),
-                        back: issue.corrected,
-                        due: now_ms,
-                        stability: 0.0,
-                        difficulty: 0.0,
-                        reps: 0,
-                        lapses: 0,
-                        last_review: None,
-                        created_at: now_ms,
-                    };
-                    st.insert_item(&item).map_err(|e| e.to_string())?;
-                    st.insert_card(&card).map_err(|e| e.to_string())?;
-                    card_created = true;
-                }
-                Ok((1, card_created))
+                st.with_transaction(|st| {
+                    st.record_or_bump_mistake(&mistake)?;
+                    let mut card_created = false;
+                    if create_speaking_card {
+                        let item = Item {
+                            id: Uuid::new_v4(),
+                            kind: ItemKind::SpeakingPrompt,
+                            text: issue.corrected.clone(),
+                            translation: Some(issue.explanation.clone()),
+                            note: Some(format!("原句：{}", issue.original)),
+                            source_material_id: None,
+                            source_segment_id: None,
+                            tags: Some("roleplay,mistake".to_owned()),
+                            created_at: now_ms,
+                        };
+                        let card = Card {
+                            id: Uuid::new_v4(),
+                            item_id: item.id,
+                            card_type: CardType::Speaking,
+                            front: format!("如何更自然地表达：{}", issue.original),
+                            back: issue.corrected.clone(),
+                            due: now_ms,
+                            stability: 0.0,
+                            difficulty: 0.0,
+                            reps: 0,
+                            lapses: 0,
+                            last_review: None,
+                            created_at: now_ms,
+                        };
+                        st.insert_item(&item)?;
+                        st.insert_card(&card)?;
+                        card_created = true;
+                    }
+                    Ok(card_created)
+                })
+                .map(|card_created| (1usize, card_created))
+                .map_err(|e| e.to_string())
             })
             .await;
-            if let Ok(Ok((mistake_count, card_created))) = res {
-                let _ = tx.send(AppEvent::MistakesSaved {
-                    mistake_count,
-                    card_created,
-                });
+            match res {
+                Ok(Ok((mistake_count, card_created))) => {
+                    let _ = tx.send(AppEvent::MistakesSaved {
+                        mistake_count,
+                        card_created,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::RoleplayIssueSaveFailed {
+                        key,
+                        message: format!("口语问题加入错题本失败：{message}"),
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::RoleplayIssueSaveFailed {
+                        key,
+                        message: format!("口语问题加入错题本后台任务异常：{join_err}"),
+                    });
+                }
             }
             if let Some(w) = waker {
                 w();
@@ -3558,7 +3643,10 @@ impl AppState {
                 .await
             {
                 Ok(transcript) if !asr_flag.load(std::sync::atomic::Ordering::SeqCst) => {
-                    let _ = tx.send(AppEvent::RoleplayTranscribed { transcript });
+                    let _ = tx.send(AppEvent::RoleplayTranscribed {
+                        transcript,
+                        seq: asr_seq,
+                    });
                 }
                 Ok(_) | Err(english_ai::AiError::Cancelled) => {
                     let _ = tx.send(AppEvent::AsrCancelled {
