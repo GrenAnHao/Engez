@@ -48,7 +48,7 @@ impl PhonemeAudioStore {
 
         let mp3_names: Vec<String> = (0..archive.len())
             .filter_map(|i| {
-                let name = archive.by_index(i).ok()?.name().to_owned();
+                let name = archive.by_index(i).ok()?.name().ok()?.into_owned();
                 if is_safe_mp3_name(&name) {
                     Some(name)
                 } else {

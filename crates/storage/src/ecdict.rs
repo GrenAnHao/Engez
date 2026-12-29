@@ -154,7 +154,10 @@ pub fn prepare_ecdict_candidate_from_zip(
         if entry.is_dir() {
             continue;
         }
-        let lower = entry.name().to_ascii_lowercase();
+        let lower = entry
+            .name()
+            .map_err(|e| StorageError::InvalidExternalDict(format!("读取压缩包条目名失败：{e}")))?
+            .to_ascii_lowercase();
         if lower.contains("__macosx/") {
             continue;
         }
