@@ -421,7 +421,7 @@ async fn local_whisper_large_stderr_does_not_deadlock_pipes() {
         dir.path(),
         "verbose_stderr",
         "awk 'BEGIN { for (i=0; i<4000; i++) printf \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\\n\" }' 1>&2\necho 'clean words'",
-        "powershell -NoProfile -Command \"[Console]::Error.Write(('e' * 200000))\"\necho clean words",
+        "for /l %%i in (1,1,2500) do echo eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee 1>&2\necho clean words",
     );
     let client = AiClient::from_config(AiConfig {
         base_url: "http://127.0.0.1:9".to_owned(),
