@@ -280,6 +280,32 @@ async fn remote_transcription_uses_whisper_budget_not_chat_timeout() {
     assert_eq!(requests.lock().unwrap().len(), 1);
 }
 
+/// Regression for the reqwest `read_timeout` trap: reqwest 0.12's `read_timeout` also caps the
+/// wait for response *headers*, so a shared 30s read_timeout used to kill remote transcription
+/// whose server-side inference takes >30s (and neutralized `timeout_secs > 30`). Response headers
+/// delayed by 31s with `timeout_secs=1` and a 35s whisper budget must succeed on the first try.
+#[tokio::test]
+async fn remote_transcription_tolerates_response_headers_delayed_beyond_30s() {
+    let (base, requests) = spawn_sequence_server(vec![
+        Reply::ok_asr("headers arrived late").with_delay(Duration::from_millis(31_000)),
+    ])
+    .await;
+    let dir = tempdir().unwrap();
+    let audio = dir.path().join("clip.wav");
+    std::fs::write(&audio, b"RIFFfakewav").unwrap();
+    let client = test_client(base, 1, 35);
+    let text = tokio::time::timeout(Duration::from_secs(38), client.transcribe(&audio))
+        .await
+        .expect("31s header wait must finish well inside the 35s whisper budget")
+        .expect("header wait beyond 30s must not be cut by a read timeout");
+    assert_eq!(text, "headers arrived late");
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        1,
+        "the single attempt must succeed without retrying"
+    );
+}
+
 #[tokio::test]
 async fn remote_transcription_retries_503_within_whisper_budget() {
     let (base, requests) = spawn_sequence_server(vec![

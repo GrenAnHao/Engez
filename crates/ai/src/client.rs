@@ -19,8 +19,13 @@ use crate::types::{
 
 /// Connect timeout for all AI HTTP requests (chat, TTS, remote transcription).
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Per-read timeout for AI HTTP response bodies (`reqwest` resets it after every successful read).
-const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
+// NOTE: reqwest 0.12's `ClientBuilder::read_timeout` also caps the wait for response *headers*
+// (`PendingRequest::poll` polls the same timer before the response arrives), not just body reads.
+// Setting it to 30s here would cut remote Whisper whose server-side inference exceeds 30s and
+// would neutralize user `timeout_secs > 30` configs. Therefore the AI clients deliberately set
+// NO `read_timeout`: chat/TTS are bounded by the total `timeout_secs` budget and remote
+// transcription by the per-request remaining `whisper_timeout_secs` budget. Only the download
+// client (no total timeout) uses a resetting `read_timeout` to detect stalled transfers.
 /// Automatic retries for transient transport/HTTP failures (429, 5xx, timeout, network).
 const MAX_TRANSPORT_RETRIES: usize = 2;
 /// Backoff for the first retry (jittered to 80%..=120%).
@@ -47,6 +52,9 @@ impl From<AiError> for AttemptError {
 
 pub struct AiClient {
     http: reqwest::Client,
+    /// Dedicated client for remote transcription: connect timeout only; the whole header+body
+    /// wait is governed by the per-request `.timeout(remaining)` whisper budget.
+    whisper_http: reqwest::Client,
     base_url: String,
     chat_path: String,
     api_key: String,
@@ -123,13 +131,17 @@ impl AiClient {
         let timeout_secs = config.timeout_secs.max(1);
         let http = reqwest::Client::builder()
             .connect_timeout(HTTP_CONNECT_TIMEOUT)
-            .read_timeout(HTTP_READ_TIMEOUT)
             .timeout(Duration::from_secs(timeout_secs))
+            .build()
+            .map_err(|e| AiError::Network(e.to_string()))?;
+        let whisper_http = reqwest::Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .build()
             .map_err(|e| AiError::Network(e.to_string()))?;
 
         Ok(Self {
             http,
+            whisper_http,
             base_url: config.base_url.trim_end_matches('/').to_owned(),
             chat_path: config.chat_path.trim().to_owned(),
             api_key: config.api_key,
@@ -523,7 +535,7 @@ impl AiClient {
                     .text("model", self.whisper_model.clone())
                     .part("file", file_part);
                 let resp = self
-                    .http
+                    .whisper_http
                     .post(&url)
                     .bearer_auth(&self.api_key)
                     .multipart(form)
