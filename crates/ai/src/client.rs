@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,8 +17,44 @@ use crate::types::{
     SentenceAnalysis, SpeakingFeedback, WordExplanation,
 };
 
+/// Connect timeout for all AI HTTP requests (chat, TTS, remote transcription).
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+// NOTE: reqwest 0.12's `ClientBuilder::read_timeout` also caps the wait for response *headers*
+// (`PendingRequest::poll` polls the same timer before the response arrives), not just body reads.
+// Setting it to 30s here would cut remote Whisper whose server-side inference exceeds 30s and
+// would neutralize user `timeout_secs > 30` configs. Therefore the AI clients deliberately set
+// NO `read_timeout`: chat/TTS are bounded by the total `timeout_secs` budget and remote
+// transcription by the per-request remaining `whisper_timeout_secs` budget. Only the download
+// client (no total timeout) uses a resetting `read_timeout` to detect stalled transfers.
+/// Automatic retries for transient transport/HTTP failures (429, 5xx, timeout, network).
+const MAX_TRANSPORT_RETRIES: usize = 2;
+/// Backoff for the first retry (jittered to 80%..=120%).
+const RETRY_BASE_MS: u64 = 500;
+/// Backoff cap for later retries (jittered to 80%..=120%).
+const RETRY_MAX_MS: u64 = 1_500;
+/// Upper bound for honoring a server `Retry-After` header.
+const RETRY_AFTER_CAP_SECS: u64 = 10;
+
+/// Internal error wrapper carrying the server's `Retry-After` hint alongside the typed error.
+struct AttemptError {
+    error: AiError,
+    retry_after: Option<Duration>,
+}
+
+impl From<AiError> for AttemptError {
+    fn from(error: AiError) -> Self {
+        Self {
+            error,
+            retry_after: None,
+        }
+    }
+}
+
 pub struct AiClient {
     http: reqwest::Client,
+    /// Dedicated client for remote transcription: connect timeout only; the whole header+body
+    /// wait is governed by the per-request `.timeout(remaining)` whisper budget.
+    whisper_http: reqwest::Client,
     base_url: String,
     chat_path: String,
     api_key: String,
@@ -93,12 +130,18 @@ impl AiClient {
     pub fn from_config(config: AiConfig) -> Result<Self> {
         let timeout_secs = config.timeout_secs.max(1);
         let http = reqwest::Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(timeout_secs))
+            .build()
+            .map_err(|e| AiError::Network(e.to_string()))?;
+        let whisper_http = reqwest::Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .build()
             .map_err(|e| AiError::Network(e.to_string()))?;
 
         Ok(Self {
             http,
+            whisper_http,
             base_url: config.base_url.trim_end_matches('/').to_owned(),
             chat_path: config.chat_path.trim().to_owned(),
             api_key: config.api_key,
@@ -243,34 +286,41 @@ impl AiClient {
         };
 
         let url = format!("{}/audio/speech", resolve_api_root(&self.base_url));
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| self.map_reqwest_error(e))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.map_err(|e| self.map_reqwest_error(e))?;
-            return Err(AiError::HttpStatus {
-                status: status.as_u16(),
-                body: truncate_body(&body),
-            });
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| self.map_reqwest_error(e))?
-            .to_vec();
-        if bytes.is_empty() {
-            return Err(AiError::Network(
-                "audio/speech returned empty response body".to_owned(),
-            ));
-        }
-        Ok(bytes)
+        with_retry(MAX_TRANSPORT_RETRIES, || async {
+            let resp = self
+                .http
+                .post(&url)
+                .bearer_auth(&self.api_key)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| AttemptError::from(self.map_reqwest_error(e)))?;
+            let status = resp.status();
+            let retry_after = retry_after_from_headers(resp.headers());
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                let error = AiError::HttpStatus {
+                    status: status.as_u16(),
+                    body: truncate_body(&body),
+                };
+                return Err(AttemptError {
+                    error,
+                    retry_after: is_retryable_status(status).then_some(retry_after).flatten(),
+                });
+            }
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| AttemptError::from(self.map_reqwest_error(e)))?
+                .to_vec();
+            if bytes.is_empty() {
+                return Err(AttemptError::from(AiError::Network(
+                    "audio/speech returned empty response body".to_owned(),
+                )));
+            }
+            Ok(bytes)
+        })
+        .await
     }
 
     pub async fn generate_custom_unit(
@@ -422,11 +472,12 @@ impl AiClient {
         }
 
         self.require_api_key()?;
-        let remote_fut = self.transcribe_remote_whisper(audio_path);
+        let remote_fut = self.transcribe_remote_whisper(audio_path, &cancel);
         tokio::pin!(remote_fut);
-        match cancel {
+        match cancel.as_ref() {
             None => remote_fut.await,
             Some(flag) => {
+                let flag = Arc::clone(flag);
                 let mut ticker = tokio::time::interval(Duration::from_millis(60));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
@@ -443,7 +494,14 @@ impl AiClient {
         }
     }
 
-    async fn transcribe_remote_whisper(&self, audio_path: &Path) -> Result<String> {
+    /// Remote Whisper upload bounded by the dedicated `whisper_timeout_secs` budget (NOT the
+    /// short chat timeout): retryable transient failures (429/5xx/network/timeout) are retried
+    /// with backoff only while budget remains, so the total wait never exceeds the user budget.
+    async fn transcribe_remote_whisper(
+        &self,
+        audio_path: &Path,
+        cancel: &Option<Arc<AtomicBool>>,
+    ) -> Result<String> {
         let bytes = tokio::fs::read(audio_path)
             .await
             .map_err(|e| AiError::Io(format!("failed to read {}: {e}", audio_path.display())))?;
@@ -452,45 +510,88 @@ impl AiClient {
             .and_then(|n| n.to_str())
             .unwrap_or("audio.wav")
             .to_owned();
-
-        let file_part = Part::bytes(bytes)
-            .file_name(file_name)
-            .mime_str("application/octet-stream")
-            .map_err(|e| AiError::InvalidInput(e.to_string()))?;
-        let form = Form::new()
-            .text("model", self.whisper_model.clone())
-            .part("file", file_part);
-
         let url = format!("{}/audio/transcriptions", resolve_api_root(&self.base_url));
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| self.map_reqwest_error(e))?;
+        let budget_secs = self.whisper_timeout_secs.max(1);
+        let deadline = Instant::now() + Duration::from_secs(budget_secs);
+        let mut attempt = 0usize;
 
-        let status = resp.status();
-        let body = resp.text().await.map_err(|e| self.map_reqwest_error(e))?;
-        if !status.is_success() {
-            return Err(AiError::HttpStatus {
-                status: status.as_u16(),
-                body: truncate_body(&body),
-            });
-        }
+        loop {
+            if cancel_requested(cancel) {
+                return Err(AiError::Cancelled);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(AiError::Timeout {
+                    timeout_secs: budget_secs,
+                });
+            }
 
-        if let Ok(env) = serde_json::from_str::<TranscriptionEnvelope>(&body) {
-            Ok(env.text.trim().to_owned())
-        } else {
-            let trimmed = body.trim();
-            if trimmed.is_empty() {
-                Err(AiError::JsonParse {
-                    message: "empty transcription response".to_owned(),
-                    raw: body,
-                })
-            } else {
-                Ok(trimmed.to_owned())
+            let outcome: std::result::Result<String, AttemptError> = async {
+                let file_part = Part::bytes(bytes.clone())
+                    .file_name(file_name.clone())
+                    .mime_str("application/octet-stream")
+                    .map_err(|e| AttemptError::from(AiError::InvalidInput(e.to_string())))?;
+                let form = Form::new()
+                    .text("model", self.whisper_model.clone())
+                    .part("file", file_part);
+                let resp = self
+                    .whisper_http
+                    .post(&url)
+                    .bearer_auth(&self.api_key)
+                    .multipart(form)
+                    .timeout(remaining)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        AttemptError::from(map_reqwest_error_with_timeout(e, budget_secs))
+                    })?;
+                let status = resp.status();
+                let retry_after = retry_after_from_headers(resp.headers());
+                let body = resp.text().await.map_err(|e| {
+                    AttemptError::from(map_reqwest_error_with_timeout(e, budget_secs))
+                })?;
+                if !status.is_success() {
+                    let error = AiError::HttpStatus {
+                        status: status.as_u16(),
+                        body: truncate_body(&body),
+                    };
+                    return Err(AttemptError {
+                        error,
+                        retry_after: is_retryable_status(status).then_some(retry_after).flatten(),
+                    });
+                }
+                if let Ok(env) = serde_json::from_str::<TranscriptionEnvelope>(&body) {
+                    Ok(env.text.trim().to_owned())
+                } else {
+                    let trimmed = body.trim();
+                    if trimmed.is_empty() {
+                        Err(AttemptError::from(AiError::JsonParse {
+                            message: "empty transcription response".to_owned(),
+                            raw: String::new(),
+                        }))
+                    } else {
+                        Ok(trimmed.to_owned())
+                    }
+                }
+            }
+            .await;
+
+            match outcome {
+                Ok(text) => return Ok(text),
+                Err(attempt_err) => {
+                    let delay = retry_delay(attempt, attempt_err.retry_after);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let can_retry = attempt_err.error.is_retryable()
+                        && attempt < MAX_TRANSPORT_RETRIES
+                        && remaining > delay + Duration::from_millis(300);
+                    if !can_retry {
+                        return Err(attempt_err.error);
+                    }
+                    if !sleep_with_cancel(delay, cancel).await {
+                        return Err(AiError::Cancelled);
+                    }
+                    attempt += 1;
+                }
             }
         }
     }
@@ -507,11 +608,30 @@ impl AiClient {
     async fn chat_json<T: DeserializeOwned>(&self, system: &str, user: &str) -> Result<T> {
         self.require_api_key()?;
         let url = self.chat_endpoint_url();
+        let mut json_parse_retried = false;
+        loop {
+            match self.chat_json_once(&url, system, user).await {
+                Ok(value) => return Ok(value),
+                Err(AiError::JsonParse { .. }) if !json_parse_retried => {
+                    // A truncated or non-standard JSON reply from the LLM gets one fresh retry.
+                    json_parse_retried = true;
+                    tokio::time::sleep(retry_delay(0, None)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
 
-        let (status, body) = self.send_chat_request(&url, system, user, true).await?;
+    async fn chat_json_once<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        system: &str,
+        user: &str,
+    ) -> Result<T> {
+        let (status, body) = self.send_chat_with_retry(url, system, user, true).await?;
         let (status, body) =
             if matches!(status.as_u16(), 400 | 422) && is_response_format_unsupported(&body) {
-                self.send_chat_request(&url, system, user, false).await?
+                self.send_chat_with_retry(url, system, user, false).await?
             } else {
                 (status, body)
             };
@@ -549,7 +669,10 @@ impl AiClient {
         parse_json_from_content(&content)
     }
 
-    async fn send_chat_request(
+    /// Sends one chat completion request with automatic retries for 429/5xx/timeout/network.
+    /// Non-retryable statuses (400/401/403/404/422) are returned to the caller for its
+    /// `response_format` fallback and structured error handling.
+    async fn send_chat_with_retry(
         &self,
         url: &str,
         system: &str,
@@ -574,29 +697,37 @@ impl AiClient {
             temperature: 0.2,
         };
 
-        let resp = self
-            .http
-            .post(url)
-            .bearer_auth(&self.api_key)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| self.map_reqwest_error(e))?;
-
-        let status = resp.status();
-        let body = resp.text().await.map_err(|e| self.map_reqwest_error(e))?;
-        Ok((status, body))
+        with_retry(MAX_TRANSPORT_RETRIES, || async {
+            let resp = self
+                .http
+                .post(url)
+                .bearer_auth(&self.api_key)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| AttemptError::from(self.map_reqwest_error(e)))?;
+            let status = resp.status();
+            let retry_after = retry_after_from_headers(resp.headers());
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| AttemptError::from(self.map_reqwest_error(e)))?;
+            if is_retryable_status(status) {
+                return Err(AttemptError {
+                    error: AiError::HttpStatus {
+                        status: status.as_u16(),
+                        body: truncate_body(&body),
+                    },
+                    retry_after,
+                });
+            }
+            Ok((status, body))
+        })
+        .await
     }
 
     fn map_reqwest_error(&self, err: reqwest::Error) -> AiError {
-        if err.is_timeout() {
-            AiError::Timeout {
-                timeout_secs: self.timeout_secs,
-            }
-        } else {
-            // reqwest's Display appends `for url (...)` with the full query string unless removed.
-            AiError::Network(redact_sensitive_text(&err.without_url().to_string()))
-        }
+        map_reqwest_error_with_timeout(err, self.timeout_secs)
     }
 }
 
@@ -820,7 +951,7 @@ fn strip_markdown_fence(raw: &str) -> &str {
     trimmed
 }
 
-fn truncate_body(s: &str) -> String {
+pub(crate) fn truncate_body(s: &str) -> String {
     const MAX: usize = 512;
     // Redact BEFORE truncating so a cut never leaves an unmasked prefix of a secret visible.
     let redacted = redact_sensitive_text(s);
@@ -1074,5 +1205,136 @@ mod redaction_tests {
         let boundary_body = format!("{} token={}", "x".repeat(500), "t".repeat(30));
         let boundary_out = truncate_body(&boundary_body);
         assert!(!boundary_out.contains("tttttttt"), "got {boundary_out}");
+    }
+}
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status.as_u16() == 429 || status.is_server_error()
+}
+
+fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs.min(RETRY_AFTER_CAP_SECS)))
+}
+
+fn retry_delay(attempt: usize, retry_after: Option<Duration>) -> Duration {
+    if let Some(after) = retry_after {
+        return after.min(Duration::from_secs(RETRY_AFTER_CAP_SECS));
+    }
+    let base_ms = if attempt == 0 {
+        RETRY_BASE_MS
+    } else {
+        RETRY_MAX_MS
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    // 80..=120% jitter so concurrent clients do not retry in lockstep.
+    let percent = 80 + u64::from(nanos % 41);
+    Duration::from_millis((base_ms * percent / 100).max(50))
+}
+
+async fn with_retry<T, F, Fut>(max_retries: usize, mut op: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::result::Result<T, AttemptError>>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                if attempt >= max_retries || !err.error.is_retryable() {
+                    return Err(err.error);
+                }
+                tokio::time::sleep(retry_delay(attempt, err.retry_after)).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+async fn sleep_with_cancel(delay: Duration, cancel: &Option<Arc<AtomicBool>>) -> bool {
+    if cancel.is_none() {
+        tokio::time::sleep(delay).await;
+        return true;
+    }
+    let deadline = Instant::now() + delay;
+    loop {
+        if cancel_requested(cancel) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        tokio::time::sleep((deadline - now).min(Duration::from_millis(50))).await;
+    }
+}
+
+fn map_reqwest_error_with_timeout(err: reqwest::Error, timeout_secs: u64) -> AiError {
+    if err.is_timeout() {
+        AiError::Timeout { timeout_secs }
+    } else {
+        // reqwest's Display appends `for url (...)` with the full query string unless removed.
+        AiError::Network(redact_sensitive_text(&err.without_url().to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_uses_backoff_cap_and_retry_after() {
+        let first = retry_delay(0, None);
+        assert!(first >= Duration::from_millis(400) && first <= Duration::from_millis(600));
+        let second = retry_delay(1, None);
+        assert!(second >= Duration::from_millis(1200) && second <= Duration::from_millis(1800));
+        assert_eq!(
+            retry_delay(0, Some(Duration::from_secs(2))),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            retry_delay(0, Some(Duration::from_secs(60))),
+            Duration::from_secs(RETRY_AFTER_CAP_SECS)
+        );
+    }
+
+    #[test]
+    fn retry_after_header_parses_seconds_and_ignores_garbage() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "3".parse().unwrap());
+        assert_eq!(
+            retry_after_from_headers(&headers),
+            Some(Duration::from_secs(3))
+        );
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(retry_after_from_headers(&headers), None);
+        assert_eq!(
+            retry_after_from_headers(&reqwest::header::HeaderMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn retryable_status_covers_429_and_5xx_only() {
+        for code in [429u16, 500, 502, 503, 504] {
+            assert!(is_retryable_status(
+                reqwest::StatusCode::from_u16(code).unwrap()
+            ));
+        }
+        for code in [200u16, 400, 401, 403, 404, 422] {
+            assert!(!is_retryable_status(
+                reqwest::StatusCode::from_u16(code).unwrap()
+            ));
+        }
     }
 }

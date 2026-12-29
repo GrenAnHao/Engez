@@ -715,6 +715,29 @@ impl AppState {
         }
         self.refresh_all();
         self.refresh_audio_input_devices();
+        self.cleanup_stale_temp_files_in_background();
+    }
+
+    /// Removes abandoned app-owned `.tmp` files and `.asr-staging-*` dirs older than 24h in the
+    /// background so a crashed/killed download, export, import or ASR install never leaks disk
+    /// space forever. Best-effort; never blocks the UI thread.
+    pub fn cleanup_stale_temp_files_in_background(&self) {
+        let paths = self.paths.clone();
+        let logger = self.logger.clone();
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                paths.cleanup_stale_temp_files(crate::paths::STALE_TEMP_MAX_AGE)
+            })
+            .await;
+            if let Ok(report) = res
+                && (report.files_removed > 0 || report.dirs_removed > 0)
+            {
+                logger.info(&format!(
+                    "startup temp cleanup removed {} stale file(s) and {} staging dir(s), reclaimed {} bytes",
+                    report.files_removed, report.dirs_removed, report.bytes_reclaimed
+                ));
+            }
+        });
     }
 
     pub fn refresh_audio_input_devices(&mut self) {
@@ -1809,13 +1832,14 @@ impl AppState {
             } => {
                 self.logger
                     .warn(&format!("TTS fallback to local: {reason}"));
+                // Only unrecoverable endpoint/auth errors enter the long cooldown. Transient
+                // failures (429/5xx/timeout/network) were already retried automatically inside
+                // `AiClient`; keep them out of the cooldown so the next click can try again.
                 self.openai_tts_cooldown_until_ms =
                     if reason.contains("（404）") || reason.contains("鉴权失败") {
                         now_utc_ms() + 10 * 60 * 1000
-                    } else if reason.contains("缓存写入失败") {
-                        0
                     } else {
-                        now_utc_ms() + 60_000
+                        0
                     };
                 if self.tts_fallback_allowed {
                     let rate = self.profile.tts_rate.clamp(0.5, 1.5);

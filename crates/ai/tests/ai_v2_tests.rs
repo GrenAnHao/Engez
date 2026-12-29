@@ -26,7 +26,7 @@ async fn spawn_mock_server(reply: MockReply) -> (String, Arc<Mutex<Vec<(String, 
     let captured_bg = Arc::clone(&captured);
 
     tokio::spawn(async move {
-        if let Ok((mut socket, _)) = listener.accept().await {
+        while let Ok((mut socket, _)) = listener.accept().await {
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
             let mut header_end = None;

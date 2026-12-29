@@ -461,7 +461,7 @@ impl AppState {
                         url: trimmed.clone(),
                         dest_path: zip_tmp.clone(),
                         max_bytes: opts.max_zip_bytes,
-                        timeout_secs: 900,
+                        stall_timeout_secs: None,
                         cancel_flag: opts.cancel_flag.clone(),
                     },
                     move |downloaded, total| {

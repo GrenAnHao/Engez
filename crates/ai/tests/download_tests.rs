@@ -64,7 +64,7 @@ async fn streaming_download_hashes_bytes_and_reports_progress() {
             url: format!("http://{addr}/ecdict.zip"),
             dest_path: dest.clone(),
             max_bytes: 10 * 1024 * 1024,
-            timeout_secs: 10,
+            stall_timeout_secs: None,
             cancel_flag: None,
         },
         move |done, total| {
@@ -115,7 +115,7 @@ async fn cancel_from_progress_callback_removes_partial_file_immediately() {
                 url: format!("http://{addr}/slow.zip"),
                 dest_path: dest.clone(),
                 max_bytes: 50 * 1024 * 1024,
-                timeout_secs: 30,
+                stall_timeout_secs: None,
                 cancel_flag: Some(cancel_bg),
             },
             move |_, _| {
@@ -155,7 +155,7 @@ async fn oversize_content_length_and_streamed_cap_abort_cleanly() {
             url: format!("http://{a1}/big.zip"),
             dest_path: dest1.clone(),
             max_bytes: 1024,
-            timeout_secs: 5,
+            stall_timeout_secs: None,
             cancel_flag: None,
         },
         |_, _| {},
@@ -189,7 +189,7 @@ async fn oversize_content_length_and_streamed_cap_abort_cleanly() {
             url: format!("http://{a2}/stream.zip"),
             dest_path: dest2.clone(),
             max_bytes: 2048,
-            timeout_secs: 5,
+            stall_timeout_secs: None,
             cancel_flag: None,
         },
         |_, _| {},
@@ -205,7 +205,7 @@ async fn http_error_status_returns_retryable_error_without_file() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        if let Some(mut socket) = accept_and_read_headers(&listener).await {
+        while let Some(mut socket) = accept_and_read_headers(&listener).await {
             let resp =
                 b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad";
             let _ = socket.write_all(resp).await;
@@ -218,7 +218,7 @@ async fn http_error_status_returns_retryable_error_without_file() {
             url: format!("http://{addr}/x.zip"),
             dest_path: dest.clone(),
             max_bytes: 1024,
-            timeout_secs: 5,
+            stall_timeout_secs: None,
             cancel_flag: None,
         },
         |_, _| {},

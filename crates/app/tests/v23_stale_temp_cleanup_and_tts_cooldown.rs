@@ -1,0 +1,217 @@
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, SystemTime};
+
+use english_app::AppState;
+use english_app::events::AppEvent;
+use english_app::paths::{AppPaths, STALE_TEMP_MAX_AGE};
+use english_app::state_v2::friendly_tts_fallback_reason;
+use tempfile::tempdir;
+
+fn new_state(root: &Path) -> AppState {
+    AppState::new_with_paths(
+        AppPaths::from_root(root.to_path_buf()),
+        english_ai::AiConfig::default(),
+        Rc::new(antd_rune::NoopHost),
+    )
+}
+
+fn write_backdated(path: &Path, bytes: &[u8], age: Duration) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, bytes).unwrap();
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::now() - age).unwrap();
+}
+
+fn send_ev(state: &mut AppState, ev: AppEvent) {
+    state.event_tx.send(ev).unwrap();
+    state.drain_events();
+}
+
+#[test]
+fn startup_cleanup_removes_only_stale_app_temp_files_and_staging_dirs() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    paths.ensure_dirs().unwrap();
+    let old = Duration::from_secs(48 * 60 * 60); // 48h > 24h threshold
+    let fresh = Duration::from_secs(60);
+
+    // Stale app-owned temp files across every app-managed directory.
+    let stale_files: Vec<PathBuf> = vec![
+        paths.user_dir.join(".pre-import-old.tmp"),
+        paths.user_dir.join(".json-backup-old.tmp"),
+        paths.audio_dir.join(".import-old.tmp"),
+        paths.backup_dir.join(".backup.zip.tmp-1234"),
+        paths.dict_dir.join("ecdict-old.download.tmp"),
+        paths.dict_dir.join("ecdict.candidate-old.sqlite.tmp"),
+        paths.assets_dir.join("asr").join(".bin-download-old.tmp"),
+        paths.assets_dir.join("asr").join(".model-download-old.tmp"),
+        paths
+            .assets_dir
+            .join("asr")
+            .join("models")
+            .join(".model-old.tmp"),
+        paths.tts_cache_dir.join(".tts-old.tmp"),
+    ];
+    for (i, f) in stale_files.iter().enumerate() {
+        write_backdated(f, format!("stale-{i}").as_bytes(), old);
+    }
+
+    // Stale partial ASR staging directory (file-based staleness; dir mtime cannot be backdated portably).
+    let stale_staging = paths.assets_dir.join("asr").join(".asr-staging-old");
+    write_backdated(
+        &stale_staging.join("bin").join("whisper-cli"),
+        b"partial",
+        old,
+    );
+
+    // Must be preserved: fresh temp file, fresh staging dir, preserved rollback copy, real data.
+    let fresh_tmp = paths.user_dir.join(".pre-import-fresh.tmp");
+    write_backdated(&fresh_tmp, b"fresh", fresh);
+    let fresh_staging = paths.assets_dir.join("asr").join(".asr-staging-fresh");
+    write_backdated(
+        &fresh_staging.join("bin").join("whisper-cli"),
+        b"fresh",
+        fresh,
+    );
+    let preserved_prev = paths.user_dir.join(".user-data.db.prev-old.tmp");
+    write_backdated(&preserved_prev, b"valid old copy", old);
+    let pre_import_bak = paths.user_dir.join("user-data.db.pre-import.bak");
+    write_backdated(&pre_import_bak, b"snapshot", old);
+    let keep_wav = paths.audio_dir.join("keep.wav");
+    write_backdated(&keep_wav, b"RIFFdata", old);
+    let ecdict_db = paths.dict_dir.join("ecdict.sqlite");
+    write_backdated(&ecdict_db, b"db", old);
+    let asr_exe = paths.assets_dir.join("asr").join("whisper-cli");
+    write_backdated(&asr_exe, b"exe", old);
+
+    let report = paths.cleanup_stale_temp_files(STALE_TEMP_MAX_AGE);
+    assert_eq!(report.files_removed, stale_files.len(), "report={report:?}");
+    assert_eq!(report.dirs_removed, 1, "report={report:?}");
+    assert!(report.bytes_reclaimed > 0, "report={report:?}");
+
+    for f in &stale_files {
+        assert!(
+            !f.exists(),
+            "stale temp file must be removed: {}",
+            f.display()
+        );
+    }
+    assert!(!stale_staging.exists(), "stale staging dir must be removed");
+
+    assert!(fresh_tmp.exists(), "fresh temp file must be kept");
+    assert!(
+        fresh_staging.join("bin").join("whisper-cli").exists(),
+        "fresh staging dir must be kept"
+    );
+    assert!(
+        preserved_prev.exists(),
+        "preserved .prev- rollback copy must never be cleaned"
+    );
+    assert!(
+        pre_import_bak.exists(),
+        "pre-import snapshot must never be cleaned"
+    );
+    assert!(keep_wav.exists(), "user recordings must never be cleaned");
+    assert!(
+        ecdict_db.exists(),
+        "installed dictionary must never be cleaned"
+    );
+    assert!(
+        asr_exe.exists(),
+        "installed ASR binary must never be cleaned"
+    );
+
+    // A second pass is a no-op (idempotent).
+    let again = paths.cleanup_stale_temp_files(STALE_TEMP_MAX_AGE);
+    assert_eq!(again, Default::default());
+}
+
+#[test]
+fn tts_cooldown_only_for_unrecoverable_errors_and_transient_failures_retry_immediately() {
+    // Unrecoverable endpoint/auth failures keep the long 10-minute cooldown.
+    for err in [
+        "AI HTTP error 404: {\"error\":{\"type\":\"not_found_error\"}}",
+        "AI HTTP error 401: {\"error\":{\"message\":\"invalid_api_key\"}}",
+        "AI HTTP error 403: forbidden",
+    ] {
+        let (_, cd_ms) = friendly_tts_fallback_reason(err);
+        assert_eq!(
+            cd_ms,
+            10 * 60 * 1000,
+            "unrecoverable error must cool down: {err}"
+        );
+    }
+    // Transient failures were already retried automatically and must not enter a cooldown.
+    for err in [
+        "AI HTTP error 429: rate limited",
+        "AI request timed out after 30s",
+        "AI HTTP error 500: internal server error",
+        "AI network error: connection reset by peer",
+        "AI HTTP error 502: bad gateway",
+    ] {
+        let (_, cd_ms) = friendly_tts_fallback_reason(err);
+        assert_eq!(cd_ms, 0, "transient error must not cool down: {err}");
+    }
+
+    let dir = tempdir().unwrap();
+    let mut state = new_state(dir.path());
+
+    // Transient timeout fallback: no cooldown, so the next click retries online TTS.
+    send_ev(
+        &mut state,
+        AppEvent::TtsFallbackLocal {
+            text: "hello".to_owned(),
+            reason: "在线语音请求超时，已自动回退本地语音".to_owned(),
+            line_idx: None,
+        },
+    );
+    assert_eq!(
+        state.openai_tts_cooldown_until_ms, 0,
+        "timeout fallback must not set the long cooldown"
+    );
+    // 429 fallback: still no cooldown.
+    send_ev(
+        &mut state,
+        AppEvent::TtsFallbackLocal {
+            text: "hello".to_owned(),
+            reason: "在线语音请求过于频繁（限流），已自动回退本地语音".to_owned(),
+            line_idx: None,
+        },
+    );
+    assert_eq!(state.openai_tts_cooldown_until_ms, 0);
+
+    // Unrecoverable 404 fallback: enters the 10-minute cooldown.
+    let before = english_app::state::now_utc_ms();
+    send_ev(
+        &mut state,
+        AppEvent::TtsFallbackLocal {
+            text: "hello".to_owned(),
+            reason: "当前 AI 接口不支持语音合成（404），已自动改用本地语音；如需在线语音请在「成长与设置」配置支持 TTS 的接口，或将语音模式切为本地".to_owned(),
+            line_idx: None,
+        },
+    );
+    assert!(
+        state.openai_tts_cooldown_until_ms >= before + 9 * 60 * 1000,
+        "404 must set the long cooldown, got {}",
+        state.openai_tts_cooldown_until_ms
+    );
+
+    // Auth failure fallback also enters the long cooldown.
+    state.openai_tts_cooldown_until_ms = 0;
+    let before = english_app::state::now_utc_ms();
+    send_ev(
+        &mut state,
+        AppEvent::TtsFallbackLocal {
+            text: "hello".to_owned(),
+            reason: "在线语音鉴权失败（请检查 API Key 与 TTS 权限），已自动回退本地语音".to_owned(),
+            line_idx: None,
+        },
+    );
+    assert!(
+        state.openai_tts_cooldown_until_ms >= before + 9 * 60 * 1000,
+        "auth failure must set the long cooldown"
+    );
+}

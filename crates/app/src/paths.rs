@@ -19,6 +19,64 @@ pub const DICT_DIR_NAME: &str = "dict";
 pub const ECDICT_DB_FILE_NAME: &str = "ecdict.sqlite";
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 
+/// Age threshold before an app-owned `.tmp`/staging leftover is considered abandoned by a
+/// crashed or killed process.
+pub const STALE_TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Result of the startup stale-temp cleanup pass (best-effort; failures are skipped).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StaleTempCleanupReport {
+    pub files_removed: usize,
+    pub dirs_removed: usize,
+    pub bytes_reclaimed: u64,
+}
+
+/// Returns whether a file name is an app-owned temporary file that may be cleaned once stale.
+/// Preserved rollback copies (`.foo.prev-<uuid>.tmp`) are deliberately excluded: they only exist
+/// after an extreme Windows replace failure and hold a valid previous backup.
+fn is_stale_temp_entry_file_name(name: &str) -> bool {
+    if name.contains(".prev-") {
+        return false;
+    }
+    if (name.starts_with("ecdict-") && name.ends_with(".download.tmp"))
+        || (name.starts_with("ecdict.candidate-") && name.ends_with(".sqlite.tmp"))
+    {
+        return true;
+    }
+    name.starts_with('.') && (name.ends_with(".tmp") || name.contains(".tmp-"))
+}
+
+fn is_stale_staging_dir_name(name: &str) -> bool {
+    name.starts_with(".asr-staging-")
+}
+
+/// Newest modification time among the files inside a staging dir (falling back to the dir's own
+/// mtime when empty). File-based so a crashed partial install is recognized on every platform,
+/// including Windows where std cannot set a directory's mtime.
+fn staging_dir_newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    fn walk(dir: &Path, newest: &mut Option<std::time::SystemTime>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                walk(&entry.path(), newest);
+            } else if file_type.is_file()
+                && let Ok(modified) = entry.metadata().and_then(|m| m.modified())
+                && newest.is_none_or(|n| modified > n)
+            {
+                *newest = Some(modified);
+            }
+        }
+    }
+    let mut newest = None;
+    walk(dir, &mut newest);
+    newest.or_else(|| std::fs::metadata(dir).ok().and_then(|m| m.modified().ok()))
+}
+
 static DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 static USER_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
@@ -192,6 +250,66 @@ impl AppPaths {
             }
         }
         Ok((removed, reclaimed))
+    }
+
+    /// Best-effort cleanup of abandoned temp files / staging dirs left behind by interrupted
+    /// downloads, exports, imports or offline-ASR installs. Only app-owned temp naming patterns
+    /// inside app-managed directories older than `max_age` are removed; preserved rollback copies
+    /// and non-temp user data are never touched. Intended to run on a background blocking task.
+    pub fn cleanup_stale_temp_files(&self, max_age: std::time::Duration) -> StaleTempCleanupReport {
+        let mut report = StaleTempCleanupReport::default();
+        let asr_root = self.assets_dir.join("asr");
+        let asr_models = asr_root.join("models");
+        let dirs: [PathBuf; 7] = [
+            self.user_dir.clone(),
+            self.audio_dir.clone(),
+            self.backup_dir.clone(),
+            self.dict_dir.clone(),
+            asr_root,
+            asr_models,
+            self.tts_cache_dir.clone(),
+        ];
+        for dir in &dirs {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if file_type.is_file() {
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    let Ok(modified) = meta.modified() else {
+                        continue;
+                    };
+                    let Ok(age) = std::time::SystemTime::now().duration_since(modified) else {
+                        continue;
+                    };
+                    if age >= max_age
+                        && is_stale_temp_entry_file_name(&name)
+                        && std::fs::remove_file(&path).is_ok()
+                    {
+                        report.files_removed += 1;
+                        report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(meta.len());
+                    }
+                } else if file_type.is_dir() && is_stale_staging_dir_name(&name) {
+                    let Some(newest) = staging_dir_newest_mtime(&path) else {
+                        continue;
+                    };
+                    let Ok(age) = std::time::SystemTime::now().duration_since(newest) else {
+                        continue;
+                    };
+                    if age >= max_age && std::fs::remove_dir_all(&path).is_ok() {
+                        report.dirs_removed += 1;
+                    }
+                }
+            }
+        }
+        report
     }
 
     /// Copies an external audio file into `<audio_dir>/<uuid>.<ext>` and returns the destination path.
