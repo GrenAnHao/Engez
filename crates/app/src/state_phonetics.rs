@@ -11,7 +11,7 @@ use english_core::{
 use english_storage::seeds;
 use uuid::Uuid;
 
-use crate::events::AppEvent;
+use crate::events::{AppEvent, ErrorScope};
 use crate::state::{AppState, NavRoute, PracticeTab, now_utc_ms};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -288,14 +288,30 @@ impl AppState {
                     .map_err(|e| e.to_string())
             })
             .await;
-            if let Ok(Ok(prog)) = res {
-                let _ = tx.send(AppEvent::PhoneticsProgressUpdated {
-                    progress: vec![prog],
-                    confusion: None,
-                });
-                if let Some(w) = waker {
-                    w();
+            match res {
+                Ok(Ok(prog)) => {
+                    let _ = tx.send(AppEvent::PhoneticsProgressUpdated {
+                        progress: vec![prog],
+                        confusion: None,
+                    });
                 }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Global,
+                        message: format!("音素播放次数保存失败：{message}"),
+                        retryable: true,
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Global,
+                        message: format!("音素播放次数后台任务异常：{join_err}"),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
             }
         });
     }
@@ -312,14 +328,30 @@ impl AppState {
                     .map_err(|e| e.to_string())
             })
             .await;
-            if let Ok(Ok(prog)) = res {
-                let _ = tx.send(AppEvent::PhoneticsProgressUpdated {
-                    progress: vec![prog],
-                    confusion: None,
-                });
-                if let Some(w) = waker {
-                    w();
+            match res {
+                Ok(Ok(prog)) => {
+                    let _ = tx.send(AppEvent::PhoneticsProgressUpdated {
+                        progress: vec![prog],
+                        confusion: None,
+                    });
                 }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Global,
+                        message: format!("音素掌握度保存失败：{message}"),
+                        retryable: true,
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Global,
+                        message: format!("音素掌握度后台任务异常：{join_err}"),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
             }
         });
     }
@@ -644,14 +676,30 @@ impl AppState {
                     .map_err(|e| e.to_string())
             })
             .await;
-            if let Ok(Ok((pa, pb, conf))) = res {
-                let _ = tx.send(AppEvent::PhoneticsProgressUpdated {
-                    progress: vec![pa, pb],
-                    confusion: Some(conf),
-                });
-                if let Some(w) = waker {
-                    w();
+            match res {
+                Ok(Ok((pa, pb, conf))) => {
+                    let _ = tx.send(AppEvent::PhoneticsProgressUpdated {
+                        progress: vec![pa, pb],
+                        confusion: Some(conf),
+                    });
                 }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Global,
+                        message: format!("辨音练习结果保存失败：{message}"),
+                        retryable: true,
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Global,
+                        message: format!("辨音练习结果后台任务异常：{join_err}"),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
             }
         });
     }
@@ -718,6 +766,9 @@ impl AppState {
                 answers: summary.answers.clone(),
                 created_at: now_utc_ms(),
             };
+            // Keep the locally computed summary visible for the result screen; only the
+            // persisted history list (`diagnostics`) is gated on `PhoneticsDiagnosticSaved`.
+            // Persistence failures are surfaced via `AppEvent::Error` below.
             self.phonetics.diagnostic_summary = Some(summary);
             let storage = Arc::clone(&self.storage);
             let tx = self.event_tx.clone();
@@ -730,11 +781,27 @@ impl AppState {
                     Ok::<_, String>(rec)
                 })
                 .await;
-                if let Ok(Ok(saved)) = res {
-                    let _ = tx.send(AppEvent::PhoneticsDiagnosticSaved { record: saved });
-                    if let Some(w) = waker {
-                        w();
+                match res {
+                    Ok(Ok(saved)) => {
+                        let _ = tx.send(AppEvent::PhoneticsDiagnosticSaved { record: saved });
                     }
+                    Ok(Err(message)) => {
+                        let _ = tx.send(AppEvent::Error {
+                            scope: ErrorScope::Global,
+                            message: format!("音标诊断结果保存失败：{message}"),
+                            retryable: true,
+                        });
+                    }
+                    Err(join_err) => {
+                        let _ = tx.send(AppEvent::Error {
+                            scope: ErrorScope::Global,
+                            message: format!("音标诊断结果后台任务异常：{join_err}"),
+                            retryable: true,
+                        });
+                    }
+                }
+                if let Some(w) = waker {
+                    w();
                 }
             });
         }
@@ -756,19 +823,50 @@ impl AppState {
                 st.get_learner_profile().map_err(|e| e.to_string())
             })
             .await;
-            if let Ok(Ok(Some(profile))) = res {
-                let _ = tx.send(AppEvent::ProfileSaved {
-                    profile,
-                    toast: if done {
-                        Some("已标记音标入门完成".to_owned())
-                    } else {
-                        None
-                    },
-                    refresh: false,
-                });
-                if let Some(w) = waker {
-                    w();
+            match res {
+                Ok(Ok(Some(profile))) => {
+                    let _ = tx.send(AppEvent::ProfileSaved {
+                        profile,
+                        toast: if done {
+                            Some("已标记音标入门完成".to_owned())
+                        } else {
+                            None
+                        },
+                        refresh: false,
+                    });
                 }
+                Ok(Ok(None)) => {
+                    // Writing succeeded but the profile row could not be read back; report
+                    // explicitly so the caller does not treat it as a confirmed save.
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Global,
+                        message:
+                            "音标入门标记保存失败：未读取到学习者档案（本地显示将在下次快照同步）"
+                                .to_owned(),
+                        retryable: true,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Global,
+                        message: format!(
+                            "音标入门标记保存失败：{message}（本地显示将在下次快照同步）"
+                        ),
+                        retryable: true,
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Global,
+                        message: format!(
+                            "音标入门标记后台任务异常：{join_err}（本地显示将在下次快照同步）"
+                        ),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
             }
         });
     }

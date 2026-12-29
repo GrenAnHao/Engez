@@ -1,6 +1,6 @@
 use english_audio::{AudioAnalysis, ContourComparison, analyze_audio_file, compare_contours};
 use english_core::{
-    DictationDiff, IntonationGuide, MistakeErrorTag, MistakeSource, ShadowingAttempt,
+    DictationDiff, IntonationGuide, Mistake, MistakeErrorTag, MistakeSource, ShadowingAttempt,
     ShadowingSourceKind, WeakPhonemeHint, build_intonation_guide, canonical_pair_key,
     compare_dictation, extract_weak_phonemes_for_words,
 };
@@ -392,9 +392,9 @@ impl AppState {
                     missed_words: Vec::new(),
                     created_at: now_ms,
                 };
-                if let Ok(st) = storage.lock() {
-                    let _ = st.insert_shadowing_attempt(&attempt);
-                }
+                let st = storage.lock().map_err(|e| format!("数据库锁异常：{e}"))?;
+                st.insert_shadowing_attempt(&attempt)
+                    .map_err(|e| format!("跟读记录写入数据库失败（{e}）"))?;
                 Ok((ref_analysis, user_analysis, comparison, ref_notice, attempt))
             })
             .await;
@@ -648,11 +648,61 @@ impl AppState {
             self.phoneme_catalog(),
             self.minimal_pair_packs(),
         );
+        let missed_words = diff.missing_words.clone();
         self.shadowing.asr_status = ShadowingAsrStatus::Ready {
-            transcript,
+            transcript: transcript.clone(),
             diff,
             weak_phonemes,
         };
+
+        for a in self.shadowing_attempts.iter_mut() {
+            if a.id == attempt_id {
+                a.transcript = Some(transcript.clone());
+                a.missed_words = missed_words.clone();
+            }
+        }
+        for a in self.shadowing.recent_attempts.iter_mut() {
+            if a.id == attempt_id {
+                a.transcript = Some(transcript.clone());
+                a.missed_words = missed_words.clone();
+            }
+        }
+
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                st.update_shadowing_attempt_transcript(
+                    attempt_id,
+                    Some(transcript.as_str()),
+                    &missed_words,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: crate::events::ErrorScope::Global,
+                        message: format!("跟读转写文本保存到数据库失败：{e}"),
+                        retryable: true,
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: crate::events::ErrorScope::Global,
+                        message: format!("跟读转写落库后台任务异常：{join_err}"),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
     }
 
     pub fn shadowing_save_missed_words_to_mistakes(&mut self) {
@@ -668,9 +718,11 @@ impl AppState {
             _ => Vec::new(),
         };
         let now_ms = now_utc_ms();
-        let mut added = 0usize;
+        let mut to_save: Vec<(String, Mistake)> = Vec::new();
         for w in missed {
             let key = w.to_ascii_lowercase();
+            // Insert into `saved_missed_words` now as an in-flight placeholder so rapid repeat
+            // clicks do not submit duplicates; failed keys are released when results arrive.
             if !self.shadowing.saved_missed_words.insert(key.clone()) {
                 continue;
             }
@@ -693,12 +745,93 @@ impl AppState {
                 None,
                 now_ms,
             );
-            self.capture_mistake_async(m, None, None);
-            added += 1;
+            to_save.push((key, m));
         }
-        if added > 0 {
-            self.messages
-                .success(format!("已将 {added} 个漏读/误读词加入错题本"));
+        if to_save.is_empty() {
+            return;
+        }
+
+        let total_count = to_save.len();
+        let all_keys: Vec<String> = to_save.iter().map(|(k, _)| k.clone()).collect();
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let mut saved_count = 0usize;
+                let mut failed_keys = Vec::new();
+                match storage.lock() {
+                    Ok(st) => {
+                        for (key, m) in &to_save {
+                            match st.record_or_bump_mistake(m) {
+                                Ok(_) => saved_count += 1,
+                                Err(_) => failed_keys.push(key.clone()),
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        failed_keys.extend(to_save.iter().map(|(k, _)| k.clone()));
+                    }
+                }
+                (saved_count, failed_keys)
+            })
+            .await;
+
+            let (saved_count, failed_keys) = match res {
+                Ok(outcome) => outcome,
+                Err(_) => (0, all_keys),
+            };
+            let _ = tx.send(AppEvent::ShadowingMissedWordsCaptureFinished {
+                requested: total_count,
+                saved_count,
+                failed_keys,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn apply_shadowing_missed_words_finished(
+        &mut self,
+        requested: usize,
+        saved_count: usize,
+        failed_keys: Vec<String>,
+    ) {
+        for key in &failed_keys {
+            self.shadowing.saved_missed_words.remove(key);
+        }
+        self.refresh_mistakes();
+
+        let failed_count = failed_keys.len();
+        if failed_count == 0 {
+            if saved_count > 0 {
+                self.logger.info(&format!(
+                    "漏读词加入错题本完成：请求 {requested} 个，成功 {saved_count} 个"
+                ));
+                self.messages
+                    .success(format!("已将 {saved_count} 个漏读/误读词加入错题本"));
+            } else {
+                self.logger.info(&format!(
+                    "漏读词加入错题本完成：请求 {requested} 个，无新增写入"
+                ));
+                self.messages.info("所选漏读词已在错题本中");
+            }
+        } else if saved_count == 0 {
+            self.logger.error(&format!(
+                "漏读词加入错题本全部失败：请求 {requested} 个，成功 0 个，失败 {failed_count} 个"
+            ));
+            self.messages.error(format!(
+                "将漏读词加入错题本失败（{failed_count} 个未写入，请重试）"
+            ));
+        } else {
+            self.logger.error(&format!(
+                "漏读词加入错题本部分失败：请求 {requested} 个，成功 {saved_count} 个，失败 {failed_count} 个"
+            ));
+            self.messages.warning(format!(
+                "漏读词部分加入错题本：成功 {saved_count} 个，失败 {failed_count} 个（可重试）"
+            ));
         }
     }
 

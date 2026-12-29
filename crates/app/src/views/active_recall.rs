@@ -913,6 +913,22 @@ fn render_inner(
                 WarmupDrillKind::Typing | WarmupDrillKind::Voice
             );
 
+        let rating_pending = if is_guided {
+            s.guided
+                .as_ref()
+                .and_then(|g| g.warmup_queue.first())
+                .map(|c| {
+                    s.guided_warmup_last_rated_card == Some(c.id)
+                        && s.review_rating_pending.contains(&c.id)
+                })
+                .unwrap_or(false)
+        } else {
+            s.current_review
+                .as_ref()
+                .map(|c| s.review_rating_pending.contains(&c.id))
+                .unwrap_or(false)
+        };
+
         let make_rate_btn = |rating: Rating, base_label: &str, key: &str, is_danger: bool| {
             let label = if rating == suggested {
                 format!("{base_label}（推荐）")
@@ -933,6 +949,9 @@ fn render_inner(
             }
             if rating == suggested {
                 btn = btn.primary();
+            }
+            if rating_pending {
+                btn = btn.disabled(true);
             }
             btn.build(ui)
         };

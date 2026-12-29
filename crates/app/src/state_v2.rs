@@ -224,6 +224,14 @@ pub struct GuidedSessionState {
     pub final_score: Option<i32>,
 }
 
+/// Snapshot captured before a guided warmup card is optimistically rated so a failed
+/// database write can restore the queue order, completion count, and session step exactly.
+#[derive(Debug, Clone)]
+pub struct GuidedWarmupRateSnapshot {
+    pub previous_gs: GuidedSessionState,
+    pub previous_unit_progress: Option<UnitProgress>,
+}
+
 impl GuidedSessionState {
     pub fn active_drill_indices(&self) -> Vec<usize> {
         let total = self.unit.payload.exercises.len();
@@ -909,7 +917,8 @@ impl AppState {
                 st.upsert_learner_profile(&profile)
                     .map_err(|e| e.to_string())?;
                 if refresh && let Some(ref wb_id) = profile.active_wordbook_id {
-                    let _ = st.enroll_wordbook(wb_id, profile.updated_at);
+                    st.enroll_wordbook(wb_id, profile.updated_at)
+                        .map_err(|e| e.to_string())?;
                 }
                 Ok(profile)
             })
@@ -2011,6 +2020,13 @@ impl AppState {
         }) else {
             return;
         };
+        // Block repeat clicks/keys on the same still-pending prompt, while still allowing
+        // legitimate cycling through the queue (A -> B -> A) once another card was rated.
+        if self.guided_warmup_last_rated_card == Some(card.id)
+            && self.review_rating_pending.contains(&card.id)
+        {
+            return;
+        }
         let now_ms = now_utc_ms();
         let outcome = match schedule(
             &card,
@@ -2024,6 +2040,13 @@ impl AppState {
                 return;
             }
         };
+        if let Some(gs) = self.guided.as_ref() {
+            let snapshot = GuidedWarmupRateSnapshot {
+                previous_gs: gs.clone(),
+                previous_unit_progress: self.unit_progress.get(&gs.unit.id).cloned(),
+            };
+            self.guided_rate_snapshots.insert(card.id, snapshot);
+        }
         let review = Review {
             id: Uuid::new_v4(),
             card_id: card.id,
@@ -2064,38 +2087,57 @@ impl AppState {
         } else {
             self.refresh_guided_warmup_challenge();
         }
+        self.review_rating_pending.insert(card.id);
+        self.guided_warmup_last_rated_card = Some(card.id);
+        let card_id = card.id;
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<i64, String> {
                 let st = storage.lock().map_err(|e| e.to_string())?;
-                st.update_card_schedule_full(
-                    outcome.card_id,
-                    outcome.next_due_ms,
-                    outcome.stability,
-                    outcome.difficulty,
-                    outcome.reps,
-                    outcome.lapses,
-                    outcome.last_review,
-                )
-                .map_err(|e| e.to_string())?;
-                st.insert_review(&review).map_err(|e| e.to_string())?;
+                st.record_card_review_tx(&outcome, &review)
+                    .map_err(|e| e.to_string())?;
                 Ok(outcome.next_due_ms)
             })
             .await;
-            if let Ok(Ok(next_due_ms)) = res {
-                let _ = tx.send(AppEvent::CardRated {
-                    card_id: card.id,
-                    next_due_ms,
-                    requeue_card: None,
-                    from_review_queue: false,
-                });
+            match res {
+                Ok(Ok(next_due_ms)) => {
+                    let _ = tx.send(AppEvent::CardRated {
+                        card_id,
+                        next_due_ms,
+                        requeue_card: None,
+                        from_review_queue: false,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::CardRatingFailed { card_id, message });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::CardRatingFailed {
+                        card_id,
+                        message: format!("热身评分后台任务异常：{join_err}"),
+                    });
+                }
             }
             if let Some(w) = waker {
                 w();
             }
         });
+    }
+
+    pub(crate) fn apply_guided_warmup_rate_rollback(&mut self, snap: GuidedWarmupRateSnapshot) {
+        let unit_id = snap.previous_gs.unit.id.clone();
+        self.guided = Some(snap.previous_gs);
+        match snap.previous_unit_progress {
+            Some(progress) => {
+                self.unit_progress.insert(unit_id, progress);
+            }
+            None => {
+                self.unit_progress.remove(&unit_id);
+            }
+        }
+        self.refresh_guided_warmup_challenge();
     }
 
     pub fn guided_check_exercise(&mut self, ex_id: &str, user_answer: String) {
@@ -2561,6 +2603,7 @@ impl AppState {
             return;
         }
         let now_ms = now_utc_ms();
+        let previous_ws: Option<UserWordState> = self.word_states.get(&clean).cloned();
         self.apply_optimistic_word_familiarity(
             &clean,
             &surface_sample,
@@ -2569,6 +2612,7 @@ impl AppState {
             now_ms,
         );
 
+        let fail_lemma = clean.clone();
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
@@ -2587,8 +2631,24 @@ impl AppState {
                 .map_err(|e| e.to_string())
             })
             .await;
-            if let Ok(Ok(saved)) = res {
-                let _ = tx.send(AppEvent::WordStateUpdated(saved));
+            match res {
+                Ok(Ok(saved)) => {
+                    let _ = tx.send(AppEvent::WordStateUpdated(saved));
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::WordStateWriteFailed {
+                        lemma: fail_lemma,
+                        previous: previous_ws,
+                        message: format!("词态保存失败：{message}"),
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::WordStateWriteFailed {
+                        lemma: fail_lemma,
+                        previous: previous_ws,
+                        message: format!("词态保存失败（后台任务异常）：{join_err}"),
+                    });
+                }
             }
             if let Some(w) = waker {
                 w();
@@ -2627,49 +2687,48 @@ impl AppState {
             let res = tokio::task::spawn_blocking(
                 move || -> Result<(String, bool, UserWordState), String> {
                     let st = storage.lock().map_err(|e| e.to_string())?;
-                    let saved_state = st
-                        .set_word_familiarity(
+                    st.with_transaction(|st| {
+                        let saved_state = st.set_word_familiarity(
                             &clean,
                             surface_sample.as_deref(),
                             WordFamiliarity::Learning,
                             true,
                             true,
                             now_ms,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    let (resolved_meaning, resolved_example) =
-                        if meaning.trim().is_empty() || meaning.trim() == "待补充释义" {
-                            let entry = st.lookup_lexicon(&clean).ok().flatten();
-                            let m = entry
-                                .as_ref()
-                                .and_then(|e| {
-                                    let zh = e.zh_meaning.trim();
-                                    if !zh.is_empty() {
-                                        Some(zh.to_owned())
-                                    } else {
-                                        e.en_brief
-                                            .as_deref()
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .map(ToOwned::to_owned)
-                                    }
-                                })
-                                .unwrap_or_else(|| "待补充释义".to_owned());
-                            let ex = example.or_else(|| entry.and_then(|e| e.example_en));
-                            (m, ex)
-                        } else {
-                            (meaning.trim().to_owned(), example)
-                        };
-                    let (_item, _card, created) = st
-                        .ensure_word_card(
+                        )?;
+                        let (resolved_meaning, resolved_example) =
+                            if meaning.trim().is_empty() || meaning.trim() == "待补充释义" {
+                                let entry = st.lookup_lexicon(&clean).ok().flatten();
+                                let m = entry
+                                    .as_ref()
+                                    .and_then(|e| {
+                                        let zh = e.zh_meaning.trim();
+                                        if !zh.is_empty() {
+                                            Some(zh.to_owned())
+                                        } else {
+                                            e.en_brief
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(ToOwned::to_owned)
+                                        }
+                                    })
+                                    .unwrap_or_else(|| "待补充释义".to_owned());
+                                let ex = example.or_else(|| entry.and_then(|e| e.example_en));
+                                (m, ex)
+                            } else {
+                                (meaning.trim().to_owned(), example)
+                            };
+                        let (_item, _card, created) = st.ensure_word_card(
                             &clean,
                             &resolved_meaning,
                             resolved_example.as_deref(),
                             tags.as_deref(),
                             now_ms,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    Ok((clean, created, saved_state))
+                        )?;
+                        Ok((clean, created, saved_state))
+                    })
+                    .map_err(|e| e.to_string())
                 },
             )
             .await;
@@ -2733,52 +2792,51 @@ impl AppState {
             let res = tokio::task::spawn_blocking(
                 move || -> Result<(usize, usize, Vec<UserWordState>), String> {
                     let st = storage.lock().map_err(|e| e.to_string())?;
-                    let mut seen = HashSet::new();
-                    let mut created_count = 0usize;
-                    let mut existing_count = 0usize;
-                    let mut word_states = Vec::new();
-                    for kv in key_vocab {
-                        let clean = kv.lemma.trim().to_ascii_lowercase();
-                        if clean.is_empty() || !seen.insert(clean.clone()) {
-                            continue;
-                        }
-                        let saved_state = st
-                            .set_word_familiarity(
+                    st.with_transaction(|st| {
+                        let mut seen = HashSet::new();
+                        let mut created_count = 0usize;
+                        let mut existing_count = 0usize;
+                        let mut word_states = Vec::new();
+                        for kv in &key_vocab {
+                            let clean = kv.lemma.trim().to_ascii_lowercase();
+                            if clean.is_empty() || !seen.insert(clean.clone()) {
+                                continue;
+                            }
+                            let saved_state = st.set_word_familiarity(
                                 &clean,
                                 Some(&kv.phrase),
                                 WordFamiliarity::Learning,
                                 true,
                                 true,
                                 now_ms,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        let resolved_meaning = if kv.meaning.trim().is_empty() {
-                            st.lookup_lexicon(&clean)
-                                .ok()
-                                .flatten()
-                                .map(|e| e.zh_meaning)
-                                .filter(|m| !m.trim().is_empty())
-                                .unwrap_or_else(|| "待补充释义".to_owned())
-                        } else {
-                            kv.meaning.trim().to_owned()
-                        };
-                        let (_item, _card, created) = st
-                            .ensure_word_card(
+                            )?;
+                            let resolved_meaning = if kv.meaning.trim().is_empty() {
+                                st.lookup_lexicon(&clean)
+                                    .ok()
+                                    .flatten()
+                                    .map(|e| e.zh_meaning)
+                                    .filter(|m| !m.trim().is_empty())
+                                    .unwrap_or_else(|| "待补充释义".to_owned())
+                            } else {
+                                kv.meaning.trim().to_owned()
+                            };
+                            let (_item, _card, created) = st.ensure_word_card(
                                 &clean,
                                 &resolved_meaning,
                                 kv.note.as_deref(),
                                 Some("unit"),
                                 now_ms,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        if created {
-                            created_count += 1;
-                        } else {
-                            existing_count += 1;
+                            )?;
+                            if created {
+                                created_count += 1;
+                            } else {
+                                existing_count += 1;
+                            }
+                            word_states.push(saved_state);
                         }
-                        word_states.push(saved_state);
-                    }
-                    Ok((created_count, existing_count, word_states))
+                        Ok((created_count, existing_count, word_states))
+                    })
+                    .map_err(|e| e.to_string())
                 },
             )
             .await;
@@ -3145,17 +3203,36 @@ impl AppState {
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<Card, String> {
                 let st = storage.lock().map_err(|e| e.to_string())?;
-                st.insert_item(&item).map_err(|e| e.to_string())?;
-                st.insert_card(&card).map_err(|e| e.to_string())?;
-                Ok(card)
+                st.with_transaction(|st| {
+                    st.insert_item(&item)?;
+                    st.insert_card(&card)?;
+                    Ok(card)
+                })
+                .map_err(|e| e.to_string())
             })
             .await;
-            if let Ok(Ok(card)) = res {
-                let _ = tx.send(AppEvent::DictationCardCreated {
-                    segment_id: Uuid::nil(),
-                    card,
-                    diff,
-                });
+            match res {
+                Ok(Ok(card)) => {
+                    let _ = tx.send(AppEvent::DictationCardCreated {
+                        segment_id: Uuid::nil(),
+                        card,
+                        diff,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Guided,
+                        message: format!("生成听力错题卡保存失败：{message}"),
+                        retryable: true,
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Guided,
+                        message: format!("生成听力错题卡后台任务异常：{join_err}"),
+                        retryable: true,
+                    });
+                }
             }
             if let Some(w) = waker {
                 w();
