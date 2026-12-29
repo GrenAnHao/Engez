@@ -412,4 +412,7 @@ pub enum ErrorScope {
     Roleplay,
     Tts,
     Settings,
+    Export,
+    Import,
+    AiTest,
 }

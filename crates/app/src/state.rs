@@ -421,6 +421,7 @@ pub struct AppState {
     // JSON export & restore state
     pub export_status: AsyncStatus<PathBuf>,
     pub import_status: AsyncStatus<ImportBackupReport>,
+    pub pending_restore_path: Option<PathBuf>,
 }
 
 impl AppState {
@@ -687,6 +688,7 @@ impl AppState {
             selected_input_device_id,
             export_status: AsyncStatus::Idle,
             import_status: AsyncStatus::Idle,
+            pending_restore_path: None,
         }
     }
 
@@ -2127,13 +2129,24 @@ impl AppState {
                         message: message.clone(),
                         retryable,
                     };
+                } else if scope == ErrorScope::Export {
+                    self.export_status = AsyncStatus::Error {
+                        message: message.clone(),
+                        retryable,
+                    };
+                } else if scope == ErrorScope::Import {
+                    self.import_status = AsyncStatus::Error {
+                        message: message.clone(),
+                        retryable,
+                    };
+                } else if scope == ErrorScope::AiTest {
+                    self.settings_draft.test_status = AsyncStatus::Error {
+                        message: message.clone(),
+                        retryable,
+                    };
                 } else if scope == ErrorScope::Settings {
-                    if self.import_status.is_loading() {
-                        self.import_status = AsyncStatus::Error {
-                            message: message.clone(),
-                            retryable,
-                        };
-                    } else {
+                    // Legacy fallback only; never guess import vs AI-test from import_status.
+                    if self.settings_draft.test_status.is_loading() {
                         self.settings_draft.test_status = AsyncStatus::Error {
                             message: message.clone(),
                             retryable,
@@ -4246,14 +4259,14 @@ impl AppState {
                 }
                 Ok(Err(message)) => {
                     let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Stats,
+                        scope: ErrorScope::Global,
                         message,
                         retryable: true,
                     });
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Stats,
+                        scope: ErrorScope::Global,
                         message: e.to_string(),
                         retryable: true,
                     });
@@ -4349,6 +4362,11 @@ impl AppState {
     }
 
     pub fn export_all_data_to_path(&mut self, out_path: PathBuf) {
+        if self.export_status.is_loading() || self.import_status.is_loading() {
+            self.messages
+                .warning("当前有导入或导出正在进行，请稍后再导出");
+            return;
+        }
         self.export_status = AsyncStatus::Loading("正在导出全部数据...".to_owned());
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
@@ -4356,17 +4374,12 @@ impl AppState {
 
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-                let json = {
+                let export = {
                     let st = storage.lock().map_err(|e| e.to_string())?;
-                    st.export_all_json(now_utc_ms())
-                        .map_err(|e| e.to_string())?
+                    st.export_all(now_utc_ms()).map_err(|e| e.to_string())?
                 };
-                if let Some(parent) = out_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                std::fs::write(&out_path, json).map_err(|e| e.to_string())?;
+                english_storage::write_database_export_json_to_path(&export, &out_path)
+                    .map_err(|e| e.to_string())?;
                 Ok(out_path)
             })
             .await;
@@ -4377,14 +4390,14 @@ impl AppState {
                 }
                 Ok(Err(message)) => {
                     let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Stats,
+                        scope: ErrorScope::Export,
                         message,
                         retryable: true,
                     });
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Stats,
+                        scope: ErrorScope::Export,
                         message: e.to_string(),
                         retryable: true,
                     });

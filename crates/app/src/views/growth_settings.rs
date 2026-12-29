@@ -1214,6 +1214,14 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
         ),
     };
     let export_feedback = match &s.export_status {
+        AsyncStatus::Idle => None,
+        AsyncStatus::Loading(msg) => Some(
+            Alert::new(msg)
+                .key("set-export-loading")
+                .alert_type(AlertType::Info)
+                .show_icon(true)
+                .build(ui),
+        ),
         AsyncStatus::Ready(path) => Some(
             Alert::new(format!("最近导出：{}", path.display()))
                 .key("set-export-success")
@@ -1221,8 +1229,46 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                 .show_icon(true)
                 .build(ui),
         ),
-        _ => None,
+        AsyncStatus::Error { message, .. } => Some(
+            Alert::new(format!("导出失败：{message}"))
+                .key("set-export-error")
+                .alert_type(AlertType::Error)
+                .show_icon(true)
+                .build(ui),
+        ),
     };
+    let backup_busy = s.import_status.is_loading() || s.export_status.is_loading();
+    let restore_confirm_banner = s.pending_restore_path.as_ref().map(|pending| {
+        let fname = pending
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| pending.display().to_string());
+        Alert::new(format!(
+            "确认恢复所选备份「{fname}」？合并规则：按时间戳保留本机较新记录、旧数据不被回滚；写库前自动生成 .pre-import.bak 快照（导入/导出进行中已禁止并发覆盖快照）。"
+        ))
+        .key("set-restore-confirm-banner")
+        .alert_type(AlertType::Warning)
+        .show_icon(true)
+        .action(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new("确认合并恢复")
+                        .key("set-restore-confirm-btn")
+                        .primary()
+                        .disabled(backup_busy)
+                        .on_press(|st: &mut AppState| st.confirm_pending_backup_restore())
+                        .build(ui),
+                )
+                .child(
+                    Button::new("取消")
+                        .key("set-restore-cancel-btn")
+                        .on_press(|st: &mut AppState| st.cancel_pending_backup_restore())
+                        .build(ui),
+                ),
+        )
+        .build(ui)
+    });
 
     let logs_dir_label = s.logger.log_dir().display().to_string();
     let path_rows = col()
@@ -1302,6 +1348,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                             .key("set-export-btn")
                                             .primary()
                                             .icon(&icons::DOWNLOAD)
+                                            .disabled(backup_busy)
                                             .on_press_tx(|st: &mut AppState, tx| {
                                                 let host = Rc::clone(&st.host);
                                                 let opts = FileDialogOptions::new()
@@ -1319,10 +1366,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                         Button::new("导出完整 ZIP（含音频）")
                                             .key("set-export-zip-btn")
                                             .icon(&icons::DOWNLOAD)
-                                            .disabled(matches!(
-                                                s.export_status,
-                                                AsyncStatus::Loading(_)
-                                            ))
+                                            .disabled(backup_busy)
                                             .on_press_tx(|st: &mut AppState, tx| {
                                                 let host = Rc::clone(&st.host);
                                                 let opts = FileDialogOptions::new()
@@ -1346,16 +1390,10 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                             .label("从 JSON / ZIP 备份恢复")
                                             .allowed_extensions(["json", "zip"])
                                             .show_selected(false)
+                                            .disabled(backup_busy)
                                             .on_change::<AppState>(|st, paths, _| {
                                                 if let Some(first) = paths.first() {
-                                                    let is_zip = first
-                                                        .extension()
-                                                        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
-                                                    if is_zip {
-                                                        st.import_backup_zip_from_path(first.clone());
-                                                    } else {
-                                                        st.import_backup_from_path(first.clone());
-                                                    }
+                                                    st.request_backup_restore(first.clone());
                                                 }
                                             })
                                             .build(ui),
@@ -1373,6 +1411,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                     ),
                             ),
                     )
+                    .children(restore_confirm_banner)
                     .children(import_feedback)
                     .children(export_feedback),
             ),

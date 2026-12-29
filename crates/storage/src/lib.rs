@@ -10,6 +10,7 @@ pub mod schema;
 pub mod seeds;
 pub mod v2;
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -40,6 +41,121 @@ pub use ecdict::{
 pub use error::{Result, StorageError};
 pub use schema::SCHEMA_VERSION;
 pub use v2::{ImportBackupReport, SeedReport, WordbookProgress, WordbookWord};
+
+/// Default maximum accepted JSON backup size (512 MiB). Bounds memory use while comfortably
+/// fitting large personal study histories; oversized files are rejected before JSON parsing.
+pub const DEFAULT_JSON_IMPORT_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Atomically replaces `target` with an already-written sibling temporary file `tmp`.
+///
+/// - Syncs `tmp` to disk before renaming (`sync_all`), and never truncates or `remove_file`s `target` first.
+/// - Unix: uses a single atomic `rename(tmp, target)` and fsyncs the parent directory best-effort.
+/// - Windows: tries direct `rename` first; if Windows refuses to overwrite a momentarily locked target,
+///   moves the old `target` aside to a unique hidden sibling and retries, rolling it back immediately
+///   on failure so a valid previous copy is never lost. Only after a successful replacement is the
+///   moved-aside old copy deleted.
+/// - On failure `target` is left as a complete valid file; `tmp` is cleaned up when safe.
+pub fn atomic_replace_file(tmp: &Path, target: &Path) -> Result<()> {
+    if !tmp.is_file() {
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("原子替换的临时文件不存在：{}", tmp.display()),
+        )));
+    }
+    // Flush temp file data to disk before replacing target.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .open(tmp)?
+        .sync_all()?;
+
+    let res = atomic_rename_platform(tmp, target);
+    if res.is_err() && target.is_file() {
+        // Safe to remove tmp only when target is present (original or rolled back intact).
+        let _ = std::fs::remove_file(tmp);
+    }
+    res
+}
+
+#[cfg(unix)]
+fn atomic_rename_platform(tmp: &Path, target: &Path) -> Result<()> {
+    std::fs::rename(tmp, target)?;
+    if let Some(parent) = target.parent()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn atomic_rename_platform(tmp: &Path, target: &Path) -> Result<()> {
+    match std::fs::rename(tmp, target) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if !target.exists() {
+                return Err(first_err.into());
+            }
+            // Windows refused direct overwrite (e.g. transient AV / sync client share lock).
+            // Move old target aside without deleting it; restore on any failure.
+            let parent = target.parent().unwrap_or_else(|| Path::new("."));
+            let fname = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "backup".to_owned());
+            let old_copy = parent.join(format!(".{fname}.prev-{}.tmp", Uuid::new_v4()));
+            std::fs::rename(target, &old_copy)?;
+            match std::fs::rename(tmp, target) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&old_copy);
+                    Ok(())
+                }
+                Err(second_err) => {
+                    if let Err(rollback_err) = std::fs::rename(&old_copy, target) {
+                        return Err(StorageError::Io(std::io::Error::other(format!(
+                            "Windows 原子替换失败且回滚原文件失败，旧副本保留在 {}：{second_err}（回滚错误：{rollback_err}）",
+                            old_copy.display()
+                        ))));
+                    }
+                    Err(first_err.into())
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn atomic_rename_platform(tmp: &Path, target: &Path) -> Result<()> {
+    std::fs::rename(tmp, target)?;
+    Ok(())
+}
+
+/// Serializes a prepared `DatabaseExport` as pretty JSON into a sibling temp file via `BufWriter`,
+/// then atomically replaces `out_path` (safe to call outside the storage mutex once exported).
+pub fn write_database_export_json_to_path(export: &DatabaseExport, out_path: &Path) -> Result<u64> {
+    write_json_value_atomic(export, out_path)
+}
+
+fn write_json_value_atomic<T: Serialize>(value: &T, out_path: &Path) -> Result<u64> {
+    let parent = out_path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(".json-backup-{}.tmp", Uuid::new_v4()));
+    let res = (|| -> Result<u64> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let mut writer = std::io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, value)?;
+        writer.flush()?;
+        drop(writer);
+        atomic_replace_file(&tmp, out_path)?;
+        Ok(std::fs::metadata(out_path)?.len())
+    })();
+    if res.is_err() && out_path.is_file() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1046,6 +1162,43 @@ impl Storage {
     pub fn export_user_data_json(&self, exported_at_ms: i64) -> Result<String> {
         let export = self.export_user_data(exported_at_ms)?;
         Ok(serde_json::to_string_pretty(&export)?)
+    }
+
+    /// Streams a pretty-printed personal JSON backup to a sibling temp file and atomically
+    /// replaces `out_path`. Returns written byte size; a failed write never corrupts an existing backup.
+    pub fn write_user_data_json_to_path(
+        &self,
+        out_path: &Path,
+        exported_at_ms: i64,
+    ) -> Result<u64> {
+        let export = self.export_user_data(exported_at_ms)?;
+        write_database_export_json_to_path(&export, out_path)
+    }
+
+    /// Streams a full-database JSON backup to a sibling temp file and atomically replaces `out_path`.
+    pub fn write_all_json_to_path(&self, out_path: &Path, exported_at_ms: i64) -> Result<u64> {
+        let export = self.export_all(exported_at_ms)?;
+        write_database_export_json_to_path(&export, out_path)
+    }
+
+    /// Bounded JSON backup import: reads at most `max_bytes + 1` bytes via `take`, rejects files
+    /// exceeding `max_bytes` or invalid UTF-8 before touching SQLite or creating snapshots.
+    pub fn import_backup_json_from_reader<R: Read>(
+        &self,
+        reader: R,
+        max_bytes: u64,
+    ) -> Result<ImportBackupReport> {
+        let mut limited = reader.take(max_bytes.saturating_add(1));
+        let mut buf = Vec::new();
+        limited.read_to_end(&mut buf)?;
+        if (buf.len() as u64) > max_bytes {
+            return Err(StorageError::InvalidBackup(format!(
+                "JSON 备份文件超过大小上限（{max_bytes} 字节），已拒绝导入"
+            )));
+        }
+        let raw = std::str::from_utf8(&buf)
+            .map_err(|e| StorageError::InvalidBackup(format!("JSON 备份不是有效 UTF-8：{e}")))?;
+        self.import_backup_json(raw)
     }
 
     /// Validates and merges a v1/v2 JSON backup inside a single SQLite transaction.
