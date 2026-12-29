@@ -1,9 +1,11 @@
+mod common;
+
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
 
 use antd_rune::prelude::*;
 use english_ai::AiConfig;
+use english_app::events::AsyncStatus;
 use english_app::paths::AppPaths;
 use english_app::views::build_shell;
 use english_app::{AppState, NavRoute};
@@ -19,21 +21,6 @@ fn seed_dir() -> PathBuf {
         .join("..")
         .join("assets")
         .join("seed")
-}
-
-fn wait_for_events(state: &mut AppState, expected_min: usize) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut seen = 0;
-    while seen < expected_min && std::time::Instant::now() < deadline {
-        seen += state.drain_events();
-        if seen < expected_min {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    assert!(
-        seen >= expected_min,
-        "expected >= {expected_min} events, got {seen}"
-    );
 }
 
 async fn spawn_word_explain_server() -> String {
@@ -86,7 +73,9 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
     assert!((250..=350).contains(&word_count), "word_count={word_count}");
 
     state.import_text_file(&article_path);
-    wait_for_events(&mut state, 2); // MaterialCreated + SnapshotLoaded
+    common::wait_until(&mut state, "imported text material in state", |s| {
+        s.materials.len() == 1
+    });
     assert_eq!(state.materials.len(), 1);
     let mat_id = state.materials[0].id;
     state.active_material_id = Some(mat_id);
@@ -97,14 +86,18 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
         "Clara takes the commuter train across the old iron bridge.".to_owned(),
     );
     state.request_ai_for_selection();
-    wait_for_events(&mut state, 1); // AiWordExplained
+    common::wait_until(&mut state, "AI word explanation ready", |s| {
+        matches!(s.ai_status, AsyncStatus::Ready(_)) && s.draft_back_edit.text.contains("通勤者")
+    });
     assert_eq!(state.storage.lock().unwrap().list_cards().unwrap().len(), 0);
     assert_eq!(state.draft_card_type, CardType::Word);
 
     // Edit-before-save creates item #1 + card #1.
     state.draft_translation_edit = TextEdit::new("通勤者（已编辑）");
     state.save_draft_as_item_and_card();
-    wait_for_events(&mut state, 2); // CardSaved + SnapshotLoaded
+    common::wait_until(&mut state, "first draft item and card saved", |s| {
+        s.items.len() == 1 && s.cards.len() == 1
+    });
     assert_eq!(state.cards.len(), 1);
     assert_eq!(state.cards[0].card_type, CardType::Word);
 
@@ -130,8 +123,13 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
         assert_eq!(state.draft_card_type, expected_type);
         state.draft_front_edit = TextEdit::new(front);
         state.draft_back_edit = TextEdit::new(back);
+        let expected_count = state.items.len() + 1;
         state.save_draft_as_item_and_card();
-        wait_for_events(&mut state, 2);
+        common::wait_until(
+            &mut state,
+            &format!("draft item and card #{expected_count} saved"),
+            move |s| s.items.len() == expected_count && s.cards.len() == expected_count,
+        );
     }
 
     assert_eq!(state.items.len(), 5);
@@ -145,7 +143,16 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
     state.select_vocab_item(first_item_id);
     state.vocab_note_edit = TextEdit::new("manual note");
     state.save_selected_vocab_annotation();
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "vocab annotation persisted to sqlite", |s| {
+        s.storage
+            .lock()
+            .unwrap()
+            .list_items(None, None)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.id == first_item_id)
+            .is_some_and(|i| i.note.as_deref() == Some("manual note"))
+    });
     let persisted = state
         .storage
         .lock()
@@ -160,10 +167,16 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
     // 4. Complete full review round across all 5 cards.
     state.start_review_queue();
     assert_eq!(state.review_queue.len(), 5);
-    for _ in 0..5 {
+    for expected_done in 1..=5usize {
         state.review_answer_shown = true;
         state.rate_current_card(Rating::Good);
-        wait_for_events(&mut state, 2); // CardRated + SnapshotLoaded
+        common::wait_until(
+            &mut state,
+            &format!("review card rated {expected_done}/5"),
+            move |s| {
+                s.review_session_done == expected_done && s.review_queue.len() == 5 - expected_done
+            },
+        );
     }
     assert!(state.current_review.is_none());
     assert_eq!(state.review_session_done, 5);
@@ -180,7 +193,9 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
     state.select_vocab_item(first_item_id);
     state.vocab_manual_card_type = CardType::Sentence;
     state.create_card_for_selected_vocab();
-    wait_for_events(&mut state, 2); // CardSaved + SnapshotLoaded
+    common::wait_until(&mut state, "manual card count updated for item", |s| {
+        s.card_counts_by_item.get(&first_item_id).copied() == Some(2)
+    });
     assert_eq!(
         state.card_counts_by_item.get(&first_item_id).copied(),
         Some(2)
@@ -192,7 +207,12 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
         "I drink coffee every morning.".to_owned(),
     );
     state.lookup_selected_text_offline();
-    wait_for_events(&mut state, 1);
+    common::wait_until(&mut state, "offline lookup popover for coffee ready", |s| {
+        s.reader_lookup_popover
+            .as_ref()
+            .and_then(|p| p.entry.as_ref())
+            .is_some_and(|e| e.lemma == "coffee")
+    });
     assert!(
         state
             .reader_lookup_popover

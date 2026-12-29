@@ -1,6 +1,7 @@
+mod common;
+
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
 
 use antd_rune::prelude::*;
 use chrono::Utc;
@@ -38,21 +39,6 @@ fn write_wav(path: &Path, duration_secs: u32, sample_rate: u32) {
     buf.extend_from_slice(&data_bytes.to_le_bytes());
     buf.resize(44 + data_bytes as usize, 0);
     std::fs::write(path, buf).unwrap();
-}
-
-fn wait_for_events(state: &mut AppState, expected_min: usize) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut seen = 0;
-    while seen < expected_min && std::time::Instant::now() < deadline {
-        seen += state.drain_events();
-        if seen < expected_min {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    assert!(
-        seen >= expected_min,
-        "expected >= {expected_min} events, got {seen}"
-    );
 }
 
 #[test]
@@ -227,8 +213,7 @@ fn phase4_today_plan_streak_export_and_error_states() {
     }
 
     // 1. Refresh snapshot and verify Today's Plan + Stats metrics.
-    state.refresh_all();
-    wait_for_events(&mut state, 1); // SnapshotLoaded
+    common::refresh_and_wait(&mut state);
     assert_eq!(state.plan.due_cards.len(), 1);
     assert_eq!(state.plan.new_cards.len(), 1);
     assert_eq!(state.plan.listening_segments.len(), 1);
@@ -269,7 +254,11 @@ fn phase4_today_plan_streak_export_and_error_states() {
     // 3. Export all 7 tables to JSON and verify validity + no leaked API key.
     let export_path = dir.path().join("backup").join("english-studio-export.json");
     state.export_all_data_to_path(export_path.clone());
-    wait_for_events(&mut state, 1); // DataExported
+    common::wait_until(
+        &mut state,
+        "all data exported to target path",
+        |s| matches!(&s.export_status, AsyncStatus::Ready(p) if p == &export_path),
+    );
     assert!(matches!(&state.export_status, AsyncStatus::Ready(p) if p == &export_path));
 
     let raw_json = std::fs::read_to_string(&export_path).unwrap();

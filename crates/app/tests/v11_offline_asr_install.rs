@@ -5,7 +5,7 @@ use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use antd_rune::prelude::*;
@@ -58,7 +58,10 @@ fn make_fake_model(tag: &str) -> Vec<u8> {
 
 enum MockBody {
     Static(Vec<u8>),
-    Slow(Vec<u8>),
+    Slow {
+        body: Vec<u8>,
+        sent_bytes: Arc<AtomicUsize>,
+    },
 }
 
 struct MockServer {
@@ -107,19 +110,20 @@ fn spawn_mock(routes: Vec<(&'static str, MockBody)>) -> MockServer {
                                         let _ = sock.write_all(hdr.as_bytes());
                                         let _ = sock.write_all(b);
                                     }
-                                    MockBody::Slow(b) => {
+                                    MockBody::Slow { body, sent_bytes } => {
                                         let hdr = format!(
                                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                            b.len()
+                                            body.len()
                                         );
                                         let _ = sock.write_all(hdr.as_bytes());
-                                        for chunk in b.chunks(16 * 1024) {
+                                        for chunk in body.chunks(16 * 1024) {
                                             if stop_c.load(Ordering::SeqCst) {
                                                 break;
                                             }
                                             if sock.write_all(chunk).is_err() {
                                                 break;
                                             }
+                                            sent_bytes.fetch_add(chunk.len(), Ordering::SeqCst);
                                             std::thread::sleep(Duration::from_millis(20));
                                         }
                                     }
@@ -374,9 +378,16 @@ fn cancel_mid_model_download_cleans_partial_files_and_leaves_config_untouched() 
     let mut big_model = b"lmgg".to_vec();
     big_model.resize(4 * 1024 * 1024, b'x'); // 4 MiB slow stream (~5s without cancel)
 
+    let model_bytes_sent = Arc::new(AtomicUsize::new(0));
     let server = spawn_mock(vec![
         ("/whisper-bin.zip", MockBody::Static(bin_zip.clone())),
-        ("/model.bin", MockBody::Slow(big_model)),
+        (
+            "/model.bin",
+            MockBody::Slow {
+                body: big_model,
+                sent_bytes: Arc::clone(&model_bytes_sent),
+            },
+        ),
     ]);
     let opts = OfflineAsrInstallOptions {
         bin_url: format!("{}/whisper-bin.zip", server.url),
@@ -393,8 +404,18 @@ fn cancel_mid_model_download_cleans_partial_files_and_leaves_config_untouched() 
     state.download_and_install_offline_asr_with_options(opts);
     assert!(state.asr_installing);
 
-    // Wait until model download starts (bin already committed) or 200ms elapsed.
-    std::thread::sleep(Duration::from_millis(120));
+    // Cancel only once model download has actually started and streamed bytes:
+    // the server confirms >=64 KiB of /model.bin body written (~4s of stream left),
+    // and the client progress stage confirms the model (2/2) download stage (bin
+    // stages cap at 44%, so this cannot pass during bin download/staging).
+    let min_model_bytes = 64 * 1024usize;
+    common::wait_until(&mut state, "model download streaming in progress", |s| {
+        model_bytes_sent.load(Ordering::SeqCst) >= min_model_bytes
+            && s.asr_installing
+            && s.asr_install_stage
+                .as_deref()
+                .is_some_and(|stage| stage.contains("ggml"))
+    });
     state.cancel_offline_asr_install();
 
     common::wait_until(
@@ -408,6 +429,18 @@ fn cancel_mid_model_download_cleans_partial_files_and_leaves_config_untouched() 
         },
     );
 
+    assert!(
+        model_bytes_sent.load(Ordering::SeqCst) >= min_model_bytes,
+        "mock server must have streamed model body bytes before cancel"
+    );
+    assert!(
+        state
+            .asr_install_notice
+            .as_ref()
+            .is_some_and(|(ok, msg)| !*ok && msg.contains("模型下载")),
+        "cancel must abort in the model download branch, got {:?}",
+        state.asr_install_notice
+    );
     assert!(!state.asr_installing);
     assert!(state.asr_cancel_flag.is_none());
     if state.paths.config_path.is_file() {

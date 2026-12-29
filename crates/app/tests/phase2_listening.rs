@@ -1,6 +1,7 @@
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
 
 use antd_rune::prelude::*;
 use english_ai::AiConfig;
@@ -42,21 +43,6 @@ fn write_silent_wav(path: &Path, duration_secs: u32, sample_rate: u32) {
     std::fs::write(path, buf).unwrap();
 }
 
-fn wait_for_events(state: &mut AppState, expected_min: usize) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut seen = 0;
-    while seen < expected_min && std::time::Instant::now() < deadline {
-        seen += state.drain_events();
-        if seen < expected_min {
-            std::thread::sleep(Duration::from_millis(15));
-        }
-    }
-    assert!(
-        seen >= expected_min,
-        "expected >= {expected_min} events, got {seen}"
-    );
-}
-
 #[test]
 fn phase2_listening_import_dictation_and_review_card_playback() {
     rune::media::video::headless_reset();
@@ -76,7 +62,11 @@ fn phase2_listening_import_dictation_and_review_card_playback() {
 
     // 1. Import 2-minute audio + SRT.
     state.import_audio_and_subtitles("Commute Practice".to_owned(), wav_src, srt_src);
-    wait_for_events(&mut state, 2); // ListeningImported + SnapshotLoaded
+    common::wait_until(
+        &mut state,
+        "listening material and segments imported",
+        |s| s.listening_segments.len() == 12 && s.materials.iter().any(|m| m.audio_path.is_some()),
+    );
     assert_eq!(state.listening_segments.len(), 12);
 
     let mat = state.materials.first().unwrap().clone();
