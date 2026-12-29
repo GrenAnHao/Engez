@@ -1,0 +1,126 @@
+name: Scheduled Security Audit
+
+# CI-1: `cargo audit` on push/PR blocks a PR when a new RustSec advisory is disclosed
+# between commits (the zip RUSTSEC-2026 disclosures did exactly that). This scheduled
+# workflow gives upstream advisories an independent early-warning channel:
+#   * daily UTC run + manual dispatch;
+#   * on failure: create or update one open `security-audit` issue with the audit output;
+#   * on success: comment and close any open `security-audit` issue that is now resolved.
+# Branch protection for `main` is a repository setting and is intentionally NOT mutated
+# by this workflow; see the release/CI note for the recommended required checks.
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: audit-scheduled
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit (prebuilt)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Run cargo audit
+        id: audit
+        shell: bash
+        run: |
+          set -uo pipefail
+          cargo audit > audit-report.txt 2>&1
+          rc=$?
+          cat audit-report.txt
+          # Strip ANSI escapes so the issue body/summary stays readable.
+          sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' audit-report.txt > audit-report-clean.txt
+          if [ "$rc" -eq 0 ]; then
+            echo "status=pass" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=fail" >> "$GITHUB_OUTPUT"
+            echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          fi
+          {
+            echo "### Scheduled cargo audit"
+            if [ "$rc" -eq 0 ]; then echo "Result: **PASS**"; else echo "Result: **FAIL** (exit code $rc)"; fi
+            echo '```'
+            head -n 120 audit-report-clean.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open or update security-audit issue
+        if: steps.audit.outputs.status == 'fail'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          gh label create security-audit --color "B60205" --description "Scheduled cargo audit failure" --force >/dev/null 2>&1 || true
+          body_file=$(mktemp)
+          {
+            echo "This is by an automated agent, not a human."
+            echo
+            echo "Scheduled \`cargo audit\` failed on \`${GITHUB_REF_NAME}\` at commit \`${GITHUB_SHA}\`."
+            echo
+            echo "- Workflow run: ${RUN_URL}"
+            echo "- Trigger: \`${GITHUB_EVENT_NAME}\`"
+            echo
+            echo "<details><summary>cargo audit output (first 150 lines)</summary>"
+            echo
+            echo '```'
+            head -n 150 audit-report-clean.txt
+            echo '```'
+            echo
+            echo "</details>"
+          } > "$body_file"
+          existing=$(gh issue list --label security-audit --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file "$body_file"
+            echo "Updated existing audit issue #$existing"
+          else
+            gh issue create \
+              --title "[定时审计] cargo audit 发现依赖安全公告，请升级或评估" \
+              --label security-audit \
+              --body-file "$body_file"
+          fi
+
+      - name: Close resolved security-audit issues
+        if: steps.audit.outputs.status == 'pass'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          open_issues=$(gh issue list --label security-audit --state open --limit 20 --json number --jq '.[].number')
+          if [ -z "$open_issues" ]; then
+            echo "No open security-audit issue to close."
+            exit 0
+          fi
+          for n in $open_issues; do
+            gh issue comment "$n" --body "This is by an automated agent, not a human. Scheduled \`cargo audit\` passes again at commit \`${GITHUB_SHA}\` (run: ${RUN_URL}); closing this issue as resolved."
+            gh issue close "$n"
+            echo "Closed resolved audit issue #$n"
+          done
+
+      - name: Fail the workflow when audit found advisories
+        if: steps.audit.outputs.status == 'fail'
+        shell: bash
+        run: |
+          echo "cargo audit reported advisories; issue created/updated (label: security-audit)." >&2
+          exit 1

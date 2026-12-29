@@ -68,3 +68,5 @@ Status: implemented
   - `rustc --test crates/app/build.rs -o /tmp/engez-tooling/build_rs_tests && /tmp/engez-tooling/build_rs_tests`：`version_parsing_and_packing_matches_winresource_layout` 通过（验证 `v1.12.3-rc.1` 解析为 `(1,12,3)`、越界夹取到 `65535`、`pack_four_u16` 位布局解包还原 `(0,2,5,0)`）。
   - `cargo test --workspace --locked` 全绿、`cargo build --locked -p english-app --bin english-studio` 成功。
   - `.github/workflows/ci.yml`、`release.yml`、`verify-notes.yml` 用 Node `yaml` 包按 YAML 1.2 解析成功，job 列表完整符合设计；`winresource` 的 `set_version_info`/`VersionInfo`/`set` 签名与位解包 `write_resource_file` 逻辑已对照本地 registry 的 `winresource-0.1.34/lib.rs` 第 64–80、465–471、530–555 行逐一核对。
+
+> **部分取代提示（历史 `## Decision` 保留原记录）**：本笔记中「边界脚本校验细节」与「Release 由 CI 改写 `Cargo.toml` 临时同步版本、测试/构建不带 `--locked`」两项决定后来被 [Release 流水线并行与双门禁、边界脚本防绕过加固、定时安全审计与分支保护建议](2026-12-29-release-parallel-gates-boundary-hardening-and-scheduled-audit.md) 取代：现行边界脚本按依赖 `kind`、`cargo tree --target all`、真实 `forbid(unsafe_code)` 属性并扫描 `crates/app/build.rs`，且带 `--self-test`；现行 Release 要求在 `main` 上用普通提交同步 `Cargo.toml`/`Cargo.lock` 版本后再打 tag，CI 只校验并全部使用 `--locked`，并新增 `quality` 门禁与定时 `audit-scheduled.yml`。其余 CI 门禁与矩阵规则仍现行有效。
