@@ -63,9 +63,13 @@ impl AppState {
         self.review_recall.selected_choice = None;
         self.review_recall.hint_level = 0;
         self.review_recall.attempt = None;
-        self.review_recall.voice_audio_path = None;
+        let old_voice_path = self.review_recall.voice_audio_path.take();
+        self.asr_review.cancel();
         self.review_recall.voice_status = AsyncStatus::Idle;
         self.review_recall.card_started_at_ms = now_utc_ms();
+        if let Some(old) = old_voice_path {
+            self.reclaim_unreferenced_owned_recordings([old]);
+        }
 
         let Some(card) = self.current_review.as_ref() else {
             self.review_recall.challenge = None;
@@ -178,6 +182,7 @@ impl AppState {
     }
 
     pub fn review_retry_current(&mut self) {
+        self.asr_review.cancel();
         self.stop_review_recording_if_active();
         self.review_recall.attempt = None;
         self.review_recall.selected_choice = None;
@@ -189,13 +194,18 @@ impl AppState {
 
     pub(crate) fn stop_review_recording_if_active(&mut self) {
         if self.review_is_recording {
-            if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-                let _ = hybrid.audio_mut().stop_recording();
-            }
+            let abandoned = self
+                .hybrid_audio
+                .lock()
+                .ok()
+                .and_then(|mut hybrid| hybrid.audio_mut().stop_recording().ok());
             self.active_recording_kind = None;
             self.review_is_recording = false;
             self.review_recording_elapsed_ms = 0;
             self.recording_level = 0.0;
+            if let Some(path) = abandoned {
+                self.detach_and_reclaim_abandoned_recording(path);
+            }
         }
     }
 
@@ -240,8 +250,10 @@ impl AppState {
         self.review_is_recording = true;
         self.review_recording_elapsed_ms = 0;
         self.recording_level = 0.0;
-        self.review_last_recording_path = Some(out.clone());
-        self.review_recall.voice_audio_path = Some(out.clone());
+        self.asr_review.cancel();
+        let old_last = self.review_last_recording_path.replace(out.clone());
+        let old_voice = self.review_recall.voice_audio_path.replace(out.clone());
+        self.reclaim_unreferenced_owned_recordings(old_last.into_iter().chain(old_voice));
         self.review_recall.voice_status = AsyncStatus::Idle;
         self.review_recall.attempt = None;
         Ok(out)
@@ -291,6 +303,7 @@ impl AppState {
                             card_id,
                             audio_path: path_for_task,
                             transcript,
+                            asr_seq,
                         });
                     }
                     Ok(_) | Err(english_ai::AiError::Cancelled) => {
@@ -357,6 +370,7 @@ impl AppState {
         transcript: String,
     ) {
         if self.current_review.as_ref().map(|c| c.id) != Some(card_id) {
+            self.reclaim_unreferenced_owned_recordings([audio_path]);
             return;
         }
         let expected = self
@@ -366,7 +380,8 @@ impl AppState {
             .map(|c| c.meta.english_target.clone())
             .unwrap_or_default();
         let outcome = check_warmup_voice(&expected, &transcript);
-        self.review_recall.voice_audio_path = Some(audio_path);
+        let old_voice = self.review_recall.voice_audio_path.replace(audio_path);
+        self.reclaim_unreferenced_owned_recordings(old_voice);
         self.review_recall.voice_status = AsyncStatus::Ready(transcript);
         self.review_recall.attempt = Some(outcome);
         self.review_answer_shown = true;

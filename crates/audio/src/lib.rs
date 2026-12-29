@@ -182,6 +182,67 @@ impl AudioController {
         self.current_path.as_deref()
     }
 
+    /// Stops playback and drops the underlying `Player` so OS file handles (important on Windows)
+    /// are released immediately before deleting or replacing the backing file.
+    pub fn unload_audio(&mut self) {
+        if let Some(p) = self.player.take() {
+            p.pause();
+            drop(p);
+        }
+        self.current_path = None;
+        self.segment_bounds = None;
+        self.loop_segment = false;
+        self.finished_fired = false;
+    }
+
+    /// Unloads the current player iff its loaded path matches `target`.
+    pub fn unload_if_matches(&mut self, target: &Path) -> bool {
+        let Some(cur) = self.current_path.as_deref() else {
+            return false;
+        };
+        let same = cur == target
+            || match (cur.canonicalize(), target.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+        if same {
+            self.unload_audio();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unloads the current player iff its loaded path resides inside `dir`.
+    pub fn unload_if_under(&mut self, dir: &Path) -> bool {
+        let Some(cur) = self.current_path.as_deref() else {
+            return false;
+        };
+        let under = cur.starts_with(dir)
+            || match (cur.canonicalize(), dir.canonicalize()) {
+                (Ok(a), Ok(b)) => a.starts_with(&b),
+                _ => false,
+            };
+        if under {
+            self.unload_audio();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Consumes a failed `Player` (`PlayerState::Failed`), dropping the handle immediately and
+    /// returning `(failed_path, error_message)` so callers can self-heal corrupt cache files.
+    pub fn take_player_failure(&mut self) -> Option<(PathBuf, String)> {
+        let err_msg = match self.player.as_ref().map(Player::state) {
+            Some(PlayerState::Failed(msg)) => msg,
+            _ => return None,
+        };
+        let path = self.current_path.clone();
+        self.unload_audio();
+        path.map(|p| (p, err_msg))
+    }
+
     pub fn play(&mut self) {
         if let Some(p) = &self.player {
             self.finished_fired = false;

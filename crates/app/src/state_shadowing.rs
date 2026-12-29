@@ -405,6 +405,7 @@ impl AppState {
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
         let user_wav_for_analysis = user_wav.clone();
+        let user_wav_for_cleanup = user_wav.clone();
         let ref_path_for_db = ref_path.as_ref().map(|p| p.to_string_lossy().into_owned());
         let now_ms = now_utc_ms();
 
@@ -462,6 +463,10 @@ impl AppState {
                     let _ = tx.send(AppEvent::ShadowingAttemptSaved(attempt));
                 }
                 Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::ShadowingRecordingCleanup {
+                        attempt_id,
+                        audio_path: user_wav_for_cleanup,
+                    });
                     let _ = tx.send(AppEvent::Error {
                         scope: crate::events::ErrorScope::Speaking,
                         message: format!("跟读音频分析失败：{message}"),
@@ -469,6 +474,10 @@ impl AppState {
                     });
                 }
                 Err(e) => {
+                    let _ = tx.send(AppEvent::ShadowingRecordingCleanup {
+                        attempt_id,
+                        audio_path: user_wav_for_cleanup,
+                    });
                     let _ = tx.send(AppEvent::Error {
                         scope: crate::events::ErrorScope::Speaking,
                         message: format!("跟读音频分析异常：{e}"),

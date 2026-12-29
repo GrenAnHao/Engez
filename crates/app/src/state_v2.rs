@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use antd_rune::prelude::NoticeKind;
 
 use english_ai::{
     AiConfig, ConnectionTestResult, DEFAULT_TTS_MODEL, DEFAULT_TTS_VOICE, GeneratedUnit,
@@ -1133,6 +1135,87 @@ impl AppState {
         self.speak_english_opt_with_rate(text, None, Some(rate));
     }
 
+    /// Returns `true` while an online neural TTS synthesis request for `cache_path` is already
+    /// in flight.
+    pub fn is_tts_inflight(&self, cache_path: &std::path::Path) -> bool {
+        self.tts_inflight
+            .lock()
+            .ok()
+            .is_some_and(|map| map.contains_key(cache_path))
+    }
+
+    /// Handles an asynchronous `PlayerState::Failed` transition (or synchronous playback load error).
+    ///
+    /// When the failed file lives directly inside `cache/tts/` (non-symlink regular file), it is
+    /// removed asynchronously so the broken cache cannot permanently silence that sentence, and
+    /// playback falls back immediately to local TTS when fallback is still allowed. Files outside
+    /// `cache/tts/` (e.g. user materials or recordings) are NEVER deleted.
+    pub fn handle_audio_player_failure(&mut self, failed_path: PathBuf, err_msg: String) {
+        self.listening_is_playing = false;
+        let is_tts_cache_file = is_owned_tts_cache_file(&self.paths.tts_cache_dir, &failed_path);
+        if is_tts_cache_file {
+            if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+                hybrid.audio_mut().unload_if_matches(&failed_path);
+            }
+            self.logger.warn(&format!(
+                "corrupt TTS cache failed playback ({err_msg}): {}; removing and falling back to local TTS",
+                failed_path.display()
+            ));
+            // Only spawn async removal if no fresh synthesis is already in flight for this exact
+            // path (an in-flight synthesis will atomically overwrite it via `rename`).
+            if !self.is_tts_inflight(&failed_path)
+                && self
+                    .tts_bad_cache_pending_delete
+                    .insert(failed_path.clone())
+            {
+                let path_to_del = failed_path.clone();
+                let tx = self.event_tx.clone();
+                let waker = self.waker.clone();
+                self.runtime.spawn(async move {
+                    let path_for_io = path_to_del.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = std::fs::remove_file(&path_for_io);
+                    })
+                    .await;
+                    let _ = tx.send(AppEvent::TtsBadCacheCleaned(path_to_del));
+                    if let Some(w) = waker {
+                        w();
+                    }
+                });
+            }
+
+            let matched_active = self.active_tts_playback.take().filter(|active| {
+                active.cache_path == failed_path
+                    || match (active.cache_path.canonicalize(), failed_path.canonicalize()) {
+                        (Ok(a), Ok(b)) => a == b,
+                        _ => false,
+                    }
+            });
+            let base_notice = "检测到损坏的在线语音缓存，已自动清理并切换为本地语音".to_owned();
+            let shown_notice = if let Some(active) = matched_active
+                && self.tts_fallback_allowed
+            {
+                self.tts_state.notice = None;
+                self.speak_local_now(&active.text, active.rate, active.line_idx);
+                if let Some(local_err) = self.tts_state.notice.as_deref() {
+                    format!("{base_notice}（{local_err}）")
+                } else {
+                    base_notice
+                }
+            } else {
+                base_notice
+            };
+            self.tts_state.notice = Some(shown_notice.clone());
+            self.toast_keyed("tts-bad-cache", NoticeKind::Warning, shown_notice);
+        } else {
+            self.logger.warn(&format!(
+                "audio playback failed for {} ({err_msg})",
+                failed_path.display()
+            ));
+            self.messages.warning(format!("音频播放失败：{err_msg}"));
+        }
+    }
+
     fn speak_english_opt_with_rate(
         &mut self,
         text: &str,
@@ -1155,40 +1238,139 @@ impl AppState {
             }
             TtsMode::OpenAi => {
                 let cache_path = self.openai_tts_cached_path(trimmed);
+                let pending_delete = self.tts_bad_cache_pending_delete.contains(&cache_path);
+                // While async bad-cache deletion is still in flight, fall back directly to local
+                // TTS instead of launching a concurrent synthesis whose freshly written file could
+                // be unlinked by the lagging `remove_file`.
+                if pending_delete {
+                    self.speak_local_now(trimmed, rate, line_idx);
+                    return;
+                }
+                let on_cooldown = now_utc_ms() < self.openai_tts_cooldown_until_ms;
                 if cache_path.is_file() {
-                    if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-                        hybrid.set_rate(rate);
-                        match hybrid.play_text_or_cache_with_line(
-                            trimmed,
-                            Some(&cache_path),
-                            line_idx,
-                        ) {
+                    let file_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
+                    if file_len == 0 {
+                        // Zero-byte truncated cache file:
+                        // - If online synthesis will run right below, DO NOT spawn a competing
+                        //   `remove_file`; `write_tts_cache_atomic` atomically replaces it via
+                        //   `rename` without any delete-vs-write race.
+                        // - Only when on cooldown (falling back to local TTS) clean up the 0-byte
+                        //   file in the background after re-verifying it is still 0 bytes.
+                        if on_cooldown {
+                            if self.tts_bad_cache_pending_delete.insert(cache_path.clone()) {
+                                let path_to_del = cache_path.clone();
+                                let tx = self.event_tx.clone();
+                                let waker = self.waker.clone();
+                                self.runtime.spawn(async move {
+                                    let path_for_io = path_to_del.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        if std::fs::metadata(&path_for_io)
+                                            .is_ok_and(|m| m.len() == 0)
+                                        {
+                                            let _ = std::fs::remove_file(&path_for_io);
+                                        }
+                                    })
+                                    .await;
+                                    let _ = tx.send(AppEvent::TtsBadCacheCleaned(path_to_del));
+                                    if let Some(w) = waker {
+                                        w();
+                                    }
+                                });
+                            }
+                            self.speak_local_now(trimmed, rate, line_idx);
+                            return;
+                        }
+                    } else {
+                        let play_res = self
+                            .hybrid_audio
+                            .lock()
+                            .map_err(|e| e.to_string())
+                            .and_then(|mut hybrid| {
+                                hybrid.set_rate(rate);
+                                hybrid
+                                    .play_text_or_cache_with_line(
+                                        trimmed,
+                                        Some(&cache_path),
+                                        line_idx,
+                                    )
+                                    .map_err(|e| e.to_string())
+                            });
+                        match play_res {
                             Ok(_) => {
+                                self.active_tts_playback = Some(crate::state::ActiveTtsPlayback {
+                                    cache_path,
+                                    text: trimmed.to_owned(),
+                                    line_idx,
+                                    rate,
+                                });
                                 self.tts_state.notice = None;
                                 self.tts_state.active_line_idx = line_idx;
                                 self.listening_is_playing = true;
                             }
                             Err(e) => {
-                                self.tts_state.notice = Some(format!("缓存音频播放失败：{e}"));
+                                self.active_tts_playback = Some(crate::state::ActiveTtsPlayback {
+                                    cache_path: cache_path.clone(),
+                                    text: trimmed.to_owned(),
+                                    line_idx,
+                                    rate,
+                                });
+                                self.handle_audio_player_failure(cache_path, e);
                             }
                         }
+                        return;
                     }
-                    return;
                 }
 
-                if now_utc_ms() < self.openai_tts_cooldown_until_ms {
+                if on_cooldown {
                     self.speak_local_now(trimmed, rate, line_idx);
                     return;
                 }
 
+                // Deduplicate rapid repeat clicks for the exact same uncached sentence so we never
+                // fire duplicate paid online synthesis requests, while keeping the latest
+                // `(line_idx, play_gen)` for both success and fallback events.
+                let already_inflight = self.tts_inflight.lock().ok().is_some_and(|mut map| {
+                    map.insert(cache_path.clone(), (line_idx, tts_gen))
+                        .is_some()
+                });
+                if already_inflight {
+                    return;
+                }
+
+                let inflight_map = Arc::clone(&self.tts_inflight);
                 let ai = Arc::clone(&self.ai);
                 let tx = self.event_tx.clone();
                 let waker = self.waker.clone();
                 let text_owned = trimmed.to_owned();
                 let voice_owned = self.openai_tts_voice_key();
                 let model_owned = self.openai_tts_model_key();
-                let cache_dir = self.paths.tts_cache_dir.clone();
                 self.runtime.spawn(async move {
+                    struct TtsInflightGuard {
+                        map: Arc<std::sync::Mutex<crate::state::TtsInflightMap>>,
+                        key: PathBuf,
+                        released: bool,
+                    }
+                    impl TtsInflightGuard {
+                        fn take(&mut self) -> Option<(Option<usize>, u64)> {
+                            self.released = true;
+                            self.map.lock().ok().and_then(|mut m| m.remove(&self.key))
+                        }
+                    }
+                    impl Drop for TtsInflightGuard {
+                        fn drop(&mut self) {
+                            if !self.released
+                                && let Ok(mut guard) = self.map.lock()
+                            {
+                                guard.remove(&self.key);
+                            }
+                        }
+                    }
+                    let mut inflight_guard = TtsInflightGuard {
+                        map: inflight_map,
+                        key: cache_path.clone(),
+                        released: false,
+                    };
+
                     // Synthesize at neutral speed = 1.0 so cached MP3 works at every playback rate;
                     // local AudioController applies `rate` exactly once on playback.
                     let res = ai
@@ -1201,37 +1383,41 @@ impl AppState {
                         .await;
                     match res {
                         Ok(bytes) => {
-                            if let Some(parent) = cache_path.parent() {
-                                let _ = tokio::fs::create_dir_all(parent).await;
-                            }
-                            let write_res = tokio::fs::create_dir_all(&cache_dir).await;
-                            let write_ok = if write_res.is_ok() {
-                                tokio::fs::write(&cache_path, &bytes).await.is_ok()
-                            } else {
-                                false
-                            };
+                            let path_for_write = cache_path.clone();
+                            let write_ok = tokio::task::spawn_blocking(move || {
+                                crate::paths::write_tts_cache_atomic(&path_for_write, &bytes)
+                            })
+                            .await
+                            .is_ok_and(|r| r.is_ok());
+                            // Release inflight slot before notifying UI so the file is already
+                            // visible on disk (or failed cleanly) and latest `(line_idx, gen)` is
+                            // atomically consumed on both success and failure.
+                            let (eff_line_idx, eff_gen) =
+                                inflight_guard.take().unwrap_or((line_idx, tts_gen));
                             if write_ok {
                                 let _ = tx.send(AppEvent::TtsAudioCached {
                                     path: cache_path,
                                     text: text_owned,
-                                    line_idx,
-                                    play_gen: tts_gen,
+                                    line_idx: eff_line_idx,
+                                    play_gen: eff_gen,
                                 });
                             } else {
                                 let _ = tx.send(AppEvent::TtsFallbackLocal {
                                     text: text_owned,
                                     reason: "TTS 缓存写入失败，已自动切换为本地语音".to_owned(),
-                                    line_idx,
+                                    line_idx: eff_line_idx,
                                 });
                             }
                         }
                         Err(e) => {
+                            let (eff_line_idx, _eff_gen) =
+                                inflight_guard.take().unwrap_or((line_idx, tts_gen));
                             let (reason, _cooldown_ms) =
                                 friendly_tts_fallback_reason(&e.to_string());
                             let _ = tx.send(AppEvent::TtsFallbackLocal {
                                 text: text_owned,
                                 reason,
-                                line_idx,
+                                line_idx: eff_line_idx,
                             });
                         }
                     }
@@ -1244,6 +1430,7 @@ impl AppState {
     }
 
     pub fn speak_local_now(&mut self, text: &str, rate: f64, line_idx: Option<usize>) {
+        self.active_tts_playback = None;
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             hybrid.set_rate(rate);
             if let Some(v) = &self.profile.local_tts_voice {
@@ -1307,6 +1494,7 @@ impl AppState {
             hybrid.stop_all();
         }
         self.listening_is_playing = false;
+        self.active_tts_playback = None;
         self.tts_state.active_line_idx = None;
         self.tts_state.active_word = None;
         self.tts_state.active_sentence = None;
@@ -1334,6 +1522,17 @@ impl AppState {
         self.set_tts_rate(stage.default_rate as f32);
         self.stop_all_audio();
         let started_ms = now_utc_ms();
+        let old_guided_recordings: Vec<PathBuf> = self
+            .guided
+            .as_ref()
+            .into_iter()
+            .flat_map(|g| {
+                g.warmup_voice_audio_path
+                    .iter()
+                    .chain(g.speaking_last_audio_path.iter())
+                    .cloned()
+            })
+            .collect();
         self.guided = Some(GuidedSessionState {
             session,
             unit: unit.clone(),
@@ -1365,6 +1564,8 @@ impl AppState {
             words_added_count: 0,
             final_score: None,
         });
+        self.asr_guided.cancel();
+        self.reclaim_unreferenced_owned_recordings(old_guided_recordings);
         self.refresh_guided_warmup_challenge();
         self.navigate(NavRoute::GuidedSession);
         self.persist_unit_progress(unit.id, UnitStage::InProgress, None, 0, None);
@@ -1373,7 +1574,18 @@ impl AppState {
     pub fn exit_guided_session(&mut self) {
         self.stop_warmup_recording_if_active();
         self.stop_all_audio();
-        self.guided = None;
+        self.asr_guided.cancel();
+        let old_guided_recordings: Vec<PathBuf> = self
+            .guided
+            .take()
+            .into_iter()
+            .flat_map(|g| {
+                g.warmup_voice_audio_path
+                    .into_iter()
+                    .chain(g.speaking_last_audio_path)
+            })
+            .collect();
+        self.reclaim_unreferenced_owned_recordings(old_guided_recordings);
         self.navigate(NavRoute::Learn);
     }
 
@@ -1455,16 +1667,19 @@ impl AppState {
 
     pub fn guided_switch_speaking_prompt(&mut self, next_idx: usize) {
         self.stop_warmup_recording_if_active();
+        self.asr_guided.cancel();
+        let mut old_audio = None;
         if let Some(gs) = self.guided.as_mut()
             && next_idx < gs.unit.payload.speaking_prompts.len()
         {
             gs.speaking_idx = next_idx;
             gs.speaking_user_edit = TextEdit::default();
-            gs.speaking_last_audio_path = None;
+            old_audio = gs.speaking_last_audio_path.take();
             gs.speaking_check = None;
             gs.speaking_asr_status = AsyncStatus::Idle;
             gs.speaking_ai_status = AsyncStatus::Idle;
         }
+        self.reclaim_unreferenced_owned_recordings(old_audio);
     }
 
     pub fn guided_speaking_check_text(&mut self) {
@@ -1585,6 +1800,7 @@ impl AppState {
                     self.speaking_is_recording = true;
                     self.speaking_recording_elapsed_ms = 0;
                     self.recording_level = 0.0;
+                    self.asr_guided.cancel();
                 }
                 Err(err) => {
                     self.messages.error(format!("启动录音失败：{err}"));
@@ -1596,12 +1812,15 @@ impl AppState {
     pub(crate) fn finish_guided_speaking_recording(&mut self, path: PathBuf, auto_stopped: bool) {
         let unit_id = self.guided.as_ref().map(|g| g.unit.id.clone());
         let asr_ok = self.ai.has_asr_backend();
+        let mut old_audio = None;
         if let Some(g) = self.guided.as_mut() {
-            g.speaking_last_audio_path = Some(path.clone());
+            old_audio = g.speaking_last_audio_path.replace(path.clone());
             if asr_ok {
                 g.speaking_asr_status = AsyncStatus::Loading("正在转写你的开口回答...".to_owned());
             }
         }
+        self.asr_guided.cancel();
+        self.reclaim_unreferenced_owned_recordings(old_audio);
         if asr_ok && let Some(unit_id) = unit_id {
             let (asr_seq, asr_flag) = self.asr_guided.begin();
             let ai = Arc::clone(&self.ai);
@@ -1616,6 +1835,7 @@ impl AppState {
                         let _ = tx.send(AppEvent::GuidedSpeakingTranscribed {
                             unit_id,
                             transcript,
+                            asr_seq,
                         });
                     }
                     Ok(_) | Err(english_ai::AiError::Cancelled) => {
@@ -1674,16 +1894,27 @@ impl AppState {
 
     fn stop_warmup_recording_if_active(&mut self) {
         if self.speaking_is_recording {
-            if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-                let _ = hybrid.audio_mut().stop_recording();
-            }
+            let abandoned = self
+                .hybrid_audio
+                .lock()
+                .ok()
+                .and_then(|mut hybrid| hybrid.audio_mut().stop_recording().ok());
             self.active_recording_kind = None;
             self.speaking_is_recording = false;
             self.speaking_recording_elapsed_ms = 0;
+            if let Some(path) = abandoned {
+                self.detach_and_reclaim_abandoned_recording(path);
+            }
         }
     }
 
     fn refresh_guided_warmup_challenge(&mut self) {
+        self.asr_guided.cancel();
+        let old_warmup_audio = self
+            .guided
+            .as_mut()
+            .and_then(|gs| gs.warmup_voice_audio_path.take());
+        self.reclaim_unreferenced_owned_recordings(old_warmup_audio);
         let items = &self.items;
         let all_cards = &self.cards;
         let lexicon = &self.builtin_lexicon;
@@ -1696,7 +1927,6 @@ impl AppState {
         gs.warmup_hint_level = 0;
         gs.warmup_attempt = None;
         gs.warmup_answer_shown = false;
-        gs.warmup_voice_audio_path = None;
         gs.warmup_voice_status = AsyncStatus::Idle;
         gs.warmup_card_started_at_ms = now_utc_ms();
 
@@ -1885,11 +2115,14 @@ impl AppState {
         self.active_recording_kind = Some(crate::state::ActiveRecordingKind::GuidedWarmup);
         self.speaking_is_recording = true;
         self.speaking_recording_elapsed_ms = 0;
-        if let Some(gs) = self.guided.as_mut() {
-            gs.warmup_voice_audio_path = Some(out.clone());
+        self.asr_guided.cancel();
+        let old_warmup = self.guided.as_mut().and_then(|gs| {
+            let prev = gs.warmup_voice_audio_path.replace(out.clone());
             gs.warmup_voice_status = AsyncStatus::Idle;
             gs.warmup_attempt = None;
-        }
+            prev
+        });
+        self.reclaim_unreferenced_owned_recordings(old_warmup);
         Ok(out)
     }
 
@@ -1943,6 +2176,7 @@ impl AppState {
                             card_id,
                             audio_path: path_for_task,
                             transcript,
+                            asr_seq,
                         });
                     }
                     Ok(_) | Err(english_ai::AiError::Cancelled) => {
@@ -1963,9 +2197,12 @@ impl AppState {
                     w();
                 }
             });
-        } else if !auto_stopped {
-            self.messages
-                .info("已完成本地录音，可回放自查并与示范发音对比");
+        } else {
+            self.asr_guided.cancel();
+            if !auto_stopped {
+                self.messages
+                    .info("已完成本地录音，可回放自查并与示范发音对比");
+            }
         }
     }
 
@@ -2015,9 +2252,11 @@ impl AppState {
         transcript: String,
     ) {
         let Some(gs) = self.guided.as_mut() else {
+            self.reclaim_unreferenced_owned_recordings([audio_path]);
             return;
         };
         if gs.warmup_queue.first().map(|c| c.id) != Some(card_id) {
+            self.reclaim_unreferenced_owned_recordings([audio_path]);
             return;
         }
         let expected = gs
@@ -2026,10 +2265,11 @@ impl AppState {
             .map(|c| c.meta.english_target.clone())
             .unwrap_or_default();
         let outcome = check_warmup_voice(&expected, &transcript);
-        gs.warmup_voice_audio_path = Some(audio_path);
+        let old_audio = gs.warmup_voice_audio_path.replace(audio_path);
         gs.warmup_voice_status = AsyncStatus::Ready(transcript);
         gs.warmup_attempt = Some(outcome);
         gs.warmup_answer_shown = true;
+        self.reclaim_unreferenced_owned_recordings(old_audio);
     }
 
     pub fn guided_rate_warmup_card(&mut self, rating: Rating) {
@@ -3346,6 +3586,8 @@ impl AppState {
         self.roleplay.turns = vec![starter.clone()];
         self.roleplay.reply_status = AsyncStatus::Idle;
         self.roleplay.saved_issue_keys.clear();
+        let old_rp_audio = self.roleplay.last_audio_path.take();
+        self.reclaim_unreferenced_owned_recordings(old_rp_audio);
 
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
@@ -3842,5 +4084,21 @@ impl AppState {
         if words_changed && let Some(wb_id) = self.profile.active_wordbook_id.clone() {
             self.load_wordbook_batch(wb_id, words as usize);
         }
+    }
+}
+
+/// Returns `true` iff `candidate` is an existing non-symlink regular file directly inside
+/// `tts_cache_dir`. Ensures bad-cache self-healing can never delete user recordings, materials,
+/// or symlink targets, and does not misreport already-deleted (`ENOENT`) cache files as corrupt.
+fn is_owned_tts_cache_file(tts_cache_dir: &Path, candidate: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    match (tts_cache_dir.canonicalize(), candidate.canonicalize()) {
+        (Ok(dir_c), Ok(file_c)) => file_c.parent() == Some(dir_c.as_path()),
+        _ => candidate.parent() == Some(tts_cache_dir),
     }
 }

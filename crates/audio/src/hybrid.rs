@@ -125,6 +125,22 @@ impl HybridAudioPlayer {
         self.tts.stop();
     }
 
+    /// Stops playback/TTS and drops the active `Player` handle so backing files can be deleted
+    /// cleanly on platforms (such as Windows) that lock open file handles.
+    pub fn stop_and_unload_all(&mut self) {
+        self.audio.unload_audio();
+        self.cached_active_line_idx = None;
+        self.tts.stop();
+    }
+
+    /// Consumes an asynchronous `PlayerState::Failed` state on the audio player, returning the
+    /// failed file path and error message.
+    pub fn take_audio_player_failure(&mut self) -> Option<(std::path::PathBuf, String)> {
+        let failed = self.audio.take_player_failure()?;
+        self.cached_active_line_idx = None;
+        Some(failed)
+    }
+
     pub fn set_rate(&mut self, rate: f64) {
         self.audio.set_rate(rate);
         self.tts.set_rate(rate);

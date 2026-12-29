@@ -420,3 +420,790 @@ fn startup_cleanup_removes_stale_zip_import_staging_dir_and_app_zip_round_trip_w
         "import_backup_from_path must refuse when export_status is Loading"
     );
 }
+
+#[test]
+fn orphan_recording_sweep_respects_grace_period_db_refs_whitelist_and_exclusions() {
+    use english_app::state_deletion::sweep_orphan_personal_recordings;
+    use english_core::{Material, MaterialSourceType};
+    use std::collections::HashSet;
+    use uuid::Uuid;
+
+    let dir = tempdir().unwrap();
+    let state = new_state(dir.path());
+    let audio_dir = state.paths.audio_dir.clone();
+    std::fs::create_dir_all(&audio_dir).unwrap();
+
+    let old = Duration::from_secs(48 * 60 * 60);
+    let fresh = Duration::from_secs(60);
+
+    // 1. Old unreferenced UUID wav -> MUST be removed.
+    let old_orphan = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    write_backdated(&old_orphan, b"RIFF-old-orphan", old);
+
+    // 2. Old UUID wav referenced in DB (`materials.audio_path`) -> MUST be kept.
+    let old_referenced = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    write_backdated(&old_referenced, b"RIFF-referenced", old);
+    {
+        let st = state.storage.lock().unwrap();
+        st.insert_material(&Material {
+            id: Uuid::new_v4(),
+            title: "Referenced audio".to_owned(),
+            source_type: MaterialSourceType::Audio,
+            source_uri: None,
+            raw_text: None,
+            audio_path: Some(old_referenced.to_string_lossy().into_owned()),
+            duration_ms: Some(1_000),
+            created_at: 1_000,
+            updated_at: 1_000,
+        })
+        .unwrap();
+    }
+
+    // 3. Fresh (<24h) unreferenced UUID wav -> MUST be kept (grace period).
+    let fresh_orphan = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    write_backdated(&fresh_orphan, b"RIFF-fresh", fresh);
+
+    // 4. Old human-named wav & nested dir wav -> MUST be protected by whitelist.
+    let human_named = audio_dir.join("my-custom-recording.wav");
+    write_backdated(&human_named, b"RIFF-human", old);
+    let nested = audio_dir
+        .join("sub")
+        .join(format!("{}.wav", Uuid::new_v4()));
+    write_backdated(&nested, b"RIFF-nested", old);
+
+    // 5. Old unreferenced UUID wav in `exclude_paths` (active in-memory replay) -> MUST be kept.
+    let excluded_active = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    write_backdated(&excluded_active, b"RIFF-active", old);
+    let mut exclude = HashSet::new();
+    exclude.insert(excluded_active.clone());
+
+    let report = sweep_orphan_personal_recordings(
+        &state.storage,
+        &audio_dir,
+        Duration::from_secs(24 * 60 * 60),
+        &exclude,
+    );
+    assert_eq!(report.removed_files, 1, "report={report:?}");
+    assert_eq!(report.bytes_reclaimed, b"RIFF-old-orphan".len() as u64);
+    assert_eq!(report.skipped_referenced, 1);
+    assert_eq!(report.skipped_recent, 2); // fresh_orphan + excluded_active
+    assert!(report.skipped_protected >= 2); // human_named + sub dir
+
+    assert!(
+        !old_orphan.exists(),
+        "old unreferenced UUID wav must be swept"
+    );
+    assert!(old_referenced.is_file(), "DB-referenced wav must stay");
+    assert!(
+        fresh_orphan.is_file(),
+        "recent wav inside 24h grace period must stay"
+    );
+    assert!(human_named.is_file(), "non-UUID human-named wav must stay");
+    assert!(nested.is_file(), "nested wav must stay");
+    assert!(
+        excluded_active.is_file(),
+        "in-memory excluded wav must stay"
+    );
+}
+
+#[test]
+fn superseded_memory_only_recordings_are_reclaimed_while_persisted_stay() {
+    use english_core::{Item, ItemKind, SpeakingSession};
+    use uuid::Uuid;
+
+    let dir = tempdir().unwrap();
+    let mut state = new_state(dir.path());
+    let audio_dir = state.paths.audio_dir.clone();
+    std::fs::create_dir_all(&audio_dir).unwrap();
+
+    // 1. Unreferenced review voice WAV is reclaimed when `refresh_review_challenge` clears the slot.
+    let review_wav = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    std::fs::write(&review_wav, b"RIFF-review").unwrap();
+    state.review_recall.voice_audio_path = Some(review_wav.clone());
+    state.refresh_review_challenge();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while review_wav.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "superseded review voice WAV was not reclaimed"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // 2. Speaking practice: unreferenced WAV is reclaimed on prompt switch, while a persisted
+    //    `SpeakingSession` WAV is preserved!
+    let item_a = Item {
+        id: Uuid::new_v4(),
+        kind: ItemKind::SpeakingPrompt,
+        text: "Prompt A".to_owned(),
+        translation: None,
+        note: None,
+        source_material_id: None,
+        source_segment_id: None,
+        tags: None,
+        created_at: 100,
+    };
+    let item_b = Item {
+        id: Uuid::new_v4(),
+        kind: ItemKind::SpeakingPrompt,
+        text: "Prompt B".to_owned(),
+        translation: None,
+        note: None,
+        source_material_id: None,
+        source_segment_id: None,
+        tags: None,
+        created_at: 200,
+    };
+    {
+        let st = state.storage.lock().unwrap();
+        st.insert_item(&item_a).unwrap();
+        st.insert_item(&item_b).unwrap();
+    }
+    state.items.push(item_a.clone());
+    state.items.push(item_b.clone());
+
+    let unreferenced_speaking = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    std::fs::write(&unreferenced_speaking, b"RIFF-unpersisted").unwrap();
+    state.speaking_last_audio_path = Some(unreferenced_speaking.clone());
+    state.select_speaking_prompt_item(item_a.id);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while unreferenced_speaking.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "unreferenced speaking WAV was not reclaimed on prompt switch"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let persisted_speaking = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    std::fs::write(&persisted_speaking, b"RIFF-persisted").unwrap();
+    {
+        let st = state.storage.lock().unwrap();
+        st.insert_speaking_session(&SpeakingSession {
+            id: Uuid::new_v4(),
+            item_id: item_a.id,
+            audio_path: persisted_speaking.to_string_lossy().into_owned(),
+            transcript: Some("hello".to_owned()),
+            feedback_json: None,
+            created_at: 300,
+        })
+        .unwrap();
+    }
+    state.speaking_last_audio_path = Some(persisted_speaking.clone());
+    state.select_speaking_prompt_item(item_b.id);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        persisted_speaking.is_file(),
+        "DB-referenced SpeakingSession WAV must NEVER be deleted on prompt switch"
+    );
+}
+
+#[test]
+fn tts_cache_atomic_write_inflight_dedup_bad_cache_self_heal_and_budget_prune() {
+    use english_ai::AiConfig;
+    use english_app::paths::write_tts_cache_atomic;
+    use english_core::TtsMode;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = tempdir().unwrap();
+
+    // 1. Atomic write rejects empty payload, atomically overwrites pre-existing (e.g. corrupt)
+    //    files with fresh bytes, and leaves zero `.tmp` leftovers.
+    let cache_dir = dir.path().join("atomic_tts");
+    let target = cache_dir.join("abc.mp3");
+    assert!(write_tts_cache_atomic(&target, b"").is_err());
+    assert!(!target.exists());
+    write_tts_cache_atomic(&target, b"corrupt-stale-bytes").unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"corrupt-stale-bytes");
+    write_tts_cache_atomic(&target, b"ID3-fresh-replacement").unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"ID3-fresh-replacement");
+    let tmp_count = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(tmp_count, 0);
+
+    // 2. Rapid duplicate clicks on the same uncached sentence send ONLY 1 OpenAI TTS HTTP request.
+    let req_hits = Arc::new(AtomicUsize::new(0));
+    let req_hits_srv = Arc::clone(&req_hits);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let base_url = rt.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let hits = Arc::clone(&req_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let body = b"ID3-synthetic-mp3-payload";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    });
+
+    let paths = AppPaths::from_root(dir.path().join("app_dedup"));
+    let cfg = AiConfig {
+        base_url,
+        api_key: "test-key".to_owned(),
+        ..AiConfig::default()
+    };
+    let mut state = AppState::new_with_paths(paths, cfg, Rc::new(antd_rune::NoopHost));
+    state.profile.tts_mode = TtsMode::OpenAi;
+    let sentence = "Deduplicate rapid clicks for neural TTS.";
+    let expected_cache = {
+        let mode_tag = format!("openai:{}", state.profile.openai_tts_model);
+        let key =
+            english_ai::tts_cache_key(&mode_tag, &state.profile.openai_tts_voice, 1.0, sentence);
+        english_ai::tts_cache_path(&state.paths.tts_cache_dir, &key)
+    };
+
+    state.speak_english(sentence);
+    assert!(state.is_tts_inflight(&expected_cache));
+    state.speak_english(sentence);
+    state.speak_english(sentence);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !expected_cache.is_file() || state.is_tts_inflight(&expected_cache) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "deduped TTS synthesis did not complete in time"
+        );
+        state.drain_events();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    state.drain_events();
+    assert_eq!(
+        req_hits.load(Ordering::SeqCst),
+        1,
+        "rapid clicks on identical sentence must coalesce into exactly 1 HTTP request"
+    );
+    assert_eq!(
+        std::fs::read(&expected_cache).unwrap(),
+        b"ID3-synthetic-mp3-payload"
+    );
+
+    // 3. Corrupt TTS cache triggers self-healing deletion; user audio outside cache is NEVER deleted.
+    let bad_cache = state.paths.tts_cache_dir.join("corrupt.mp3");
+    std::fs::write(&bad_cache, b"not-a-valid-mp3").unwrap();
+    state.handle_audio_player_failure(bad_cache.clone(), "decoder error".to_owned());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while bad_cache.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "corrupt TTS cache file was not deleted on playback failure"
+        );
+        state.drain_events();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        state
+            .tts_state
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("损坏")),
+        "expected self-heal notice, got {:?}",
+        state.tts_state.notice
+    );
+
+    let user_audio = state.paths.audio_dir.join("user-clip.mp3");
+    std::fs::write(&user_audio, b"user-bytes").unwrap();
+    state.handle_audio_player_failure(user_audio.clone(), "decoder error".to_owned());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        user_audio.is_file(),
+        "playback failure on user audio outside cache/tts must NEVER delete the file"
+    );
+
+    // 4. LRU budget pruning evicts oldest files first while retaining newest.
+    let oldest = state.paths.tts_cache_dir.join("oldest.mp3");
+    let newest = state.paths.tts_cache_dir.join("newest.mp3");
+    write_backdated(&oldest, &[1u8; 4096], Duration::from_secs(7200));
+    write_backdated(&newest, &[2u8; 4096], Duration::from_secs(30));
+    let prune_rep = state.paths.prune_tts_cache_to_budget(5000);
+    assert!(prune_rep.removed_files >= 1);
+    assert!(!oldest.exists(), "oldest cached file must be evicted first");
+    assert!(
+        newest.is_file(),
+        "newest cached file must stay within budget"
+    );
+
+    // 5. Zero-byte cache file on non-cooldown click is atomically overwritten by fresh synthesis
+    //    without a racing background `remove_file` deleting the new MP3.
+    let zero_sentence = "Replace zero byte truncated cache atomically.";
+    let zero_cache = {
+        let mode_tag = format!("openai:{}", state.profile.openai_tts_model);
+        let key = english_ai::tts_cache_key(
+            &mode_tag,
+            &state.profile.openai_tts_voice,
+            1.0,
+            zero_sentence,
+        );
+        english_ai::tts_cache_path(&state.paths.tts_cache_dir, &key)
+    };
+    std::fs::create_dir_all(zero_cache.parent().unwrap()).unwrap();
+    std::fs::write(&zero_cache, b"").unwrap();
+    let hits_before_zero = req_hits.load(Ordering::SeqCst);
+    state.speak_english(zero_sentence);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while state.is_tts_inflight(&zero_cache)
+        || std::fs::metadata(&zero_cache).map(|m| m.len()).unwrap_or(0) == 0
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "zero-byte cache was not atomically replaced in time"
+        );
+        state.drain_events();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    state.drain_events();
+    std::thread::sleep(Duration::from_millis(100));
+    state.drain_events();
+    assert_eq!(req_hits.load(Ordering::SeqCst), hits_before_zero + 1);
+    assert_eq!(
+        std::fs::read(&zero_cache).unwrap(),
+        b"ID3-synthetic-mp3-payload",
+        "newly synthesized MP3 must remain intact after replacing 0-byte cache"
+    );
+
+    // 6. While bad-cache deletion is pending (before `TtsBadCacheCleaned` is drained), clicking
+    //    play falls back locally instead of launching a racing synthesis; once cleaned, synthesis
+    //    runs cleanly. Also, ENOENT in `cache/tts/` must not misreport corrupt cache.
+    let heal_sentence = "Self heal corrupt cache without delete race.";
+    let heal_cache = {
+        let mode_tag = format!("openai:{}", state.profile.openai_tts_model);
+        let key = english_ai::tts_cache_key(
+            &mode_tag,
+            &state.profile.openai_tts_voice,
+            1.0,
+            heal_sentence,
+        );
+        english_ai::tts_cache_path(&state.paths.tts_cache_dir, &key)
+    };
+    std::fs::write(&heal_cache, b"corrupt-payload").unwrap();
+    state.handle_audio_player_failure(heal_cache.clone(), "decoder error".to_owned());
+    let hits_before_pending = req_hits.load(Ordering::SeqCst);
+    // Immediate click before draining `TtsBadCacheCleaned`: must NOT start a racing HTTP request.
+    state.speak_english(heal_sentence);
+    assert!(
+        !state.is_tts_inflight(&heal_cache),
+        "must not start racing synthesis while bad-cache deletion is pending"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while heal_cache.exists() {
+        assert!(std::time::Instant::now() < deadline);
+        state.drain_events();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    // Drain the `TtsBadCacheCleaned` event so the next click synthesizes cleanly.
+    for _ in 0..10 {
+        state.drain_events();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(req_hits.load(Ordering::SeqCst), hits_before_pending);
+    state.speak_english(heal_sentence);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !heal_cache.is_file() || state.is_tts_inflight(&heal_cache) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "re-synthesis after bad-cache cleanup did not finish"
+        );
+        state.drain_events();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    state.drain_events();
+    assert_eq!(req_hits.load(Ordering::SeqCst), hits_before_pending + 1);
+    assert_eq!(
+        std::fs::read(&heal_cache).unwrap(),
+        b"ID3-synthetic-mp3-payload"
+    );
+
+    // ENOENT inside `cache/tts/` (e.g. concurrently cleared) must not trigger corrupt-cache notice.
+    state.tts_state.notice = None;
+    let missing_cache = state.paths.tts_cache_dir.join("already-cleared.mp3");
+    state.handle_audio_player_failure(missing_cache, "file not found".to_owned());
+    assert!(
+        state
+            .tts_state
+            .notice
+            .as_deref()
+            .is_none_or(|n| !n.contains("损坏")),
+        "missing cache file must not misreport corrupt TTS cache, got {:?}",
+        state.tts_state.notice
+    );
+
+    drop(rt);
+}
+
+#[test]
+fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_llm_races() {
+    use english_ai::AiConfig;
+    use english_app::events::AppEvent;
+    use english_core::{Card, CardType, Item, ItemKind};
+    use rune::FakeMicrophone;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
+
+    let dir = tempdir().unwrap();
+
+    // Local delayed mock LLM server for Blocking #4 (cancel speaking pipeline mid-LLM).
+    let llm_received = Arc::new(AtomicBool::new(false));
+    let llm_received_srv = Arc::clone(&llm_received);
+    let llm_replied = Arc::new(AtomicBool::new(false));
+    let llm_replied_srv = Arc::clone(&llm_replied);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let base_url = rt.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let recv_flag = Arc::clone(&llm_received_srv);
+                let flag = Arc::clone(&llm_replied_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    recv_flag.store(true, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let body = r#"{"choices":[{"message":{"content":"{\"score\":90,\"natural_version\":\"Hello world\",\"issues\":[],\"praise\":\"Good\"}"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                    flag.store(true, Ordering::SeqCst);
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    });
+
+    let paths = AppPaths::from_root(dir.path().join("app_races"));
+    let cfg = AiConfig {
+        base_url,
+        api_key: "test-key".to_owned(),
+        ..AiConfig::default()
+    };
+    let mut state = AppState::new_with_paths(paths, cfg, Rc::new(antd_rune::NoopHost));
+    let audio_dir = state.paths.audio_dir.clone();
+    std::fs::create_dir_all(&audio_dir).unwrap();
+
+    let item_a = Item {
+        id: Uuid::new_v4(),
+        kind: ItemKind::SpeakingPrompt,
+        text: "Prompt Alpha".to_owned(),
+        translation: None,
+        note: None,
+        source_material_id: None,
+        source_segment_id: None,
+        tags: Some("speaking".to_owned()),
+        created_at: 100,
+    };
+    let item_b = Item {
+        id: Uuid::new_v4(),
+        kind: ItemKind::SpeakingPrompt,
+        text: "Prompt Beta".to_owned(),
+        translation: None,
+        note: None,
+        source_material_id: None,
+        source_segment_id: None,
+        tags: Some("speaking".to_owned()),
+        created_at: 200,
+    };
+    {
+        let st = state.storage.lock().unwrap();
+        st.insert_item(&item_a).unwrap();
+        st.insert_item(&item_b).unwrap();
+    }
+    state.items.push(item_a.clone());
+    state.items.push(item_b.clone());
+
+    // 1. Blocking #1: A recording loaded into the audio player (replayed once) MUST still be
+    //    unloaded (`current_path() == None`) and reclaimed when the user switches prompt.
+    let replayed_wav = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    std::fs::write(&replayed_wav, b"RIFF-replayed-wav").unwrap();
+    state.speaking_last_audio_path = Some(replayed_wav.clone());
+    {
+        let mut hybrid = state.hybrid_audio.lock().unwrap();
+        hybrid.audio_mut().load_audio(&replayed_wav).unwrap();
+        assert_eq!(
+            hybrid.audio().current_path(),
+            Some(replayed_wav.as_path()),
+            "precondition: player holds replayed recording path"
+        );
+    }
+    state.select_speaking_prompt_item(item_a.id);
+    assert_eq!(
+        state.hybrid_audio.lock().unwrap().audio().current_path(),
+        None,
+        "reclaiming a replayed recording must unload its handle from AudioController"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while replayed_wav.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "previously replayed WAV was not reclaimed after prompt switch"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // 2. Blocking #2: Aborting active review & guided warmup recordings must detach matching UI
+    //    slots AND delete the aborted WAV files.
+    let review_card = Card {
+        id: Uuid::new_v4(),
+        item_id: item_a.id,
+        card_type: CardType::Word,
+        front: "alpha".to_owned(),
+        back: "alpha".to_owned(),
+        due: 0,
+        stability: 1.0,
+        difficulty: 5.0,
+        reps: 0,
+        lapses: 0,
+        last_review: None,
+        created_at: 100,
+    };
+    state.current_review = Some(review_card.clone());
+    let aborted_review_wav = state
+        .review_voice_start_recording_with_fake(FakeMicrophone::sine(440.0, 0.3))
+        .unwrap();
+    for step in 1..=5 {
+        let t = step as f64 * 0.1;
+        rune::media::recorder::headless_frame(t);
+    }
+    assert_eq!(
+        state.review_recall.voice_audio_path.as_ref(),
+        Some(&aborted_review_wav)
+    );
+    state.review_retry_current();
+    assert!(
+        state.review_recall.voice_audio_path.is_none()
+            && state.review_last_recording_path.is_none(),
+        "aborting review recording must clear matching UI slots"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while aborted_review_wav.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "aborted review recording WAV was not reclaimed"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Guided warmup recording abort (`guided_next_step` -> `stop_warmup_recording_if_active`).
+    let prev_seq = state.snapshot_seq;
+    state.refresh_all();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while state.snapshot_seq <= prev_seq {
+        assert!(std::time::Instant::now() < deadline);
+        state.drain_events();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let unit_id = state.curriculum_units[0].id.clone();
+    state.start_guided_session(&unit_id);
+    if let Some(gs) = state.guided.as_mut()
+        && gs.warmup_queue.is_empty()
+    {
+        gs.warmup_queue.push(review_card.clone());
+    }
+    let warmup_card_id = state.guided.as_ref().unwrap().warmup_queue[0].id;
+    let aborted_warmup_wav = state
+        .guided_warmup_start_recording_with_fake(FakeMicrophone::sine(440.0, 0.3))
+        .unwrap();
+    for step in 1..=5 {
+        let t = step as f64 * 0.1;
+        rune::media::recorder::headless_frame(t);
+    }
+    assert_eq!(
+        state
+            .guided
+            .as_ref()
+            .unwrap()
+            .warmup_voice_audio_path
+            .as_ref(),
+        Some(&aborted_warmup_wav)
+    );
+    state.guided_next_step();
+    assert!(
+        state
+            .guided
+            .as_ref()
+            .unwrap()
+            .warmup_voice_audio_path
+            .is_none(),
+        "aborting guided warmup recording via guided_next_step must clear warmup_voice_audio_path"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while aborted_warmup_wav.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "aborted guided warmup recording WAV was not reclaimed"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // 3. Blocking #3: Stale `ReviewVoiceTranscribed` & `WarmupVoiceTranscribed` from an earlier /
+    //    cancelled `asr_seq` for the SAME `card_id` must NOT overwrite or delete the active
+    //    `WAV_2` slot, and must reclaim stale `WAV_1`.
+    let wav_1 = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    let wav_2 = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    std::fs::write(&wav_1, b"RIFF-stale-1").unwrap();
+    std::fs::write(&wav_2, b"RIFF-active-2").unwrap();
+    let (stale_seq, _flag) = state.asr_review.begin();
+    state.asr_review.cancel();
+    state.review_recall.voice_audio_path = Some(wav_2.clone());
+    state.review_last_recording_path = Some(wav_2.clone());
+    state
+        .event_tx
+        .send(AppEvent::ReviewVoiceTranscribed {
+            card_id: review_card.id,
+            audio_path: wav_1.clone(),
+            transcript: "stale transcript".to_owned(),
+            asr_seq: stale_seq,
+        })
+        .unwrap();
+    state.drain_events();
+    assert_eq!(
+        state.review_recall.voice_audio_path.as_ref(),
+        Some(&wav_2),
+        "stale ReviewVoiceTranscribed must not overwrite active WAV_2 slot"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while wav_1.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stale WAV_1 from cancelled ReviewVoiceTranscribed was not reclaimed"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        wav_2.is_file(),
+        "active WAV_2 must remain intact on disk when stale ASR event arrives"
+    );
+
+    let g_wav_1 = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    let g_wav_2 = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    std::fs::write(&g_wav_1, b"RIFF-guided-stale-1").unwrap();
+    std::fs::write(&g_wav_2, b"RIFF-guided-active-2").unwrap();
+    let (stale_g_seq, _g_flag) = state.asr_guided.begin();
+    state.asr_guided.cancel();
+    state.guided.as_mut().unwrap().warmup_voice_audio_path = Some(g_wav_2.clone());
+    state
+        .event_tx
+        .send(AppEvent::WarmupVoiceTranscribed {
+            card_id: warmup_card_id,
+            audio_path: g_wav_1.clone(),
+            transcript: "stale warmup transcript".to_owned(),
+            asr_seq: stale_g_seq,
+        })
+        .unwrap();
+    state.drain_events();
+    assert_eq!(
+        state
+            .guided
+            .as_ref()
+            .unwrap()
+            .warmup_voice_audio_path
+            .as_ref(),
+        Some(&g_wav_2),
+        "stale WarmupVoiceTranscribed must not overwrite active g_wav_2 slot"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while g_wav_1.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stale g_wav_1 from cancelled WarmupVoiceTranscribed was not reclaimed"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        g_wav_2.is_file(),
+        "active g_wav_2 must remain intact when stale WarmupVoiceTranscribed arrives"
+    );
+
+    // 4. Blocking #4: Switching prompt while `run_speaking_pipeline` (`existing_transcript=Some`)
+    //    is waiting on LLM must cancel persistence so ZERO dangling `SpeakingSession` is written
+    //    to SQLite after the WAV is reclaimed.
+    let cancelled_wav = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    std::fs::write(&cancelled_wav, b"RIFF-cancelled-speaking").unwrap();
+    state.speaking_last_audio_path = Some(cancelled_wav.clone());
+    state.run_speaking_pipeline(
+        Some(item_a.id),
+        item_a.text.clone(),
+        cancelled_wav.clone(),
+        Some("hello world".to_owned()),
+    );
+    // Wait until the mock LLM server has actually received the HTTP request, then switch prompt
+    // while `ai.correct_speaking(...)` is still in flight (sleeping 250ms before replying).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !llm_received.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mock LLM server never received speaking correction request"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    state.select_speaking_prompt_item(item_b.id);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !llm_replied.load(Ordering::SeqCst) || cancelled_wav.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for cancelled LLM reply + WAV reclaim"
+        );
+        state.drain_events();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    state.drain_events();
+    assert!(!cancelled_wav.exists(), "cancelled WAV must be reclaimed");
+    let sessions = state
+        .storage
+        .lock()
+        .unwrap()
+        .list_speaking_sessions()
+        .unwrap();
+    assert!(
+        sessions.is_empty(),
+        "cancelled speaking pipeline must NOT insert a dangling SpeakingSession, found {sessions:?}"
+    );
+
+    // 5. Non-blocking #3: `AppEvent::SpeakingTargetReady` must also reclaim old unreferenced WAV.
+    let target_old_wav = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
+    std::fs::write(&target_old_wav, b"RIFF-target-old").unwrap();
+    state.speaking_last_audio_path = Some(target_old_wav.clone());
+    state
+        .event_tx
+        .send(AppEvent::SpeakingTargetReady(item_a))
+        .unwrap();
+    state.drain_events();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while target_old_wav.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "SpeakingTargetReady did not reclaim previous unreferenced WAV"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    drop(rt);
+}
