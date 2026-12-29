@@ -90,6 +90,10 @@ pub struct ShadowingState {
     pub last_user_audio_path: Option<PathBuf>,
     pub ref_analysis: Option<AudioAnalysis>,
     pub user_analysis: Option<AudioAnalysis>,
+    pub(crate) ref_waveform_cache: Arc<[f32]>,
+    pub(crate) user_waveform_cache: Arc<[f32]>,
+    pub(crate) ref_pitch_plot_cache: Arc<[(f32, Option<f32>)]>,
+    pub(crate) user_pitch_plot_cache: Arc<[(f32, Option<f32>)]>,
     pub comparison: Option<ContourComparison>,
     pub intonation_guide: Option<IntonationGuide>,
     pub asr_status: ShadowingAsrStatus,
@@ -117,6 +121,10 @@ impl Default for ShadowingState {
             last_user_audio_path: None,
             ref_analysis: None,
             user_analysis: None,
+            ref_waveform_cache: Arc::from([]),
+            user_waveform_cache: Arc::from([]),
+            ref_pitch_plot_cache: Arc::from([]),
+            user_pitch_plot_cache: Arc::from([]),
             comparison: None,
             intonation_guide: None,
             asr_status: ShadowingAsrStatus::Idle,
@@ -126,6 +134,47 @@ impl Default for ShadowingState {
             ref_notice: None,
             recording_elapsed_ms: 0,
         }
+    }
+}
+
+impl ShadowingState {
+    pub fn set_analyses(
+        &mut self,
+        ref_analysis: Option<AudioAnalysis>,
+        user_analysis: Option<AudioAnalysis>,
+    ) {
+        self.ref_waveform_cache = ref_analysis
+            .as_ref()
+            .map(|a| Arc::from(a.waveform_bins.as_slice()))
+            .unwrap_or_else(|| Arc::from([]));
+        self.user_waveform_cache = user_analysis
+            .as_ref()
+            .map(|a| Arc::from(a.waveform_bins.as_slice()))
+            .unwrap_or_else(|| Arc::from([]));
+        self.ref_pitch_plot_cache = ref_analysis
+            .as_ref()
+            .map(|a| {
+                Arc::from(crate::views::shadowing_charts::decimate_pitch_for_plot(
+                    &a.pitch_contour,
+                    crate::views::shadowing_charts::CANVAS_PITCH_POINT_BUDGET,
+                ))
+            })
+            .unwrap_or_else(|| Arc::from([]));
+        self.user_pitch_plot_cache = user_analysis
+            .as_ref()
+            .map(|a| {
+                Arc::from(crate::views::shadowing_charts::decimate_pitch_for_plot(
+                    &a.pitch_contour,
+                    crate::views::shadowing_charts::CANVAS_PITCH_POINT_BUDGET,
+                ))
+            })
+            .unwrap_or_else(|| Arc::from([]));
+        self.ref_analysis = ref_analysis;
+        self.user_analysis = user_analysis;
+    }
+
+    pub fn clear_analyses(&mut self) {
+        self.set_analyses(None, None);
     }
 }
 
@@ -173,6 +222,7 @@ impl AppState {
             }
             self.recorder_starting = false;
             self.recording_level = 0.0;
+            self.active_recording_kind = None;
         }
         self.shadowing.source_kind = source_kind;
         self.shadowing.intonation_guide =
@@ -182,8 +232,7 @@ impl AppState {
         self.shadowing.ref_audio_path = ref_audio_path.filter(|p| !p.as_os_str().is_empty());
         self.shadowing.ref_bounds_ms = ref_bounds_ms;
         self.shadowing.phase = ShadowingPhase::Idle;
-        self.shadowing.ref_analysis = None;
-        self.shadowing.user_analysis = None;
+        self.shadowing.clear_analyses();
         self.shadowing.comparison = None;
         self.shadowing.ref_notice = None;
         self.shadowing.last_user_audio_path = None;
@@ -309,6 +358,7 @@ impl AppState {
             audio.is_recorder_starting()
         };
         self.recorder_starting = starting;
+        self.active_recording_kind = Some(crate::state::ActiveRecordingKind::Shadowing);
         self.shadowing.phase = ShadowingPhase::Recording;
         self.shadowing.recording_elapsed_ms = 0;
         self.shadowing.analysis_loading = false;
@@ -324,6 +374,7 @@ impl AppState {
             .lock()
             .map_err(|e| e.to_string())
             .and_then(|mut h| h.audio_mut().stop_recording().map_err(|e| e.to_string()));
+        self.active_recording_kind = None;
         self.shadowing.phase = ShadowingPhase::Idle;
         self.shadowing.recording_elapsed_ms = 0;
         self.recording_level = 0.0;

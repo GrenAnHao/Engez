@@ -6,6 +6,7 @@ pub mod phoneme_audio;
 pub mod tts;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub use rune::{AudioInputDevice, RecorderState};
 use rune::{
@@ -14,8 +15,9 @@ use rune::{
 use thiserror::Error;
 
 pub use analysis::{
-    AudioAnalysis, ContourComparison, DecodedAudio, PitchPoint, WAVEFORM_BIN_COUNT,
-    analyze_audio_file, analyze_samples, compare_contours, decode_audio_mono,
+    AudioAnalysis, ContourComparison, DecodedAudio, MAX_PITCH_CONTOUR_POINTS, PitchPoint,
+    WAVEFORM_BIN_COUNT, analyze_audio_file, analyze_samples, compare_contours,
+    decimate_pitch_contour, decode_audio_mono,
 };
 pub use hybrid::{HybridAudioPlayer, PhonemePlaybackOutcome, PlaybackBackend};
 pub use phoneme_audio::{ExtractionReport, PHONEME_AUDIO_ZIP, PhonemeAudioStore};
@@ -23,6 +25,9 @@ pub use tts::{TtsBoundaryUpdate, TtsEngine};
 
 pub const MIN_PLAYBACK_RATE: f64 = 0.5;
 pub const MAX_PLAYBACK_RATE: f64 = 1.5;
+/// Default safety cap on a single microphone recording (5 minutes, ~26 MB WAV).
+/// Prevents runaway disk writes and oversized acoustic analysis if the user forgets to stop.
+pub const DEFAULT_MAX_RECORDING_DURATION: Duration = Duration::from_secs(5 * 60);
 
 pub type Result<T> = std::result::Result<T, AudioError>;
 
@@ -94,6 +99,7 @@ pub struct AudioController {
     waker: Option<Waker>,
     current_path: Option<PathBuf>,
     input_device_id: Option<String>,
+    max_recording_duration: Option<Duration>,
     rate: f64,
     segment_bounds: Option<(u64, u64)>,
     loop_segment: bool,
@@ -115,6 +121,7 @@ impl AudioController {
             waker: None,
             current_path: None,
             input_device_id: None,
+            max_recording_duration: Some(DEFAULT_MAX_RECORDING_DURATION),
             rate: 1.0,
             segment_bounds: None,
             loop_segment: false,
@@ -131,6 +138,17 @@ impl AudioController {
 
     pub fn input_device(&self) -> Option<&str> {
         self.input_device_id.as_deref()
+    }
+
+    /// Configures the per-recording safety duration cap (defaults to
+    /// `DEFAULT_MAX_RECORDING_DURATION`, 5 minutes). `Some(Duration::ZERO)` is ignored and
+    /// treated as `None` (uncapped).
+    pub fn set_max_recording_duration(&mut self, duration: Option<Duration>) {
+        self.max_recording_duration = duration.filter(|d| !d.is_zero());
+    }
+
+    pub fn max_recording_duration(&self) -> Option<Duration> {
+        self.max_recording_duration
     }
 
     pub fn set_waker(&mut self, waker: Waker) {
@@ -330,6 +348,9 @@ impl AudioController {
             std::fs::create_dir_all(parent)?;
         }
         let mut recorder = Recorder::to_file(out_path).format(RecordFormat::Wav);
+        if let Some(max_dur) = self.max_recording_duration {
+            recorder = recorder.max_duration(max_dur);
+        }
         if let Some(mic) = fake {
             recorder = recorder.fake(mic);
         } else if let Some(dev_id) = self.input_device_id.as_deref() {
@@ -350,6 +371,20 @@ impl AudioController {
         let Some(rec) = self.recorder.take() else {
             return Err(AudioError::NotRecording);
         };
+        if rec.state() == RecorderState::Stopped {
+            if let Some(saved) = rec.recording()
+                && !saved.path.as_os_str().is_empty()
+            {
+                return Ok(saved.path);
+            }
+            let fallback = rec.path();
+            if !fallback.as_os_str().is_empty() && fallback.is_file() {
+                return Ok(fallback);
+            }
+            return Err(AudioError::RecorderFailed(
+                "录音已自动停止，但未获取到录音文件".to_owned(),
+            ));
+        }
         let recording = rec.stop().map_err(|msg| {
             if msg.contains("stopped before recording started") {
                 AudioError::RecorderFailed("麦克风刚启动即停止，未录到音频，请重试".to_owned())
@@ -384,6 +419,26 @@ impl AudioController {
         };
         self.recorder = None;
         Some(failed_msg)
+    }
+
+    /// Consumes a recorder that auto-stopped cleanly on `max_duration` (`RecorderState::Stopped`),
+    /// returning the finalized recording path.
+    pub fn take_recorder_auto_stopped(&mut self) -> Option<PathBuf> {
+        if self.recorder.as_ref().map(Recorder::state) != Some(RecorderState::Stopped) {
+            return None;
+        }
+        let rec = self.recorder.take()?;
+        if let Some(saved) = rec.recording()
+            && !saved.path.as_os_str().is_empty()
+        {
+            return Some(saved.path);
+        }
+        let fallback = rec.path();
+        if !fallback.as_os_str().is_empty() {
+            Some(fallback)
+        } else {
+            None
+        }
     }
 
     /// Consumes an interrupted recorder handle, finalizes what was captured, and returns the

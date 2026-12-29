@@ -193,7 +193,9 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                     .w_full()
                                     .justify_between()
                                     .center_y()
-                                    .child(Tag::new(&sc.ai_role).color(TagColor::Processing).build(ui))
+                                    .child(
+                                        Tag::new(&sc.ai_role).color(TagColor::Processing).build(ui),
+                                    )
                                     .child(
                                         Button::new("播放开场")
                                             .key("rp-starter-tts")
@@ -221,63 +223,68 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     ),
             )
         } else {
-            col().w_full().gap(10.0).children(s.roleplay.turns.iter().enumerate().map(|(ti, t)| {
-                let is_user = t.role == DialogueRole::User;
-                let tts_txt = t.text.clone();
-                el().w_full()
-                    .radius(10.0)
-                    .fill(if is_user {
-                        theme.primary.bg
-                    } else {
-                        theme.color_fill_quaternary
-                    })
-                    .padding(14.0)
-                    .child(
-                        col()
-                            .w_full()
-                            .gap(6.0)
-                            .child(
-                                row()
-                                    .w_full()
-                                    .justify_between()
-                                    .center_y()
-                                    .child(
-                                        Tag::new(if is_user { "你" } else { "AI 教练" })
-                                            .color(if is_user {
-                                                TagColor::Processing
-                                            } else {
-                                                TagColor::Success
-                                            })
-                                            .build(ui),
-                                    )
-                                    .child(
-                                        Button::new("朗读")
-                                            .key(format!("rp-turn-tts-{ti}"))
-                                            .text_btn()
-                                            .size(ComponentSize::Small)
-                                            .icon(&icons::PLAY_CIRCLE)
-                                            .on_press(move |st: &mut AppState| {
-                                                st.speak_english(&tts_txt);
-                                            })
-                                            .build(ui),
+            col()
+                .w_full()
+                .gap(10.0)
+                .children(s.roleplay.turns.iter().enumerate().map(|(ti, t)| {
+                    let is_user = t.role == DialogueRole::User;
+                    let tts_txt = t.text.clone();
+                    el().w_full()
+                        .radius(10.0)
+                        .fill(if is_user {
+                            theme.primary.bg
+                        } else {
+                            theme.color_fill_quaternary
+                        })
+                        .padding(14.0)
+                        .child(
+                            col()
+                                .w_full()
+                                .gap(6.0)
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .justify_between()
+                                        .center_y()
+                                        .child(
+                                            Tag::new(if is_user { "你" } else { "AI 教练" })
+                                                .color(if is_user {
+                                                    TagColor::Processing
+                                                } else {
+                                                    TagColor::Success
+                                                })
+                                                .build(ui),
+                                        )
+                                        .child(
+                                            Button::new("朗读")
+                                                .key(format!("rp-turn-tts-{ti}"))
+                                                .text_btn()
+                                                .size(ComponentSize::Small)
+                                                .icon(&icons::PLAY_CIRCLE)
+                                                .on_press(move |st: &mut AppState| {
+                                                    st.speak_english(&tts_txt);
+                                                })
+                                                .build(ui),
+                                        ),
+                                )
+                                .child(
+                                    text(&t.text)
+                                        .font(theme.font_base())
+                                        .color(theme.color_text)
+                                        .wrap(),
+                                )
+                                .children(
+                                    (s.roleplay.show_translation && t.translation.is_some()).then(
+                                        || {
+                                            text(t.translation.as_deref().unwrap_or_default())
+                                                .font(theme.font_sm())
+                                                .color(theme.color_text_secondary)
+                                                .wrap()
+                                        },
                                     ),
-                            )
-                            .child(
-                                text(&t.text)
-                                    .font(theme.font_base())
-                                    .color(theme.color_text)
-                                    .wrap(),
-                            )
-                            .children(
-                                (s.roleplay.show_translation && t.translation.is_some()).then(|| {
-                                    text(t.translation.as_deref().unwrap_or_default())
-                                        .font(theme.font_sm())
-                                        .color(theme.color_text_secondary)
-                                        .wrap()
-                                }),
-                            ),
-                    )
-            }))
+                                ),
+                        )
+                }))
         };
 
         let feedback_panel = match &s.roleplay.reply_status {
@@ -412,7 +419,11 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     fb = fb.child(
                         col()
                             .gap(6.0)
-                            .child(Text::new("下一句回复提示（点击填入）：").secondary().build(ui))
+                            .child(
+                                Text::new("下一句回复提示（点击填入）：")
+                                    .secondary()
+                                    .build(ui),
+                            )
                             .child(
                                 Flex::new()
                                     .wrap(true)
@@ -436,63 +447,68 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         .font(theme.font_strong())
                         .color(theme.color_text),
                 )
-                .children(sc.offline_shadow_lines.iter().enumerate().map(|(li, line)| {
-                    let tts_l = line.clone();
-                    el().w_full()
-                        .radius(8.0)
-                        .fill(theme.color_fill_quaternary)
-                        .padding(10.0)
-                        .child(
-                            row()
-                                .w_full()
-                                .justify_between()
-                                .center_y()
-                                .gap(10.0)
-                                .child(
-                                    el().grow(1.0).min_w(0.0).child(
-                                        text(line)
-                                            .font(theme.font_base())
-                                            .color(theme.color_text)
-                                            .wrap(),
-                                    ),
-                                )
+                .children(
+                    sc.offline_shadow_lines
+                        .iter()
+                        .enumerate()
+                        .map(|(li, line)| {
+                            let tts_l = line.clone();
+                            el().w_full()
+                                .radius(8.0)
+                                .fill(theme.color_fill_quaternary)
+                                .padding(10.0)
                                 .child(
                                     row()
-                                        .shrink_by(0.0)
-                                        .gap(6.0)
+                                        .w_full()
+                                        .justify_between()
+                                        .center_y()
+                                        .gap(10.0)
                                         .child(
-                                            Button::new("示范")
-                                                .key(format!("rp-shadow-tts-{li}"))
-                                                .size(ComponentSize::Small)
-                                                .icon(&icons::PLAY_CIRCLE)
-                                                .on_press(move |st: &mut AppState| {
-                                                    st.speak_english(&tts_l)
-                                                })
-                                                .build(ui),
+                                            el().grow(1.0).min_w(0.0).child(
+                                                text(line)
+                                                    .font(theme.font_base())
+                                                    .color(theme.color_text)
+                                                    .wrap(),
+                                            ),
                                         )
                                         .child(
-                                            Button::new("送去跟读对比")
-                                                .key(format!("rp-shadow-send-{li}"))
-                                                .size(ComponentSize::Small)
-                                                .text_btn()
-                                                .icon(&icons::AUDIO)
-                                                .on_press({
-                                                    let send_txt = line.clone();
-                                                    move |st: &mut AppState| {
-                                                        st.open_shadowing_with_target(
-                                                            ShadowingSourceKind::Roleplay,
-                                                            send_txt.clone(),
-                                                            None,
-                                                            None,
-                                                            None,
-                                                        );
-                                                    }
-                                                })
-                                                .build(ui),
+                                            row()
+                                                .shrink_by(0.0)
+                                                .gap(6.0)
+                                                .child(
+                                                    Button::new("示范")
+                                                        .key(format!("rp-shadow-tts-{li}"))
+                                                        .size(ComponentSize::Small)
+                                                        .icon(&icons::PLAY_CIRCLE)
+                                                        .on_press(move |st: &mut AppState| {
+                                                            st.speak_english(&tts_l)
+                                                        })
+                                                        .build(ui),
+                                                )
+                                                .child(
+                                                    Button::new("送去跟读对比")
+                                                        .key(format!("rp-shadow-send-{li}"))
+                                                        .size(ComponentSize::Small)
+                                                        .text_btn()
+                                                        .icon(&icons::AUDIO)
+                                                        .on_press({
+                                                            let send_txt = line.clone();
+                                                            move |st: &mut AppState| {
+                                                                st.open_shadowing_with_target(
+                                                                    ShadowingSourceKind::Roleplay,
+                                                                    send_txt.clone(),
+                                                                    None,
+                                                                    None,
+                                                                    None,
+                                                                );
+                                                            }
+                                                        })
+                                                        .build(ui),
+                                                ),
                                         ),
-                                ),
-                        )
-                }))
+                                )
+                        }),
+                )
         });
 
         let input_bar = row()
@@ -525,52 +541,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 .danger(true)
                 .icon(&icons::AUDIO)
                 .on_press(|st: &mut AppState| {
-                    if st.speaking_is_recording {
-                        let stop_res = st
-                            .hybrid_audio
-                            .lock()
-                            .map_err(|e| e.to_string())
-                            .and_then(|mut h| {
-                                h.audio_mut().stop_recording().map_err(|e| e.to_string())
-                            });
-                        st.speaking_is_recording = false;
-                        st.recorder_starting = false;
-                        st.recording_level = 0.0;
-                        match stop_res {
-                            Ok(path) => {
-                                st.roleplay.last_audio_path = Some(path.clone());
-                                if st.ai.has_asr_backend() {
-                                    st.transcribe_and_send_roleplay_audio(path);
-                                } else if st.ai.has_api_key() {
-                                    st.messages.info("录音完成，可回放自查或文字发送（当前接口不支持远端 Whisper，配置本地 whisper.cpp 后可自动转写）");
-                                } else {
-                                    st.messages.success("离线录音完成，可点击回放自查");
-                                }
-                            }
-                            Err(e) => {
-                                st.messages.warning(e);
-                            }
-                        }
-                    } else if let Err(e) = st.paths.ensure_dirs() {
-                        st.messages.warning(e.to_string());
-                    } else {
-                        let out = st.paths.next_recording_path();
-                        let start_res = st
-                            .hybrid_audio
-                            .lock()
-                            .map_err(|e| e.to_string())
-                            .and_then(|mut h| {
-                                h.audio_mut().start_recording(&out).map_err(|e| e.to_string())
-                            });
-                        match start_res {
-                            Ok(()) => {
-                                st.speaking_is_recording = true;
-                            }
-                            Err(e) => {
-                                st.messages.warning(e);
-                            }
-                        }
-                    }
+                    st.roleplay_toggle_recording();
                 })
                 .build(ui),
             )

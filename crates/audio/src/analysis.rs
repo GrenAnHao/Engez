@@ -1,17 +1,25 @@
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
-use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::codecs::{CODEC_TYPE_NULL, CodecParameters, Decoder, DecoderOptions};
+use symphonia::core::errors::{Error as SymphoniaError, SeekErrorKind};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+use symphonia::core::units::{Time, TimeBase};
 
 use crate::{AudioError, Result};
 
 pub const WAVEFORM_BIN_COUNT: usize = 96;
+/// Upper bound on stored `AudioAnalysis::pitch_contour` points (covers <= 12 s at full 10 ms YIN
+/// hop resolution without dropping a single frame, while capping multi-minute recordings so UI
+/// rendering and memory stay bounded).
+pub const MAX_PITCH_CONTOUR_POINTS: usize = 1_200;
+const SYMPHONIA_SEEK_WARMUP_MS: u64 = 100;
+const MAX_PREALLOC_SAMPLES: usize = 16_000 * 600;
 const YIN_FRAME_MS: f32 = 32.0;
 const YIN_HOP_MS: f32 = 10.0;
 const YIN_F0_MIN_HZ: f32 = 75.0;
@@ -52,11 +60,53 @@ pub struct ContourComparison {
     pub hint_zh: String,
 }
 
-/// Decodes a local WAV (pure-Rust fast path) or MP3 (via pure-Rust `symphonia`) audio file
-/// into mono `f32` samples in `[-1.0, 1.0]`, optionally sliced to `[start_ms, end_ms]`.
+fn normalize_bounds_ms(bounds_ms: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    bounds_ms.map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
+}
+
+fn ms_to_frame(ms: u64, sample_rate: u32) -> u64 {
+    ((u128::from(ms) * u128::from(sample_rate)) / 1000) as u64
+}
+
+fn ts_to_frame(ts: u64, time_base: Option<TimeBase>, sample_rate: u32) -> u64 {
+    match time_base {
+        Some(tb) if tb.numer == 1 && tb.denom == sample_rate => ts,
+        Some(tb) if sample_rate > 0 => {
+            let t = tb.calc_time(ts);
+            let secs = (t.seconds as f64) + t.frac;
+            if secs.is_finite() && secs >= 0.0 {
+                (secs * sample_rate as f64).round() as u64
+            } else {
+                0
+            }
+        }
+        _ => ts,
+    }
+}
+
+enum WavFastError {
+    /// Definite semantic error (e.g. empty audio or out-of-range slice) that does not warrant
+    /// falling back to a full symphonia decode.
+    Definite(AudioError),
+    /// Container/codec detail unsupported by the fast PCM reader; let symphonia try.
+    Fallback,
+}
+
+/// Decodes a local WAV (seek-bounded pure-Rust fast path) or MP3 (seek-bounded pure-Rust
+/// `symphonia`) audio file into mono `f32` samples in `[-1.0, 1.0]`, reading/decoding only the
+/// requested `[start_ms, end_ms]` window when `bounds_ms` is supplied.
 pub fn decode_audio_mono(path: &Path, bounds_ms: Option<(u64, u64)>) -> Result<DecodedAudio> {
     if !path.is_file() {
         return Err(AudioError::FileNotFound(path.to_path_buf()));
+    }
+
+    let bounds = normalize_bounds_ms(bounds_ms);
+    if let Some((lo, hi)) = bounds
+        && lo == hi
+    {
+        return Err(AudioError::AnalysisFailed(
+            "指定的音频片段区间为空".to_owned(),
+        ));
     }
 
     let ext = path
@@ -65,14 +115,14 @@ pub fn decode_audio_mono(path: &Path, bounds_ms: Option<(u64, u64)>) -> Result<D
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let mut decoded = if ext == "wav" {
-        let bytes = std::fs::read(path)?;
-        match decode_pcm_wav(&bytes) {
+    let decoded = if ext == "wav" {
+        match decode_pcm_wav_file(path, bounds) {
             Ok(d) => d,
-            Err(_) => decode_with_symphonia(path, &ext)?,
+            Err(WavFastError::Definite(err)) => return Err(err),
+            Err(WavFastError::Fallback) => decode_with_symphonia(path, &ext, bounds)?,
         }
     } else if ext == "mp3" || ext == "wave" {
-        decode_with_symphonia(path, &ext)?
+        decode_with_symphonia(path, &ext, bounds)?
     } else {
         return Err(AudioError::AnalysisUnsupported(format!(
             "暂不支持分析 .{ext} 格式（支持 WAV / MP3）"
@@ -80,121 +130,180 @@ pub fn decode_audio_mono(path: &Path, bounds_ms: Option<(u64, u64)>) -> Result<D
     };
 
     if decoded.sample_rate == 0 || decoded.samples.is_empty() {
-        return Err(AudioError::AnalysisFailed(
-            "音频文件为空或缺少有效采样".to_owned(),
-        ));
+        return Err(AudioError::AnalysisFailed(if bounds.is_some() {
+            "指定的音频片段区间为空".to_owned()
+        } else {
+            "音频文件为空或缺少有效采样".to_owned()
+        }));
     }
 
-    if let Some((start_ms, end_ms)) = bounds_ms {
-        let (lo, hi) = if start_ms <= end_ms {
-            (start_ms, end_ms)
-        } else {
-            (end_ms, start_ms)
-        };
-        let sr = decoded.sample_rate as u64;
-        let start_idx = ((lo.saturating_mul(sr)) / 1000) as usize;
-        let end_idx = ((hi.saturating_mul(sr)) / 1000) as usize;
-        let s = start_idx.min(decoded.samples.len());
-        let e = end_idx.min(decoded.samples.len());
-        if e > s {
-            decoded.samples = decoded.samples[s..e].to_vec();
-        } else {
-            return Err(AudioError::AnalysisFailed(
-                "指定的音频片段区间为空".to_owned(),
-            ));
-        }
-    }
-
-    decoded.duration_ms =
-        ((decoded.samples.len() as u64).saturating_mul(1000)) / (decoded.sample_rate as u64).max(1);
     Ok(decoded)
 }
 
-fn decode_pcm_wav(bytes: &[u8]) -> Result<DecodedAudio> {
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err(AudioError::AnalysisFailed("无效的 RIFF/WAVE 头".to_owned()));
+fn decode_pcm_wav_file(
+    path: &Path,
+    bounds_ms: Option<(u64, u64)>,
+) -> std::result::Result<DecodedAudio, WavFastError> {
+    let mut file = File::open(path).map_err(|e| WavFastError::Definite(AudioError::Io(e)))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| WavFastError::Definite(AudioError::Io(e)))?
+        .len();
+    if file_len < 44 {
+        return Err(WavFastError::Fallback);
     }
-    let mut offset = 12usize;
+
+    let mut riff_hdr = [0u8; 12];
+    file.read_exact(&mut riff_hdr)
+        .map_err(|_| WavFastError::Fallback)?;
+    if &riff_hdr[0..4] != b"RIFF" || &riff_hdr[8..12] != b"WAVE" {
+        return Err(WavFastError::Fallback);
+    }
+
+    let mut offset = 12u64;
+    let mut fmt_found = false;
     let mut audio_format = 0u16;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
     let mut bits_per_sample = 0u16;
-    let mut data_slice: Option<&[u8]> = None;
+    let mut data_range: Option<(u64, u64)> = None;
 
-    while offset + 8 <= bytes.len() {
-        let chunk_id = &bytes[offset..offset + 4];
-        let chunk_size = u32::from_le_bytes([
-            bytes[offset + 4],
-            bytes[offset + 5],
-            bytes[offset + 6],
-            bytes[offset + 7],
-        ]) as usize;
-        offset += 8;
-        let chunk_end = offset.saturating_add(chunk_size).min(bytes.len());
-        let payload = &bytes[offset..chunk_end];
+    while offset.saturating_add(8) <= file_len {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| WavFastError::Fallback)?;
+        let mut ch_hdr = [0u8; 8];
+        file.read_exact(&mut ch_hdr)
+            .map_err(|_| WavFastError::Fallback)?;
+        let chunk_id = &ch_hdr[0..4];
+        let chunk_size = u32::from_le_bytes([ch_hdr[4], ch_hdr[5], ch_hdr[6], ch_hdr[7]]) as u64;
+        let payload_start = offset + 8;
+        let payload_end = payload_start.saturating_add(chunk_size).min(file_len);
+        let payload_len = payload_end.saturating_sub(payload_start);
 
-        if chunk_id == b"fmt " && payload.len() >= 16 {
-            audio_format = u16::from_le_bytes([payload[0], payload[1]]);
-            channels = u16::from_le_bytes([payload[2], payload[3]]);
-            sample_rate = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-            bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]);
+        if chunk_id == b"fmt " && payload_len >= 16 {
+            let mut fmt_buf = [0u8; 16];
+            file.read_exact(&mut fmt_buf)
+                .map_err(|_| WavFastError::Fallback)?;
+            audio_format = u16::from_le_bytes([fmt_buf[0], fmt_buf[1]]);
+            channels = u16::from_le_bytes([fmt_buf[2], fmt_buf[3]]);
+            sample_rate = u32::from_le_bytes([fmt_buf[4], fmt_buf[5], fmt_buf[6], fmt_buf[7]]);
+            bits_per_sample = u16::from_le_bytes([fmt_buf[14], fmt_buf[15]]);
+            fmt_found = true;
         } else if chunk_id == b"data" {
-            data_slice = Some(payload);
+            data_range = Some((payload_start, payload_len));
+        }
+
+        if fmt_found && data_range.is_some() {
+            break;
         }
 
         // RIFF chunks are padded to even byte boundaries.
-        offset = chunk_end + (chunk_size & 1);
+        let next_offset = payload_end.saturating_add(chunk_size & 1);
+        if next_offset <= offset {
+            break;
+        }
+        offset = next_offset;
     }
 
-    let data =
-        data_slice.ok_or_else(|| AudioError::AnalysisFailed("WAV 缺少 data 块".to_owned()))?;
-    if channels == 0 || sample_rate == 0 || bits_per_sample == 0 {
-        return Err(AudioError::AnalysisFailed("WAV fmt 参数无效".to_owned()));
+    let Some((data_start, data_len)) = data_range else {
+        return Err(WavFastError::Fallback);
+    };
+    if !fmt_found || channels == 0 || sample_rate == 0 {
+        return Err(WavFastError::Fallback);
     }
-    if audio_format != 1 && audio_format != 3 {
-        return Err(AudioError::AnalysisUnsupported(format!(
-            "不支持的 WAV 编码格式 tag={audio_format}"
-        )));
+    if !matches!(
+        (audio_format, bits_per_sample),
+        (1, 8) | (1, 16) | (1, 24) | (1, 32) | (3, 32)
+    ) {
+        return Err(WavFastError::Fallback);
     }
 
     let bps = (bits_per_sample / 8) as usize;
     let frame_bytes = bps.saturating_mul(channels as usize);
     if bps == 0 || frame_bytes == 0 {
-        return Err(AudioError::AnalysisFailed("WAV 位深无效".to_owned()));
+        return Err(WavFastError::Fallback);
     }
 
-    let frame_count = data.len() / frame_bytes;
-    let mut mono = Vec::with_capacity(frame_count);
-    let ch_f = channels as f32;
+    let total_frames = data_len / frame_bytes as u64;
+    if total_frames == 0 {
+        return Err(WavFastError::Definite(AudioError::AnalysisFailed(
+            "音频文件为空或缺少有效采样".to_owned(),
+        )));
+    }
 
-    for f in 0..frame_count {
-        let base = f * frame_bytes;
-        let mut sum = 0.0f32;
-        for c in 0..channels as usize {
-            let s = &data[base + c * bps..base + (c + 1) * bps];
-            let v = match (audio_format, bits_per_sample) {
-                (1, 8) => (s[0] as f32 - 128.0) / 128.0,
-                (1, 16) => i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0,
-                (1, 24) => {
-                    let sign = if s[2] & 0x80 != 0 { 0xFF } else { 0x00 };
-                    let raw = i32::from_le_bytes([s[0], s[1], s[2], sign]);
-                    raw as f32 / 8_388_608.0
-                }
-                (1, 32) => i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0,
-                (3, 32) => f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
-                _ => {
-                    return Err(AudioError::AnalysisUnsupported(format!(
-                        "不支持的 WAV 位深 format={audio_format} bits={bits_per_sample}"
-                    )));
-                }
-            };
-            sum += if v.is_finite() {
-                v.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
+    let (start_frame, end_frame) = match bounds_ms {
+        Some((lo_ms, hi_ms)) => {
+            let s = ms_to_frame(lo_ms, sample_rate).min(total_frames);
+            let e = ms_to_frame(hi_ms, sample_rate).min(total_frames);
+            if e <= s {
+                return Err(WavFastError::Definite(AudioError::AnalysisFailed(
+                    "指定的音频片段区间为空".to_owned(),
+                )));
+            }
+            (s, e)
         }
-        mono.push(sum / ch_f);
+        None => (0, total_frames),
+    };
+
+    let frames_to_read = (end_frame - start_frame) as usize;
+    let byte_offset = data_start.saturating_add(start_frame.saturating_mul(frame_bytes as u64));
+    file.seek(SeekFrom::Start(byte_offset))
+        .map_err(|e| WavFastError::Definite(AudioError::Io(e)))?;
+
+    let mut mono = Vec::with_capacity(frames_to_read.min(MAX_PREALLOC_SAMPLES));
+    let chunk_frames = (65_536 / frame_bytes).max(1).min(frames_to_read.max(1));
+    let mut raw = vec![0u8; chunk_frames * frame_bytes];
+    let ch_f = channels as f32;
+    let mut remaining_frames = frames_to_read;
+
+    while remaining_frames > 0 {
+        let want_frames = remaining_frames.min(chunk_frames);
+        let want_bytes = want_frames * frame_bytes;
+        let mut filled = 0usize;
+        while filled < want_bytes {
+            let n = file
+                .read(&mut raw[filled..want_bytes])
+                .map_err(|e| WavFastError::Definite(AudioError::Io(e)))?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        let read_frames = filled / frame_bytes;
+        if read_frames == 0 {
+            break;
+        }
+        for f in 0..read_frames {
+            let base = f * frame_bytes;
+            let mut sum = 0.0f32;
+            for c in 0..channels as usize {
+                let s = &raw[base + c * bps..base + (c + 1) * bps];
+                let v = match (audio_format, bits_per_sample) {
+                    (1, 8) => (s[0] as f32 - 128.0) / 128.0,
+                    (1, 16) => i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0,
+                    (1, 24) => {
+                        let sign = if s[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+                        let raw_i32 = i32::from_le_bytes([s[0], s[1], s[2], sign]);
+                        raw_i32 as f32 / 8_388_608.0
+                    }
+                    (1, 32) => {
+                        i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0
+                    }
+                    (3, 32) => f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+                    _ => unreachable!("validated above"),
+                };
+                sum += if v.is_finite() {
+                    v.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+            mono.push(sum / ch_f);
+        }
+        remaining_frames -= read_frames;
+        if filled < want_bytes {
+            break;
+        }
     }
 
     let duration_ms = ((mono.len() as u64).saturating_mul(1000)) / (sample_rate as u64).max(1);
@@ -205,7 +314,14 @@ fn decode_pcm_wav(bytes: &[u8]) -> Result<DecodedAudio> {
     })
 }
 
-fn decode_with_symphonia(path: &Path, ext: &str) -> Result<DecodedAudio> {
+struct SymphoniaStream {
+    format: Box<dyn FormatReader>,
+    track_id: u32,
+    codec_params: CodecParameters,
+    decoder: Box<dyn Decoder>,
+}
+
+fn open_symphonia_stream(path: &Path, ext: &str) -> Result<SymphoniaStream> {
     let file = File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -220,7 +336,7 @@ fn decode_with_symphonia(path: &Path, ext: &str) -> Result<DecodedAudio> {
             &MetadataOptions::default(),
         )
         .map_err(|e| AudioError::AnalysisUnsupported(format!("无法解析音频容器：{e}")))?;
-    let mut format = probed.format;
+    let format = probed.format;
     let track = format
         .tracks()
         .iter()
@@ -228,16 +344,105 @@ fn decode_with_symphonia(path: &Path, ext: &str) -> Result<DecodedAudio> {
         .ok_or_else(|| AudioError::AnalysisFailed("未找到有效音频轨".to_owned()))?;
     let track_id = track.id;
     let codec_params = track.codec_params.clone();
-    let mut sample_rate = codec_params.sample_rate.unwrap_or(0);
-
-    let mut decoder = symphonia::default::get_codecs()
+    let decoder = symphonia::default::get_codecs()
         .make(&codec_params, &DecoderOptions::default())
         .map_err(|e| AudioError::AnalysisUnsupported(format!("无法创建解码器：{e}")))?;
+    Ok(SymphoniaStream {
+        format,
+        track_id,
+        codec_params,
+        decoder,
+    })
+}
 
-    let mut mono = Vec::new();
+fn decode_with_symphonia(
+    path: &Path,
+    ext: &str,
+    bounds_ms: Option<(u64, u64)>,
+) -> Result<DecodedAudio> {
+    let mut stream = open_symphonia_stream(path, ext)?;
+    let mut sample_rate = stream.codec_params.sample_rate.unwrap_or(0);
+    let mut time_base = stream.codec_params.time_base;
+    let mut cur_frame = 0u64;
+
+    if let Some((lo_ms, _)) = bounds_ms
+        && lo_ms > SYMPHONIA_SEEK_WARMUP_MS
+        && sample_rate > 0
+    {
+        // Seek a few MPEG frames (~100 ms) before `lo_ms` so the MP3 bit reservoir and IMDCT
+        // overlap-add synthesis filterbank warm up cleanly before we start keeping samples.
+        let seek_ms = lo_ms - SYMPHONIA_SEEK_WARMUP_MS;
+        let target_time = Time::new(seek_ms / 1000, (seek_ms % 1000) as f64 / 1000.0);
+        match stream.format.seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time: target_time,
+                track_id: Some(stream.track_id),
+            },
+        ) {
+            Ok(seeked) => {
+                stream.decoder.reset();
+                cur_frame = ts_to_frame(seeked.actual_ts, time_base, sample_rate);
+            }
+            Err(SymphoniaError::SeekError(SeekErrorKind::OutOfRange)) => {
+                return Err(AudioError::AnalysisFailed(
+                    "指定的音频片段区间为空".to_owned(),
+                ));
+            }
+            Err(SymphoniaError::IoError(ref io_err))
+                if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                return Err(AudioError::AnalysisFailed(
+                    "指定的音频片段区间为空".to_owned(),
+                ));
+            }
+            Err(_) => {
+                // Reopen from byte 0 when seeking isn't supported so stream position stays clean;
+                // the loop below still discards frames before `lo_ms` and stops at `hi_ms`.
+                stream = open_symphonia_stream(path, ext)?;
+                sample_rate = stream.codec_params.sample_rate.unwrap_or(0);
+                time_base = stream.codec_params.time_base;
+                cur_frame = 0;
+            }
+        }
+    }
+    let SymphoniaStream {
+        mut format,
+        track_id,
+        mut decoder,
+        ..
+    } = stream;
+
+    let mut frame_bounds = bounds_ms.and_then(|(lo_ms, hi_ms)| {
+        if sample_rate > 0 {
+            Some((
+                ms_to_frame(lo_ms, sample_rate),
+                ms_to_frame(hi_ms, sample_rate),
+            ))
+        } else {
+            None
+        }
+    });
+    if let Some((start_f, end_f)) = frame_bounds
+        && end_f <= start_f
+    {
+        return Err(AudioError::AnalysisFailed(
+            "指定的音频片段区间为空".to_owned(),
+        ));
+    }
+
+    let prealloc = frame_bounds
+        .map(|(s, e)| (e.saturating_sub(s) as usize).min(MAX_PREALLOC_SAMPLES))
+        .unwrap_or(0);
+    let mut mono = Vec::with_capacity(prealloc);
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
     loop {
+        if let Some((_, end_f)) = frame_bounds
+            && cur_frame >= end_f
+        {
+            break;
+        }
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymphoniaError::IoError(ref io_err))
@@ -259,35 +464,77 @@ fn decode_with_symphonia(path: &Path, ext: &str) -> Result<DecodedAudio> {
                 let spec = *decoded.spec();
                 if sample_rate == 0 {
                     sample_rate = spec.rate;
+                    if let Some((lo_ms, hi_ms)) = bounds_ms {
+                        let s = ms_to_frame(lo_ms, sample_rate);
+                        let e = ms_to_frame(hi_ms, sample_rate);
+                        if e <= s {
+                            return Err(AudioError::AnalysisFailed(
+                                "指定的音频片段区间为空".to_owned(),
+                            ));
+                        }
+                        frame_bounds = Some((s, e));
+                    }
                 }
-                let channels = spec.channels.count().max(1);
-                let cap = decoded.capacity() as u64;
-                let buf = match sample_buf.as_mut() {
-                    Some(existing) if existing.capacity() >= decoded.frames() * channels => {
-                        existing
+                let pkt_frames = decoded.frames() as u64;
+                let pkt_start = cur_frame;
+                let pkt_end = pkt_start.saturating_add(pkt_frames);
+                cur_frame = pkt_end;
+
+                let (keep_start, keep_end) = match frame_bounds {
+                    Some((start_f, end_f)) => {
+                        if pkt_end <= start_f {
+                            continue;
+                        }
+                        let ks = start_f.saturating_sub(pkt_start).min(pkt_frames) as usize;
+                        let ke = end_f.saturating_sub(pkt_start).min(pkt_frames) as usize;
+                        (ks, ke)
                     }
-                    _ => {
-                        sample_buf = Some(SampleBuffer::<f32>::new(cap, spec));
-                        sample_buf.as_mut().expect("just assigned")
-                    }
+                    None => (0, pkt_frames as usize),
                 };
-                buf.copy_interleaved_ref(decoded);
-                let interleaved = buf.samples();
-                for frame in interleaved.chunks(channels) {
-                    let sum: f32 = frame
-                        .iter()
-                        .map(|&v| {
-                            if v.is_finite() {
-                                v.clamp(-1.0, 1.0)
-                            } else {
-                                0.0
-                            }
-                        })
-                        .sum();
-                    mono.push(sum / channels as f32);
+
+                if keep_end > keep_start {
+                    let channels = spec.channels.count().max(1);
+                    let cap = decoded.capacity() as u64;
+                    let buf = match sample_buf.as_mut() {
+                        Some(existing) if existing.capacity() >= decoded.frames() * channels => {
+                            existing
+                        }
+                        _ => {
+                            sample_buf = Some(SampleBuffer::<f32>::new(cap, spec));
+                            sample_buf.as_mut().expect("just assigned")
+                        }
+                    };
+                    buf.copy_interleaved_ref(decoded);
+                    let interleaved = buf.samples();
+                    let slice = &interleaved[keep_start * channels..keep_end * channels];
+                    for frame in slice.chunks_exact(channels) {
+                        let sum: f32 = frame
+                            .iter()
+                            .map(|&v| {
+                                if v.is_finite() {
+                                    v.clamp(-1.0, 1.0)
+                                } else {
+                                    0.0
+                                }
+                            })
+                            .sum();
+                        mono.push(sum / channels as f32);
+                    }
+                }
+
+                if let Some((_, end_f)) = frame_bounds
+                    && cur_frame >= end_f
+                {
+                    break;
                 }
             }
-            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::DecodeError(_)) => {
+                if sample_rate > 0 {
+                    cur_frame =
+                        cur_frame.saturating_add(ts_to_frame(packet.dur(), time_base, sample_rate));
+                }
+                continue;
+            }
             Err(SymphoniaError::IoError(_)) => break,
             Err(e) => return Err(AudioError::AnalysisFailed(format!("解码失败：{e}"))),
         }
@@ -472,6 +719,7 @@ pub fn analyze_samples(samples: &[f32], sample_rate: u32) -> AudioAnalysis {
     } else {
         (voiced_count as f32 / pitch_contour.len() as f32).clamp(0.0, 1.0)
     };
+    let pitch_contour = decimate_pitch_contour(&pitch_contour, MAX_PITCH_CONTOUR_POINTS);
 
     AudioAnalysis {
         duration_ms,
@@ -481,6 +729,57 @@ pub fn analyze_samples(samples: &[f32], sample_rate: u32) -> AudioAnalysis {
         median_f0_hz,
         voiced_ratio,
     }
+}
+
+/// Decimates a raw pitch contour down to at most `max_points` bucketed samples while preserving
+/// unvoiced pauses (buckets where fewer than half of the frames are voiced emit an unvoiced break).
+/// Short contours with `points.len() <= max_points` are returned unchanged.
+pub fn decimate_pitch_contour(points: &[PitchPoint], max_points: usize) -> Vec<PitchPoint> {
+    if max_points == 0 || points.len() <= max_points {
+        return points.to_vec();
+    }
+    let n = points.len();
+    let mut out = Vec::with_capacity(max_points);
+    for b in 0..max_points {
+        let start = (b * n) / max_points;
+        let end = (((b + 1) * n) / max_points).max(start + 1).min(n);
+        let slice = &points[start..end];
+        let mut voiced_count = 0usize;
+        let mut hz_sum = 0.0f32;
+        let mut st_sum = 0.0f32;
+        let mut conf_sum = 0.0f32;
+        let mut ratio_sum = 0.0f32;
+        for pt in slice {
+            if let (Some(hz), Some(st)) = (pt.hz, pt.semitone_rel)
+                && hz.is_finite()
+                && st.is_finite()
+            {
+                voiced_count += 1;
+                hz_sum += hz;
+                st_sum += st;
+                conf_sum += pt.confidence;
+                ratio_sum += pt.time_ratio;
+            }
+        }
+        let mid_ratio = slice[slice.len() / 2].time_ratio;
+        if voiced_count > 0 && voiced_count * 2 >= slice.len() {
+            let denom = voiced_count as f32;
+            out.push(PitchPoint {
+                time_ratio: ratio_sum / denom,
+                hz: Some(hz_sum / denom),
+                semitone_rel: Some(st_sum / denom),
+                confidence: (conf_sum / denom).clamp(0.0, 1.0),
+            });
+        } else {
+            out.push(PitchPoint {
+                time_ratio: mid_ratio,
+                hz: None,
+                semitone_rel: None,
+                confidence: 0.0,
+            });
+        }
+    }
+    out
 }
 
 fn trim_silence(samples: &[f32], sr: u32) -> &[f32] {

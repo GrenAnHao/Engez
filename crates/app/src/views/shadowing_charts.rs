@@ -1,7 +1,91 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use antd_rune::prelude::*;
-use english_audio::AudioAnalysis;
+use english_audio::{AudioAnalysis, PitchPoint};
 use english_core::{IntonationDirection, IntonationGuide};
 use rune::{El, LineCap, Path, Shape, canvas_with};
+
+/// Upper bound on pitch contour points retained for canvas drawing per curve.
+pub const CANVAS_PITCH_POINT_BUDGET: usize = 1_024;
+
+/// Decimates raw `PitchPoint` frames into `(time_ratio, semitone_rel)` tuples capped at
+/// `max_points`, preserving unvoiced breaks when fewer than half of a bucket's frames are voiced.
+pub fn decimate_pitch_for_plot(
+    points: &[PitchPoint],
+    max_points: usize,
+) -> Vec<(f32, Option<f32>)> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    if max_points == 0 || points.len() <= max_points {
+        return points
+            .iter()
+            .map(|p| (p.time_ratio, p.semitone_rel))
+            .collect();
+    }
+    let n = points.len();
+    let mut out = Vec::with_capacity(max_points);
+    for b in 0..max_points {
+        let start = (b * n) / max_points;
+        let end = (((b + 1) * n) / max_points).max(start + 1).min(n);
+        let slice = &points[start..end];
+        let mut voiced = 0usize;
+        let mut ratio_sum = 0.0f32;
+        let mut st_sum = 0.0f32;
+        for pt in slice {
+            if let Some(st) = pt.semitone_rel
+                && st.is_finite()
+            {
+                voiced += 1;
+                ratio_sum += pt.time_ratio;
+                st_sum += st;
+            }
+        }
+        if voiced > 0 && voiced * 2 >= slice.len() {
+            let denom = voiced as f32;
+            out.push((ratio_sum / denom, Some(st_sum / denom)));
+        } else {
+            out.push((slice[slice.len() / 2].time_ratio, None));
+        }
+    }
+    out
+}
+
+fn decimate_plot_tuples(
+    points: &[(f32, Option<f32>)],
+    max_points: usize,
+) -> Cow<'_, [(f32, Option<f32>)]> {
+    if max_points == 0 || points.len() <= max_points {
+        return Cow::Borrowed(points);
+    }
+    let n = points.len();
+    let mut out = Vec::with_capacity(max_points);
+    for b in 0..max_points {
+        let start = (b * n) / max_points;
+        let end = (((b + 1) * n) / max_points).max(start + 1).min(n);
+        let slice = &points[start..end];
+        let mut voiced = 0usize;
+        let mut ratio_sum = 0.0f32;
+        let mut st_sum = 0.0f32;
+        for &(ratio, st_opt) in slice {
+            if let Some(st) = st_opt
+                && st.is_finite()
+            {
+                voiced += 1;
+                ratio_sum += ratio;
+                st_sum += st;
+            }
+        }
+        if voiced > 0 && voiced * 2 >= slice.len() {
+            let denom = voiced as f32;
+            out.push((ratio_sum / denom, Some(st_sum / denom)));
+        } else {
+            out.push((slice[slice.len() / 2].0, None));
+        }
+    }
+    Cow::Owned(out)
+}
 
 /// Theme-aware dual-track waveform envelope canvas (`reference` upper, `learner` lower).
 pub fn dual_waveform_canvas(
@@ -9,13 +93,19 @@ pub fn dual_waveform_canvas(
     user_analysis: Option<&AudioAnalysis>,
     ui: &UiCtx,
 ) -> El {
+    let ref_bins: Arc<[f32]> = ref_analysis
+        .map(|a| Arc::from(a.waveform_bins.as_slice()))
+        .unwrap_or_else(|| Arc::from([]));
+    let user_bins: Arc<[f32]> = user_analysis
+        .map(|a| Arc::from(a.waveform_bins.as_slice()))
+        .unwrap_or_else(|| Arc::from([]));
+    dual_waveform_canvas_shared(ref_bins, user_bins, ui)
+}
+
+/// Zero-copy `Arc`-backed variant of [`dual_waveform_canvas`] used by live views to avoid
+/// per-frame `Vec` cloning during 50 ms playback/recording redraws.
+pub fn dual_waveform_canvas_shared(ref_bins: Arc<[f32]>, user_bins: Arc<[f32]>, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let ref_bins = ref_analysis
-        .map(|a| a.waveform_bins.clone())
-        .unwrap_or_default();
-    let user_bins = user_analysis
-        .map(|a| a.waveform_bins.clone())
-        .unwrap_or_default();
 
     let bg = theme.color_bg_layout;
     let border = theme.color_border_secondary;
@@ -115,23 +205,34 @@ pub fn pitch_contour_canvas(
     guide: Option<&IntonationGuide>,
     ui: &UiCtx,
 ) -> El {
+    let ref_pts: Arc<[(f32, Option<f32>)]> = ref_analysis
+        .map(|a| {
+            Arc::from(decimate_pitch_for_plot(
+                &a.pitch_contour,
+                CANVAS_PITCH_POINT_BUDGET,
+            ))
+        })
+        .unwrap_or_else(|| Arc::from([]));
+    let user_pts: Arc<[(f32, Option<f32>)]> = user_analysis
+        .map(|a| {
+            Arc::from(decimate_pitch_for_plot(
+                &a.pitch_contour,
+                CANVAS_PITCH_POINT_BUDGET,
+            ))
+        })
+        .unwrap_or_else(|| Arc::from([]));
+    pitch_contour_canvas_shared(ref_pts, user_pts, guide, ui)
+}
+
+/// Zero-copy `Arc`-backed variant of [`pitch_contour_canvas`] that shares pre-decimated plot
+/// tuples across UI rebuilds and further adapts drawn vertex density to the canvas pixel width.
+pub fn pitch_contour_canvas_shared(
+    ref_pts: Arc<[(f32, Option<f32>)]>,
+    user_pts: Arc<[(f32, Option<f32>)]>,
+    guide: Option<&IntonationGuide>,
+    ui: &UiCtx,
+) -> El {
     let theme = ui.theme();
-    let ref_pts: Vec<(f32, Option<f32>)> = ref_analysis
-        .map(|a| {
-            a.pitch_contour
-                .iter()
-                .map(|p| (p.time_ratio, p.semitone_rel))
-                .collect()
-        })
-        .unwrap_or_default();
-    let user_pts: Vec<(f32, Option<f32>)> = user_analysis
-        .map(|a| {
-            a.pitch_contour
-                .iter()
-                .map(|p| (p.time_ratio, p.semitone_rel))
-                .collect()
-        })
-        .unwrap_or_default();
     let guide_cloned = guide.cloned();
 
     let bg = theme.color_bg_layout;
@@ -292,11 +393,14 @@ pub fn pitch_contour_canvas(
             shape
         };
 
+        let px_budget = ((plot_w * 1.5).round() as usize).clamp(64, CANVAS_PITCH_POINT_BUDGET);
         if !ref_pts.is_empty() {
-            s = draw_contour(s, &ref_pts, ref_col, 2.4);
+            let ref_draw = decimate_plot_tuples(&ref_pts, px_budget);
+            s = draw_contour(s, ref_draw.as_ref(), ref_col, 2.4);
         }
         if !user_pts.is_empty() {
-            s = draw_contour(s, &user_pts, user_col, 2.8);
+            let user_draw = decimate_plot_tuples(&user_pts, px_budget);
+            s = draw_contour(s, user_draw.as_ref(), user_col, 2.8);
         }
 
         s
