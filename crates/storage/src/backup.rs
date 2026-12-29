@@ -1,8 +1,9 @@
 //! Portable audio path encoding, sanitized user export, safe backup merge with pre-import
 //! snapshot, and streaming ZIP backup/restore including personal audio files.
 
-use std::io::Read as _;
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use english_core::{
     Card, DialogueTurn, ListeningCardFront, Material, ShadowingAttempt, SpeakingSession,
@@ -26,6 +27,7 @@ pub(crate) fn is_safe_relative_audio_key(raw: &str) -> bool {
         && rest != "."
         && rest != ".."
         && !rest.starts_with(".import-")
+        && !rest.starts_with(".zip-import-")
         && !rest.contains('\0')
 }
 
@@ -69,7 +71,12 @@ pub fn to_stored_user_audio_path(user_dir: &Path, raw: &str) -> String {
         && let Some(fname) = rel.file_name()
     {
         let name = fname.to_string_lossy().replace('\\', "/");
-        if !name.is_empty() && name != "." && name != ".." && !name.starts_with(".import-") {
+        if !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.starts_with(".import-")
+            && !name.starts_with(".zip-import-")
+        {
             return format!("audio/{name}");
         }
     }
@@ -393,67 +400,7 @@ impl Storage {
         exported_at_ms: i64,
     ) -> crate::Result<ZipExportReport> {
         let export = self.export_user_data(exported_at_ms)?;
-        let audio_dir = self.user_dir.join("audio");
-        let parent = zip_out.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        let file_name = zip_out
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "backup.zip".to_owned());
-        let tmp_zip = parent.join(format!(".{file_name}.tmp-{}", Uuid::new_v4()));
-        let mut tmp_guard = TempFileGuard::new(tmp_zip.clone());
-
-        let opts =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        let file = std::fs::File::create(&tmp_zip)?;
-        let mut zw = zip::ZipWriter::new(file);
-        zw.start_file("backup.json", opts)
-            .map_err(zip_to_storage_err)?;
-        serde_json::to_writer(&mut zw, &export)?;
-
-        let mut audio_files = 0usize;
-        let mut audio_bytes = 0u64;
-        if audio_dir.is_dir() {
-            let mut entries: Vec<std::fs::DirEntry> =
-                std::fs::read_dir(&audio_dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                // DirEntry::file_type does NOT follow symlinks; reject symlinks and non-regular files.
-                let ft = entry.file_type()?;
-                if !ft.is_file() {
-                    continue;
-                }
-                let fname = entry.file_name().to_string_lossy().into_owned();
-                if fname.is_empty() || fname.contains('/') || fname.contains('\\') {
-                    continue;
-                }
-                let entry_name = format!("audio/{fname}");
-                zw.start_file(entry_name, opts)
-                    .map_err(zip_to_storage_err)?;
-                let mut f = std::fs::File::open(entry.path())?;
-                let copied = std::io::copy(&mut f, &mut zw)?;
-                audio_files += 1;
-                audio_bytes = audio_bytes.saturating_add(copied);
-            }
-        }
-
-        let mut out_file = zw.finish().map_err(zip_to_storage_err)?;
-        std::io::Write::flush(&mut out_file)?;
-        drop(out_file);
-        let zip_bytes = std::fs::metadata(&tmp_zip)?.len();
-        if zip_bytes == 0 {
-            return Err(StorageError::InvalidBackup(
-                "导出的 ZIP 文件为空".to_owned(),
-            ));
-        }
-
-        crate::atomic_replace_file(&tmp_zip, zip_out)?;
-        tmp_guard.active = false;
-        Ok(ZipExportReport {
-            zip_bytes,
-            audio_files,
-            audio_bytes,
-        })
+        write_user_data_zip_from_export(&export, &self.user_dir, zip_out, None, |_| {})
     }
 
     pub fn import_backup_zip(&self, zip_path: &Path) -> crate::Result<ZipImportReport> {
@@ -465,140 +412,57 @@ impl Storage {
         zip_path: &Path,
         limits: &ZipBackupLimits,
     ) -> crate::Result<ZipImportReport> {
-        let zfile = std::fs::File::open(zip_path)?;
-        let mut archive = zip::ZipArchive::new(zfile).map_err(zip_to_storage_err)?;
+        let prepared = prepare_backup_zip_import(zip_path, &self.user_dir, limits, None, |_| {})?;
+        self.commit_prepared_zip_import(prepared)
+    }
 
-        let mut json_idx: Option<usize> = None;
-        let mut audio_indices: Vec<(usize, String, u64)> = Vec::new();
-        let mut total_audio_bytes: u64 = 0;
-
-        for i in 0..archive.len() {
-            let entry = archive.by_index(i).map_err(zip_to_storage_err)?;
-            // Reject symlink entries (S_IFLNK = 0o120000 in S_IFMT 0o170000).
-            if entry.is_symlink() {
-                return Err(StorageError::InvalidBackup(
-                    "ZIP 备份包含符号链接条目，已拒绝".to_owned(),
-                ));
-            }
-            if entry.is_dir() {
-                continue;
-            }
-            let raw_name = entry.name().map_err(zip_to_storage_err)?;
-            if entry.enclosed_name().is_none()
-                || raw_name.contains('\\')
-                || raw_name.contains(':')
-                || raw_name.starts_with('/')
-            {
-                return Err(StorageError::InvalidBackup(format!(
-                    "ZIP 包含不安全或绝对路径条目：{raw_name}"
-                )));
-            }
-
-            if raw_name == "backup.json" {
-                if json_idx.is_some() {
-                    return Err(StorageError::InvalidBackup(
-                        "ZIP 中包含重复的 backup.json".to_owned(),
-                    ));
-                }
-                if entry.size() > limits.max_json_bytes {
-                    return Err(StorageError::InvalidBackup(
-                        "ZIP 中 backup.json 超过大小上限".to_owned(),
-                    ));
-                }
-                json_idx = Some(i);
-            } else if let Some(file_part) = raw_name.strip_prefix("audio/") {
-                if file_part.is_empty()
-                    || file_part.contains('/')
-                    || file_part == "."
-                    || file_part == ".."
-                    || file_part.starts_with(".import-")
-                {
-                    return Err(StorageError::InvalidBackup(format!(
-                        "ZIP 音频条目路径不合法：{raw_name}"
-                    )));
-                }
-                let sz = entry.size();
-                if sz > limits.max_single_audio_bytes {
-                    return Err(StorageError::InvalidBackup(format!(
-                        "ZIP 音频条目 {file_part} 超过单文件大小上限"
-                    )));
-                }
-                total_audio_bytes = total_audio_bytes.saturating_add(sz);
-                if total_audio_bytes > limits.max_total_audio_bytes {
-                    return Err(StorageError::InvalidBackup(
-                        "ZIP 音频总解压字节超过预算上限".to_owned(),
-                    ));
-                }
-                audio_indices.push((i, file_part.to_owned(), sz));
-            } else {
-                return Err(StorageError::InvalidBackup(format!(
-                    "ZIP 包含非预期的文件条目：{raw_name}"
-                )));
-            }
-        }
-
-        let Some(j_idx) = json_idx else {
-            return Err(StorageError::InvalidBackup(
-                "ZIP 备份中缺少 backup.json".to_owned(),
-            ));
-        };
-
-        let json_text = {
-            let entry = archive.by_index(j_idx).map_err(zip_to_storage_err)?;
-            let mut limited = entry.take(limits.max_json_bytes.saturating_add(1));
-            let mut s = String::new();
-            limited.read_to_string(&mut s)?;
-            if s.len() as u64 > limits.max_json_bytes {
-                return Err(StorageError::InvalidBackup(
-                    "backup.json 实际字节超过上限".to_owned(),
-                ));
-            }
-            s
-        };
-        let export: DatabaseExport = serde_json::from_str(&json_text)?;
-        validate_export_version(&export)?;
-
-        // One pre-import DB snapshot BEFORE any database write. If it fails, nothing is modified.
+    /// Phase 2 (short-lock commit) of two-phase ZIP backup restore:
+    /// 1. Creates `<db>.pre-import.bak` via `VACUUM INTO` before any mutation.
+    /// 2. Promotes newly staged audio files into `<user_dir>/audio/` (never overwriting any
+    ///    existing file or symlink).
+    /// 3. Merges database rows in a single SQLite transaction.
+    ///
+    /// On ANY error during promotion or SQLite commit, every newly promoted audio file from this
+    /// import is removed automatically so failed restores never leave orphan audio files behind,
+    /// while pre-existing local audio files remain untouched.
+    pub fn commit_prepared_zip_import(
+        &self,
+        mut prepared: PreparedZipImport,
+    ) -> crate::Result<ZipImportReport> {
+        validate_export_version(&prepared.export)?;
+        // One pre-import DB snapshot BEFORE any audio promotion or database write.
         self.create_pre_import_backup()?;
 
         let audio_dir = self.user_dir.join("audio");
-        std::fs::create_dir_all(&audio_dir)?;
-        let mut extracted_new = 0usize;
-        let mut skipped_existing = 0usize;
+        if !prepared.staged_files.is_empty() {
+            std::fs::create_dir_all(&audio_dir)?;
+        }
 
-        for (idx, fname, declared_size) in audio_indices {
+        let mut rollback = PromotedFilesRollbackGuard::default();
+        let mut extracted_new = 0usize;
+        let mut skipped_existing = prepared.skipped_existing;
+
+        for (fname, staged_path) in prepared.staged_files.drain(..) {
             let target = audio_dir.join(&fname);
-            // Never overwrite an existing file OR symlink on the local machine.
+            // Re-check right before rename so a file created concurrently is never overwritten.
             if std::fs::symlink_metadata(&target).is_ok() {
                 skipped_existing += 1;
+                let _ = std::fs::remove_file(&staged_path);
                 continue;
             }
-            let tmp = audio_dir.join(format!(".import-{}.tmp", Uuid::new_v4()));
-            let mut guard = TempFileGuard::new(tmp.clone());
-            let copy_res = (|| -> crate::Result<u64> {
-                let entry = archive.by_index(idx).map_err(zip_to_storage_err)?;
-                let mut limited = entry.take(declared_size.saturating_add(1));
-                let mut out = std::fs::File::create(&tmp)?;
-                let copied = std::io::copy(&mut limited, &mut out)?;
-                std::io::Write::flush(&mut out)?;
-                drop(out);
-                Ok(copied)
-            })();
-            let copied = copy_res?;
-            if copied != declared_size || copied > limits.max_single_audio_bytes {
-                return Err(StorageError::InvalidBackup(format!(
-                    "ZIP 音频 {fname} 解压字节不符（声明 {declared_size}，实际 {copied}）"
-                )));
-            }
-            std::fs::rename(&tmp, &target)?;
-            guard.active = false;
+            std::fs::rename(&staged_path, &target)?;
+            rollback.track(target);
             extracted_new += 1;
         }
 
         let mut report = ImportBackupReport::default();
         let tx = self.conn.unchecked_transaction()?;
-        import_rows_in_tx(&tx, &self.user_dir, &export, &mut report)?;
+        import_rows_in_tx(&tx, &self.user_dir, &prepared.export, &mut report)?;
         tx.commit()?;
+
+        // DB commit succeeded: keep newly promoted audio files and remove the empty staging dir.
+        rollback.commit();
+        prepared.cleanup_now();
 
         Ok(ZipImportReport {
             records: report,
@@ -606,6 +470,573 @@ impl Storage {
             skipped_existing_audio_files: skipped_existing,
         })
     }
+}
+
+/// Progress snapshot reported during lock-free ZIP export or ZIP import staging.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZipTransferProgress {
+    pub files_done: usize,
+    pub files_total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
+/// Result of Phase 1 (lock-free) ZIP backup preparation: validated JSON payload plus newly
+/// extracted audio files staged inside `<user_dir>/audio/.zip-import-<uuid>/`.
+///
+/// Dropping without committing (or on any Phase 2 failure) automatically removes the staging
+/// directory so no orphan audio files leak.
+pub struct PreparedZipImport {
+    pub export: DatabaseExport,
+    staging_dir: Option<PathBuf>,
+    staged_files: Vec<(String, PathBuf)>,
+    skipped_existing: usize,
+}
+
+impl PreparedZipImport {
+    pub fn staged_audio_count(&self) -> usize {
+        self.staged_files.len()
+    }
+
+    pub fn skipped_existing_count(&self) -> usize {
+        self.skipped_existing
+    }
+
+    pub fn staging_dir(&self) -> Option<&Path> {
+        self.staging_dir.as_deref()
+    }
+
+    fn cleanup_now(&mut self) {
+        if let Some(dir) = self.staging_dir.take() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+impl Drop for PreparedZipImport {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
+}
+
+#[derive(Default)]
+struct PromotedFilesRollbackGuard {
+    promoted: Vec<PathBuf>,
+    committed: bool,
+}
+
+impl PromotedFilesRollbackGuard {
+    fn track(&mut self, path: PathBuf) {
+        self.promoted.push(path);
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+        self.promoted.clear();
+    }
+}
+
+impl Drop for PromotedFilesRollbackGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            for path in &self.promoted {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// Streaming reader enforcing a strict byte limit and incremental UTF-8 validity without
+/// buffering the whole stream in memory.
+struct BoundedUtf8Reader<R> {
+    inner: R,
+    bytes_read: u64,
+    max_bytes: u64,
+    exceeded: bool,
+    invalid_utf8: bool,
+    pending: [u8; 4],
+    pending_len: usize,
+}
+
+impl<R: Read> BoundedUtf8Reader<R> {
+    fn new(inner: R, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            bytes_read: 0,
+            max_bytes,
+            exceeded: false,
+            invalid_utf8: false,
+            pending: [0u8; 4],
+            pending_len: 0,
+        }
+    }
+
+    fn validate_chunk(&mut self, chunk: &[u8]) -> io::Result<()> {
+        let mut pos = 0usize;
+        if self.pending_len > 0 {
+            let mut scratch = self.pending;
+            let mut scratch_len = self.pending_len;
+            while pos < chunk.len() && scratch_len < 4 {
+                scratch[scratch_len] = chunk[pos];
+                scratch_len += 1;
+                pos += 1;
+                match std::str::from_utf8(&scratch[..scratch_len]) {
+                    Ok(_) => {
+                        self.pending_len = 0;
+                        break;
+                    }
+                    Err(e) if e.error_len().is_some() => {
+                        self.invalid_utf8 = true;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid UTF-8 sequence",
+                        ));
+                    }
+                    Err(_) => {
+                        // Still incomplete; keep pulling bytes from chunk.
+                        self.pending[..scratch_len].copy_from_slice(&scratch[..scratch_len]);
+                        self.pending_len = scratch_len;
+                    }
+                }
+            }
+            if self.pending_len > 0 {
+                return Ok(());
+            }
+        }
+
+        match std::str::from_utf8(&chunk[pos..]) {
+            Ok(_) => Ok(()),
+            Err(e) if e.error_len().is_some() => {
+                self.invalid_utf8 = true;
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid UTF-8 sequence",
+                ))
+            }
+            Err(e) => {
+                let tail = &chunk[pos + e.valid_up_to()..];
+                self.pending[..tail.len()].copy_from_slice(tail);
+                self.pending_len = tail.len();
+                Ok(())
+            }
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedUtf8Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.exceeded {
+            return Err(io::Error::other("backup size limit exceeded"));
+        }
+        if self.invalid_utf8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid UTF-8 sequence",
+            ));
+        }
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            if self.pending_len > 0 {
+                self.invalid_utf8 = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated UTF-8 sequence at EOF",
+                ));
+            }
+            return Ok(0);
+        }
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        if self.bytes_read > self.max_bytes {
+            self.exceeded = true;
+            return Err(io::Error::other("backup size limit exceeded"));
+        }
+        self.validate_chunk(&buf[..n])?;
+        Ok(n)
+    }
+}
+
+/// Lock-free streaming JSON backup parser: enforces `max_bytes` and valid UTF-8 incrementally
+/// while deserializing directly into `DatabaseExport` (avoiding a full-file `Vec<u8>` buffer),
+/// and validates `schema_version` before the caller ever acquires `storage.lock()`.
+pub fn parse_backup_json_from_reader<R: Read>(
+    reader: R,
+    max_bytes: u64,
+) -> crate::Result<DatabaseExport> {
+    let mut bounded = BoundedUtf8Reader::new(reader, max_bytes);
+    let parsed: std::result::Result<DatabaseExport, serde_json::Error> = {
+        let buf_reader = BufReader::with_capacity(64 * 1024, &mut bounded);
+        serde_json::from_reader(buf_reader)
+    };
+    if bounded.exceeded {
+        return Err(StorageError::InvalidBackup(format!(
+            "JSON 备份文件超过大小上限（{max_bytes} 字节），已拒绝导入"
+        )));
+    }
+    if bounded.invalid_utf8 {
+        return Err(StorageError::InvalidBackup(
+            "JSON 备份不是有效 UTF-8".to_owned(),
+        ));
+    }
+    let export = parsed?;
+    validate_export_version(&export)?;
+    Ok(export)
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn copy_with_cancel<R: Read, W: Write, F: FnMut(u64)>(
+    reader: &mut R,
+    writer: &mut W,
+    cancel: Option<&AtomicBool>,
+    mut on_chunk: F,
+) -> crate::Result<u64> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        if is_cancelled(cancel) {
+            return Err(StorageError::Cancelled);
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if is_cancelled(cancel) {
+            return Err(StorageError::Cancelled);
+        }
+        writer.write_all(&buf[..n])?;
+        total = total.saturating_add(n as u64);
+        on_chunk(n as u64);
+    }
+    Ok(total)
+}
+
+/// Uses `Stored` (zero re-compression overhead) for already-compressed audio formats and
+/// `Deflated` for uncompressed PCM formats such as `.wav`.
+fn compression_method_for_audio(file_name: &str) -> zip::CompressionMethod {
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("mp3" | "m4a" | "aac" | "ogg" | "opus" | "flac" | "webm" | "mp4") => {
+            zip::CompressionMethod::Stored
+        }
+        _ => zip::CompressionMethod::Deflated,
+    }
+}
+
+/// Phase 2 (lock-free) ZIP backup writer: packages a previously snapshotted `DatabaseExport` and
+/// personal audio files from `<user_dir>/audio` into a sibling temp ZIP and atomically replaces
+/// `zip_out`. Checks `cancel` across every 64 KiB chunk and reports progress via `on_progress`.
+pub fn write_user_data_zip_from_export<F>(
+    export: &DatabaseExport,
+    user_dir: &Path,
+    zip_out: &Path,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> crate::Result<ZipExportReport>
+where
+    F: FnMut(ZipTransferProgress),
+{
+    if is_cancelled(cancel) {
+        return Err(StorageError::Cancelled);
+    }
+    let audio_dir = user_dir.join("audio");
+    let parent = zip_out.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let file_name = zip_out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "backup.zip".to_owned());
+    let tmp_zip = parent.join(format!(".{file_name}.tmp-{}", Uuid::new_v4()));
+    let mut tmp_guard = TempFileGuard::new(tmp_zip.clone());
+
+    let mut audio_entries: Vec<(String, PathBuf, u64)> = Vec::new();
+    let mut bytes_total = 0u64;
+    if audio_dir.is_dir() {
+        let mut entries: Vec<std::fs::DirEntry> =
+            std::fs::read_dir(&audio_dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            // DirEntry::file_type does NOT follow symlinks; reject symlinks and non-regular files.
+            let ft = entry.file_type()?;
+            if !ft.is_file() {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.is_empty()
+                || fname.contains('/')
+                || fname.contains('\\')
+                || fname.starts_with(".import-")
+                || fname.starts_with(".zip-import-")
+            {
+                continue;
+            }
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            bytes_total = bytes_total.saturating_add(len);
+            audio_entries.push((fname, entry.path(), len));
+        }
+    }
+    let files_total = audio_entries.len();
+
+    let deflated_opts =
+        SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let file = std::fs::File::create(&tmp_zip)?;
+    let mut zw = zip::ZipWriter::new(file);
+    zw.start_file("backup.json", deflated_opts)
+        .map_err(zip_to_storage_err)?;
+    serde_json::to_writer(&mut zw, export)?;
+
+    let mut audio_files = 0usize;
+    let mut audio_bytes = 0u64;
+    on_progress(ZipTransferProgress {
+        files_done: 0,
+        files_total,
+        bytes_done: 0,
+        bytes_total,
+    });
+
+    for (fname, path, _declared_len) in audio_entries {
+        if is_cancelled(cancel) {
+            return Err(StorageError::Cancelled);
+        }
+        let entry_name = format!("audio/{fname}");
+        let entry_opts =
+            SimpleFileOptions::default().compression_method(compression_method_for_audio(&fname));
+        zw.start_file(entry_name, entry_opts)
+            .map_err(zip_to_storage_err)?;
+        let mut f = std::fs::File::open(&path)?;
+        let copied = copy_with_cancel(&mut f, &mut zw, cancel, |chunk_bytes| {
+            audio_bytes = audio_bytes.saturating_add(chunk_bytes);
+            on_progress(ZipTransferProgress {
+                files_done: audio_files,
+                files_total,
+                bytes_done: audio_bytes,
+                bytes_total,
+            });
+        })?;
+        let _ = copied;
+        audio_files += 1;
+        on_progress(ZipTransferProgress {
+            files_done: audio_files,
+            files_total,
+            bytes_done: audio_bytes,
+            bytes_total,
+        });
+    }
+
+    if is_cancelled(cancel) {
+        return Err(StorageError::Cancelled);
+    }
+    let mut out_file = zw.finish().map_err(zip_to_storage_err)?;
+    Write::flush(&mut out_file)?;
+    drop(out_file);
+    let zip_bytes = std::fs::metadata(&tmp_zip)?.len();
+    if zip_bytes == 0 {
+        return Err(StorageError::InvalidBackup(
+            "导出的 ZIP 文件为空".to_owned(),
+        ));
+    }
+
+    if let Err(err) = crate::atomic_replace_file(&tmp_zip, zip_out) {
+        if !zip_out.is_file() {
+            tmp_guard.active = false;
+        }
+        return Err(err);
+    }
+    tmp_guard.active = false;
+    Ok(ZipExportReport {
+        zip_bytes,
+        audio_files,
+        audio_bytes,
+    })
+}
+
+/// Phase 1 (lock-free) ZIP backup preparation: validates every entry (symlinks, ZipSlip, size
+/// limits, unexpected files), streams & parses `backup.json`, and extracts only non-existing
+/// audio files into `<user_dir>/audio/.zip-import-<uuid>/`.
+///
+/// Never acquires `storage.lock()` and never modifies `<user_dir>/audio/<file>` directly; any
+/// failure or cancellation cleans up the entire staging directory automatically.
+pub fn prepare_backup_zip_import<F>(
+    zip_path: &Path,
+    user_dir: &Path,
+    limits: &ZipBackupLimits,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> crate::Result<PreparedZipImport>
+where
+    F: FnMut(ZipTransferProgress),
+{
+    if is_cancelled(cancel) {
+        return Err(StorageError::Cancelled);
+    }
+    let zfile = std::fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(zfile).map_err(zip_to_storage_err)?;
+
+    let mut json_idx: Option<usize> = None;
+    let mut audio_indices: Vec<(usize, String, u64)> = Vec::new();
+    let mut total_audio_bytes: u64 = 0;
+
+    for i in 0..archive.len() {
+        if is_cancelled(cancel) {
+            return Err(StorageError::Cancelled);
+        }
+        let entry = archive.by_index(i).map_err(zip_to_storage_err)?;
+        // Reject symlink entries (S_IFLNK = 0o120000 in S_IFMT 0o170000).
+        if entry.is_symlink() {
+            return Err(StorageError::InvalidBackup(
+                "ZIP 备份包含符号链接条目，已拒绝".to_owned(),
+            ));
+        }
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name().map_err(zip_to_storage_err)?;
+        if entry.enclosed_name().is_none()
+            || raw_name.contains('\\')
+            || raw_name.contains(':')
+            || raw_name.starts_with('/')
+        {
+            return Err(StorageError::InvalidBackup(format!(
+                "ZIP 包含不安全或绝对路径条目：{raw_name}"
+            )));
+        }
+
+        if raw_name == "backup.json" {
+            if json_idx.is_some() {
+                return Err(StorageError::InvalidBackup(
+                    "ZIP 中包含重复的 backup.json".to_owned(),
+                ));
+            }
+            if entry.size() > limits.max_json_bytes {
+                return Err(StorageError::InvalidBackup(
+                    "ZIP 中 backup.json 超过大小上限".to_owned(),
+                ));
+            }
+            json_idx = Some(i);
+        } else if let Some(file_part) = raw_name.strip_prefix("audio/") {
+            if file_part.is_empty()
+                || file_part.contains('/')
+                || file_part == "."
+                || file_part == ".."
+                || file_part.starts_with(".import-")
+                || file_part.starts_with(".zip-import-")
+            {
+                return Err(StorageError::InvalidBackup(format!(
+                    "ZIP 音频条目路径不合法：{raw_name}"
+                )));
+            }
+            let sz = entry.size();
+            if sz > limits.max_single_audio_bytes {
+                return Err(StorageError::InvalidBackup(format!(
+                    "ZIP 音频条目 {file_part} 超过单文件大小上限"
+                )));
+            }
+            total_audio_bytes = total_audio_bytes.saturating_add(sz);
+            if total_audio_bytes > limits.max_total_audio_bytes {
+                return Err(StorageError::InvalidBackup(
+                    "ZIP 音频总解压字节超过预算上限".to_owned(),
+                ));
+            }
+            audio_indices.push((i, file_part.to_owned(), sz));
+        } else {
+            return Err(StorageError::InvalidBackup(format!(
+                "ZIP 包含非预期的文件条目：{raw_name}"
+            )));
+        }
+    }
+
+    let Some(j_idx) = json_idx else {
+        return Err(StorageError::InvalidBackup(
+            "ZIP 备份中缺少 backup.json".to_owned(),
+        ));
+    };
+
+    if is_cancelled(cancel) {
+        return Err(StorageError::Cancelled);
+    }
+    let export = {
+        let entry = archive.by_index(j_idx).map_err(zip_to_storage_err)?;
+        parse_backup_json_from_reader(entry, limits.max_json_bytes)?
+    };
+
+    let audio_dir = user_dir.join("audio");
+    let mut to_extract: Vec<(usize, String, u64)> = Vec::new();
+    let mut skipped_existing = 0usize;
+    let mut extract_bytes_total = 0u64;
+    for (idx, fname, declared_size) in audio_indices {
+        let target = audio_dir.join(&fname);
+        // Never overwrite an existing file OR symlink on the local machine.
+        if std::fs::symlink_metadata(&target).is_ok() {
+            skipped_existing += 1;
+            continue;
+        }
+        extract_bytes_total = extract_bytes_total.saturating_add(declared_size);
+        to_extract.push((idx, fname, declared_size));
+    }
+
+    let files_total = to_extract.len();
+    let mut prepared = PreparedZipImport {
+        export,
+        staging_dir: None,
+        staged_files: Vec::with_capacity(files_total),
+        skipped_existing,
+    };
+
+    on_progress(ZipTransferProgress {
+        files_done: 0,
+        files_total,
+        bytes_done: 0,
+        bytes_total: extract_bytes_total,
+    });
+
+    if !to_extract.is_empty() {
+        std::fs::create_dir_all(&audio_dir)?;
+        let staging_dir = audio_dir.join(format!(".zip-import-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&staging_dir)?;
+        prepared.staging_dir = Some(staging_dir.clone());
+
+        let mut bytes_done = 0u64;
+        for (files_done, (idx, fname, declared_size)) in to_extract.into_iter().enumerate() {
+            if is_cancelled(cancel) {
+                return Err(StorageError::Cancelled);
+            }
+            let staged_path = staging_dir.join(&fname);
+            let copied = {
+                let entry = archive.by_index(idx).map_err(zip_to_storage_err)?;
+                let mut limited = entry.take(declared_size.saturating_add(1));
+                let mut out = std::fs::File::create(&staged_path)?;
+                let copied = copy_with_cancel(&mut limited, &mut out, cancel, |chunk_bytes| {
+                    bytes_done = bytes_done.saturating_add(chunk_bytes);
+                    on_progress(ZipTransferProgress {
+                        files_done,
+                        files_total,
+                        bytes_done,
+                        bytes_total: extract_bytes_total,
+                    });
+                })?;
+                Write::flush(&mut out)?;
+                copied
+            };
+            if copied != declared_size || copied > limits.max_single_audio_bytes {
+                return Err(StorageError::InvalidBackup(format!(
+                    "ZIP 音频 {fname} 解压字节不符（声明 {declared_size}，实际 {copied}）"
+                )));
+            }
+            prepared.staged_files.push((fname, staged_path));
+            on_progress(ZipTransferProgress {
+                files_done: files_done + 1,
+                files_total,
+                bytes_done,
+                bytes_total: extract_bytes_total,
+            });
+        }
+    }
+
+    Ok(prepared)
 }
 
 fn pre_import_bak_path(db_path: &Path) -> PathBuf {
