@@ -27,47 +27,46 @@ async fn spawn_one_shot_server(status: &str, body: &str) -> String {
     let body_bytes = body.as_bytes().to_vec();
 
     tokio::spawn(async move {
-        let Ok((mut socket, _)) = listener.accept().await else {
-            return;
-        };
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let mut header_end = None;
-        let mut content_len = 0usize;
-        loop {
-            let n = match socket.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            buf.extend_from_slice(&chunk[..n]);
-            if header_end.is_none()
-                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-            {
-                header_end = Some(pos + 4);
-                let headers = String::from_utf8_lossy(&buf[..pos]);
-                for line in headers.lines() {
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.trim().eq_ignore_ascii_case("content-length")
-                    {
-                        content_len = v.trim().parse().unwrap_or(0);
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = match socket.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
                     }
                 }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
             }
-            if let Some(end) = header_end
-                && buf.len() >= end + content_len
-            {
-                break;
-            }
-        }
 
-        let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body_bytes.len()
-        );
-        if socket.write_all(head.as_bytes()).await.is_ok() {
-            let _ = socket.write_all(&body_bytes).await;
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_bytes.len()
+            );
+            if socket.write_all(head.as_bytes()).await.is_ok() {
+                let _ = socket.write_all(&body_bytes).await;
+            }
+            let _ = socket.shutdown().await;
         }
-        let _ = socket.shutdown().await;
     });
 
     format!("http://{addr}")

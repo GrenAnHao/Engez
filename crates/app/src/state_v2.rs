@@ -40,8 +40,11 @@ pub struct WordLookupState {
 }
 
 /// Converts low-level OpenAI TTS errors (which may embed raw JSON bodies with request IDs) into a
-/// concise actionable Chinese reason plus a cooldown duration so repeated clicks don't spam broken
-/// endpoints. Never includes raw JSON braces.
+/// concise actionable Chinese reason plus a cooldown duration. Only unrecoverable endpoint/auth
+/// errors (404 / 401 / 403) enter the long 10-minute cooldown; transient failures (429, timeout,
+/// 5xx, network) were already retried automatically inside `AiClient` and return a 0 cooldown so
+/// the next click can try again instead of falling back to local speech for a minute. Never
+/// includes raw JSON braces.
 pub fn friendly_tts_fallback_reason(err_text: &str) -> (String, i64) {
     let lower = err_text.to_ascii_lowercase();
     if lower.contains("404") || lower.contains("not_found_error") {
@@ -61,16 +64,13 @@ pub fn friendly_tts_fallback_reason(err_text: &str) -> (String, i64) {
     } else if lower.contains("429") || lower.contains("rate_limit") {
         (
             "在线语音请求过于频繁（限流），已自动回退本地语音".to_owned(),
-            60_000,
+            0,
         )
     } else if lower.contains("timeout") || lower.contains("timed out") || err_text.contains("超时")
     {
-        ("在线语音请求超时，已自动回退本地语音".to_owned(), 60_000)
+        ("在线语音请求超时，已自动回退本地语音".to_owned(), 0)
     } else if err_text.contains('{') {
-        (
-            "在线语音服务返回异常响应，已自动回退本地语音".to_owned(),
-            60_000,
-        )
+        ("在线语音服务返回异常响应，已自动回退本地语音".to_owned(), 0)
     } else {
         let cleaned = err_text
             .split("({")
@@ -82,11 +82,11 @@ pub fn friendly_tts_fallback_reason(err_text: &str) -> (String, i64) {
             .trim();
         let short: String = cleaned.chars().take(48).collect();
         if short.is_empty() {
-            ("在线语音暂不可用，已自动回退本地语音".to_owned(), 60_000)
+            ("在线语音暂不可用，已自动回退本地语音".to_owned(), 0)
         } else {
             (
                 format!("在线语音暂不可用（{short}），已自动回退本地语音"),
-                60_000,
+                0,
             )
         }
     }

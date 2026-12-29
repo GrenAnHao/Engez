@@ -134,7 +134,7 @@ impl AppState {
                         url: opts_clean.bin_url.clone(),
                         dest_path: bin_dl_tmp.clone(),
                         max_bytes: opts_clean.limits.max_archive_bytes,
-                        timeout_secs: 900,
+                        stall_timeout_secs: None,
                         cancel_flag: Some(Arc::clone(&cancel_flag)),
                     },
                     move |downloaded, total| {
@@ -212,7 +212,7 @@ impl AppState {
                         url: opts_clean.model_url.clone(),
                         dest_path: model_dl_tmp.clone(),
                         max_bytes: opts_clean.limits.max_model_bytes,
-                        timeout_secs: 1_800,
+                        stall_timeout_secs: None,
                         cancel_flag: Some(Arc::clone(&cancel_flag)),
                     },
                     move |downloaded, total| {
