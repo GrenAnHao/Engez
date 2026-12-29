@@ -11,7 +11,7 @@ Status: implemented
 
 ## Decision
 
-1. **排序元组改为 `(far_band, goal_rank, in_progress_rank, level_dist, u.ord)`**（仅作用于未 `Completed` 候选，原 `.or_else` 全部完成时的回退链保持不变）：
+1. **排序元组改为 `(far_band, goal_rank, in_progress_rank, level_dist, u.ord)`**（仅作用于未 `Completed` 候选，原 `.or_else` 全部完成时的回退链保持不变；当前实现里该排序主体位于 `session.rs` 的 `select_next_recommended_unit_by(units, stage_of: impl Fn(&str) -> UnitStage, profile)`，原 `select_next_recommended_unit(units, progress, profile)` 签名不变并委托 `stage_of` 线性查找闭包，App `AppState::recommended_unit()` 则传 `self.unit_progress.get(id)` 的 `HashMap` O(1) 闭包避免每帧深拷贝 `unit_progress` Vec）：
    - `far_band = i32::from(level_dist > 1)` 是最外层分带：`0` 表示距离画像 CEFR ≤ 1 级（容差带内），`1` 表示距离超过 1 级（容差带外）。所有容差带内单元永远排在带外单元之前——既允许为了目标向上下浮动一级，又杜绝把 A1 学习者直接推进 C1 目标课这类跨级跳跃。
    - 容差带内部顺序：`goal_rank`（`goal_tag` 命中 `profile.goals` 为 `0` 否则为 `1`）最优先，其次 `in_progress_rank`（`InProgress` 为 `0`、`NotStarted` 为 `1`，方便继续未完成的同目标课），再其次 `level_dist`（同目标同进度时优先贴合本级），最后用稳定的 `u.ord` 打破平局保证确定性。
 2. **手工撰写补齐缺失的 11 个组合单元（总数 15 → 26，覆盖全部 25 个组合且 A1 travel 保留原有 2 个）**：

@@ -429,9 +429,11 @@ async fn local_whisper_large_stderr_does_not_deadlock_pipes() {
         ..AiConfig::default()
     })
     .unwrap();
-    let text = tokio::time::timeout(Duration::from_secs(6), client.transcribe(&audio))
+    // Outer safety timeout (15s) stays above the inner whisper budget (10s) so a real hang
+    // reports AiError::Timeout instead of an outer Elapsed panic on a loaded CI runner.
+    let text = tokio::time::timeout(Duration::from_secs(15), client.transcribe(&audio))
         .await
-        .expect("verbose stderr must not deadlock stdout/pipe")
+        .expect("verbose stderr must not deadlock stdout/pipe within whisper budget")
         .unwrap();
     assert_eq!(text, "clean words");
 }
