@@ -705,7 +705,7 @@ fn write_test_zip(
     let mut opts =
         SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     if let Some(m) = unix_mode {
-        opts = opts.unix_permissions(m);
+        opts = opts.system(zip::System::Unix).unix_permissions(m);
     }
     let f = std::fs::File::create(path).unwrap();
     let mut zw = zip::ZipWriter::new(f);
