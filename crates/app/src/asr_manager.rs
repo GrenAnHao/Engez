@@ -361,6 +361,10 @@ impl AppState {
                 let installed_model = flatten_bg(inst_model_res)?;
                 let _ = tokio::fs::remove_file(&model_dl_tmp).await;
 
+                if is_cancelled(&cancel_flag) {
+                    return Err((true, "已取消离线转写组件安装。".to_owned()));
+                }
+
                 // 6. Patch ONLY target whisper key(s) in config.toml under shared atomic lock.
                 let _ = tx.send(AppEvent::AsrInstallProgress {
                     percent: 99.0,
@@ -492,6 +496,10 @@ impl AppState {
                     );
                 };
 
+                if is_cancelled(&cancel_flag) {
+                    return (None, None, "已取消 Homebrew whisper-cli 检测。".to_owned());
+                }
+
                 let managed_model_exists = selected_tier_model.is_file();
                 let mut written_model: Option<PathBuf> = None;
                 let mut kept_existing_model = false;
@@ -595,27 +603,40 @@ impl AppState {
 
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let mut applied = false;
                 english_ai::update_config_toml(&config_path, |root| {
                     let mut ai = root
                         .get("ai")
                         .and_then(toml::Value::as_table)
                         .cloned()
                         .unwrap_or_default();
-                    ai.insert(
-                        "whisper_timeout_secs".to_owned(),
-                        toml::Value::Integer(SMALL_TIER_RECOMMENDED_TIMEOUT_SECS as i64),
-                    );
-                    root.insert("ai".to_owned(), toml::Value::Table(ai));
+                    let already_configured = ai
+                        .get("whisper_timeout_secs")
+                        .and_then(toml::Value::as_integer)
+                        .is_some_and(|v| v > 0);
+                    if !already_configured {
+                        ai.insert(
+                            "whisper_timeout_secs".to_owned(),
+                            toml::Value::Integer(SMALL_TIER_RECOMMENDED_TIMEOUT_SECS as i64),
+                        );
+                        root.insert("ai".to_owned(), toml::Value::Table(ai));
+                        applied = true;
+                    }
                     Ok(())
                 })
                 .map_err(|e| format!("写入本地转写超时失败：{e}"))?;
-                Ok(AiConfig::load_with_sources(Some(&config_path)))
+                let (config, sources) = AiConfig::load_with_sources(Some(&config_path));
+                Ok((config, sources, applied))
             })
             .await;
 
             match res {
-                Ok(Ok((config, sources))) => {
-                    let _ = tx.send(AppEvent::AiConfigSaved { config, sources });
+                Ok(Ok((config, sources, applied))) => {
+                    let _ = tx.send(AppEvent::WhisperTimeoutSuggestedApplied {
+                        config,
+                        sources,
+                        applied,
+                    });
                 }
                 Ok(Err(message)) => {
                     let _ = tx.send(AppEvent::Error {

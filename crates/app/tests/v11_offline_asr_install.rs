@@ -1008,3 +1008,213 @@ fn background_whisper_patches_and_manual_settings_save_never_clobber_each_other(
     let raw = std::fs::read_to_string(&state.paths.config_path).unwrap();
     assert!(raw.contains("KeepMic"));
 }
+
+#[test]
+fn timeout_suggestion_preserves_unsaved_drafts_and_never_overwrites_concurrent_file_timeout() {
+    let dir = tempdir().unwrap();
+    let mut state = new_state(dir.path());
+    std::fs::write(&state.paths.config_path, "[ai]\napi_key = \"sk-base\"\n").unwrap();
+    let (cfg0, src0) = AiConfig::load_with_sources(Some(&state.paths.config_path));
+    state.ai_config = cfg0;
+    state.ai_config_sources = src0;
+    state.settings_draft.whisper_paths_baseline = (None, None);
+
+    // 1. User types unsaved custom whisper bin/model AND an env-override API key, then clicks 300s suggestion.
+    let unsaved_bin = dir.path().join("unsaved-whisper-cli");
+    let unsaved_model = dir.path().join("unsaved-custom.bin");
+    state.settings_draft.whisper_cpp_bin_edit =
+        TextEdit::new(unsaved_bin.to_string_lossy().into_owned());
+    state.settings_draft.whisper_cpp_model_edit =
+        TextEdit::new(unsaved_model.to_string_lossy().into_owned());
+    state.settings_draft.whisper_paths_dirty = true;
+    state.settings_draft.api_key_from_env = true;
+    state.settings_draft.api_key_edit = TextEdit::new("sk-unsaved-override");
+    state.settings_draft.api_key_dirty = true;
+
+    state.apply_whisper_timeout_suggestion_300();
+    common::wait_until(
+        &mut state,
+        "timeout 300 applied without clobbering drafts",
+        |s| {
+            s.ai_config.whisper_timeout_secs == 300
+                && s.ai_config_sources.whisper_timeout_secs == ConfigValueSource::File
+        },
+    );
+
+    // Draft dirty flags, unsaved custom paths, and unsaved API key override MUST survive intact.
+    assert!(state.settings_draft.whisper_paths_dirty);
+    assert_eq!(state.settings_draft.whisper_paths_baseline, (None, None));
+    assert_eq!(
+        state.settings_draft.whisper_cpp_bin_edit.text,
+        unsaved_bin.to_string_lossy()
+    );
+    assert_eq!(
+        state.settings_draft.whisper_cpp_model_edit.text,
+        unsaved_model.to_string_lossy()
+    );
+    assert!(state.settings_draft.api_key_dirty);
+    assert_eq!(
+        state.settings_draft.api_key_edit.text,
+        "sk-unsaved-override"
+    );
+    assert_eq!(state.settings_draft.whisper_timeout_secs_edit.text, "300");
+
+    // Subsequent manual save writes all unsaved fields plus preserves timeout=300.
+    state.save_and_test_ai_config(false);
+    state.drain_events();
+    let (saved_cfg, _) = AiConfig::load_with_sources(Some(&state.paths.config_path));
+    assert_eq!(saved_cfg.whisper_timeout_secs, 300);
+    assert_eq!(
+        saved_cfg.whisper_cpp_bin.as_deref(),
+        Some(unsaved_bin.as_path())
+    );
+    assert_eq!(
+        saved_cfg.whisper_cpp_model.as_deref(),
+        Some(unsaved_model.as_path())
+    );
+    assert_eq!(saved_cfg.api_key, "sk-unsaved-override");
+
+    // 2. Concurrent disk write guard: UI still thinks Default(180), but config.toml already has 120.
+    // The in-lock check MUST keep 120 and never overwrite it with 300.
+    let dir2 = tempdir().unwrap();
+    let mut state2 = new_state(dir2.path());
+    state2.ai_config.whisper_timeout_secs = 180;
+    state2.ai_config_sources.whisper_timeout_secs = ConfigValueSource::Default;
+    std::fs::write(
+        &state2.paths.config_path,
+        "[ai]\napi_key = \"sk-race\"\nwhisper_timeout_secs = 120\n",
+    )
+    .unwrap();
+    state2.apply_whisper_timeout_suggestion_300();
+    common::wait_until(&mut state2, "in-lock guard preserved 120", |s| {
+        s.ai_config.whisper_timeout_secs == 120
+            && s.ai_config_sources.whisper_timeout_secs == ConfigValueSource::File
+    });
+    let (disk_cfg, _) = AiConfig::load_with_sources(Some(&state2.paths.config_path));
+    assert_eq!(disk_cfg.whisper_timeout_secs, 120);
+    assert_eq!(state2.settings_draft.whisper_timeout_secs_edit.text, "120");
+}
+
+#[test]
+fn partial_whisper_path_updates_keep_other_unsaved_side_dirty_for_next_save() {
+    let dir = tempdir().unwrap();
+    let mut state = new_state(dir.path());
+    let asr_root = state.paths.assets_dir.join("asr");
+
+    std::fs::write(&state.paths.config_path, "[ai]\napi_key = \"sk-partial\"\n").unwrap();
+    let (cfg0, src0) = AiConfig::load_with_sources(Some(&state.paths.config_path));
+    state.ai_config = cfg0;
+    state.ai_config_sources = src0;
+    state.settings_draft.api_key_edit = TextEdit::new("sk-partial");
+    state.settings_draft.whisper_paths_baseline = (None, None);
+
+    // 1. User edits whisper_cpp_bin_edit (unsaved), then runs model_only install.
+    let unsaved_bin = dir.path().join("my-custom-whisper-cli");
+    state.settings_draft.whisper_cpp_bin_edit =
+        TextEdit::new(unsaved_bin.to_string_lossy().into_owned());
+    state.settings_draft.whisper_paths_dirty = true;
+
+    let tiny_bytes = make_fake_model("PARTIAL-MODEL-ONLY");
+    let server = spawn_mock(vec![("/tiny.bin", MockBody::Static(tiny_bytes.clone()))]);
+    state.download_and_install_offline_asr_with_options(OfflineAsrInstallOptions {
+        bin_url: String::new(),
+        model_url: format!("{}/tiny.bin", server.url),
+        format: AsrBundleFormat::Zip,
+        bin_sha256: None,
+        bin_bytes: None,
+        model_sha256: Some(sha256_hex(&tiny_bytes)),
+        model_bytes: Some(tiny_bytes.len() as u64),
+        model_file_name: WHISPER_TINY_EN_FILENAME.to_owned(),
+        asr_root: asr_root.clone(),
+        limits: AsrBundleLimits::default(),
+        model_only: true,
+    });
+    common::wait_until(&mut state, "model_only finished", |s| {
+        !s.asr_installing && s.asr_install_notice.as_ref().is_some_and(|(ok, _)| *ok)
+    });
+
+    let installed_model = asr_root.join("models").join(WHISPER_TINY_EN_FILENAME);
+    assert_eq!(state.settings_draft.whisper_paths_baseline.0, None);
+    assert_eq!(
+        state.settings_draft.whisper_paths_baseline.1.as_deref(),
+        Some(installed_model.as_path())
+    );
+    assert!(
+        state.settings_draft.whisper_paths_dirty,
+        "unsaved bin draft must remain dirty after model_only install"
+    );
+
+    // Clicking save persists BOTH the unsaved bin path and the newly installed model path.
+    state.save_and_test_ai_config(false);
+    state.drain_events();
+    let (after_save, _) = AiConfig::load_with_sources(Some(&state.paths.config_path));
+    assert_eq!(
+        after_save.whisper_cpp_bin.as_deref(),
+        Some(unsaved_bin.as_path())
+    );
+    assert_eq!(
+        after_save.whisper_cpp_model.as_deref(),
+        Some(installed_model.as_path())
+    );
+
+    // 2. Symmetric case (Unix): user edits whisper_cpp_model_edit (unsaved), then Homebrew detect
+    // writes ONLY bin_path (model_path == None). Unsaved model path must remain dirty and save cleanly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir2 = tempdir().unwrap();
+        let mut state2 = new_state(dir2.path());
+        std::fs::write(
+            &state2.paths.config_path,
+            "[ai]\napi_key = \"sk-brew-partial\"\n",
+        )
+        .unwrap();
+        let (cfg_b, src_b) = AiConfig::load_with_sources(Some(&state2.paths.config_path));
+        state2.ai_config = cfg_b;
+        state2.ai_config_sources = src_b;
+        state2.settings_draft.api_key_edit = TextEdit::new("sk-brew-partial");
+        state2.settings_draft.whisper_paths_baseline = (None, None);
+
+        let unsaved_model = dir2.path().join("unsaved-homebrew-model.bin");
+        state2.settings_draft.whisper_cpp_model_edit =
+            TextEdit::new(unsaved_model.to_string_lossy().into_owned());
+        state2.settings_draft.whisper_paths_dirty = true;
+
+        let brew_dir = dir2.path().join("brew");
+        std::fs::create_dir_all(&brew_dir).unwrap();
+        let good_cli = brew_dir.join("whisper-cli");
+        std::fs::write(&good_cli, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&good_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        state2
+            .detect_whisper_cli_with_candidates(vec![good_cli.clone()], Duration::from_millis(500));
+        common::wait_until(&mut state2, "brew detect bin only finished", |s| {
+            !s.homebrew_whisper_detecting
+                && s.homebrew_whisper_notice
+                    .as_ref()
+                    .is_some_and(|(ok, _)| *ok)
+        });
+
+        assert_eq!(
+            state2.settings_draft.whisper_paths_baseline.0.as_deref(),
+            Some(good_cli.as_path())
+        );
+        assert_eq!(state2.settings_draft.whisper_paths_baseline.1, None);
+        assert!(
+            state2.settings_draft.whisper_paths_dirty,
+            "unsaved model draft must remain dirty after bin-only Homebrew detect"
+        );
+
+        state2.save_and_test_ai_config(false);
+        state2.drain_events();
+        let (after_brew_save, _) = AiConfig::load_with_sources(Some(&state2.paths.config_path));
+        assert_eq!(
+            after_brew_save.whisper_cpp_bin.as_deref(),
+            Some(good_cli.as_path())
+        );
+        assert_eq!(
+            after_brew_save.whisper_cpp_model.as_deref(),
+            Some(unsaved_model.as_path())
+        );
+    }
+}

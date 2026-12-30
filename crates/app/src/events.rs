@@ -445,6 +445,11 @@ pub enum AppEvent {
         model_path: Option<PathBuf>,
         message: String,
     },
+    WhisperTimeoutSuggestedApplied {
+        config: AiConfig,
+        sources: AiConfigSources,
+        applied: bool,
+    },
     StartupRecoveryFinished {
         seq: u64,
         target_paths: AppPaths,

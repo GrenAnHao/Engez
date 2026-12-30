@@ -2513,15 +2513,21 @@ impl AppState {
                         if let Ok(client) = AiClient::from_config(cfg.clone()) {
                             self.ai = Arc::new(client);
                         }
+                        let bin_written = bin_path.is_some();
                         if let Some(bin) = bin_path {
                             self.settings_draft.whisper_cpp_bin_edit =
                                 TextEdit::new(bin.to_string_lossy().into_owned());
                         }
                         self.settings_draft.whisper_cpp_model_edit =
                             TextEdit::new(model.to_string_lossy().into_owned());
-                        self.settings_draft.whisper_paths_dirty = false;
-                        self.settings_draft.whisper_paths_baseline =
-                            self.settings_draft.current_whisper_paths();
+                        let (cur_bin, cur_model) = self.settings_draft.current_whisper_paths();
+                        if bin_written {
+                            self.settings_draft.whisper_paths_baseline.0 = cur_bin;
+                        }
+                        self.settings_draft.whisper_paths_baseline.1 = cur_model;
+                        self.settings_draft.whisper_paths_dirty =
+                            self.settings_draft.current_whisper_paths()
+                                != self.settings_draft.whisper_paths_baseline;
                         self.selected_whisper_model_tier =
                             english_storage::WhisperModelTier::infer_from_model_path(Some(&model));
                         self.ai_config = cfg;
@@ -2556,13 +2562,21 @@ impl AppState {
                     }
                     self.settings_draft.whisper_cpp_bin_edit =
                         TextEdit::new(bin.to_string_lossy().into_owned());
+                    let model_written = model_path.is_some();
                     if let Some(model) = model_path {
                         self.settings_draft.whisper_cpp_model_edit =
                             TextEdit::new(model.to_string_lossy().into_owned());
+                        self.selected_whisper_model_tier =
+                            english_storage::WhisperModelTier::infer_from_model_path(Some(&model));
                     }
-                    self.settings_draft.whisper_paths_dirty = false;
-                    self.settings_draft.whisper_paths_baseline =
-                        self.settings_draft.current_whisper_paths();
+                    let (cur_bin, cur_model) = self.settings_draft.current_whisper_paths();
+                    self.settings_draft.whisper_paths_baseline.0 = cur_bin;
+                    if model_written {
+                        self.settings_draft.whisper_paths_baseline.1 = cur_model;
+                    }
+                    self.settings_draft.whisper_paths_dirty =
+                        self.settings_draft.current_whisper_paths()
+                            != self.settings_draft.whisper_paths_baseline;
                     self.ai_config = cfg;
                     self.ai_config_sources = sources;
                     self.logger
@@ -2572,6 +2586,35 @@ impl AppState {
                     self.logger
                         .warn(&format!("Homebrew whisper-cli detection missed: {message}"));
                     self.messages.warning(message);
+                }
+            }
+            AppEvent::WhisperTimeoutSuggestedApplied {
+                config,
+                sources,
+                applied,
+            } => {
+                self.settings_draft.whisper_timeout_secs_edit =
+                    TextEdit::new(config.whisper_timeout_secs.to_string());
+                self.ai_config_sources = sources;
+                if let Ok(client) = AiClient::from_config(config.clone()) {
+                    self.ai = Arc::new(client);
+                }
+                self.ai_config = config;
+                if applied {
+                    self.toast_keyed(
+                        "whisper-timeout-applied",
+                        NoticeKind::Success,
+                        format!(
+                            "已将本地转写超时调整为 {} 秒并写入 config.toml",
+                            crate::asr_manager::SMALL_TIER_RECOMMENDED_TIMEOUT_SECS
+                        ),
+                    );
+                } else {
+                    self.toast_keyed(
+                        "whisper-timeout-applied",
+                        NoticeKind::Info,
+                        "已保留配置文件中的自定义本地转写超时",
+                    );
                 }
             }
             AppEvent::StartupRecoveryFinished {
@@ -2593,6 +2636,10 @@ impl AppState {
                         self.ai = recovered.ai;
                         self.ai_config = recovered.ai_config;
                         self.ai_config_sources = recovered.ai_config_sources;
+                        self.selected_whisper_model_tier =
+                            english_storage::WhisperModelTier::infer_from_model_path(
+                                self.ai_config.whisper_cpp_model.as_deref(),
+                            );
                         self.settings_draft = SettingsDraft::from_config(&self.ai_config);
                         self.settings_draft
                             .apply_api_key_source(&self.ai_config_sources);

@@ -1057,6 +1057,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                         Input::new("set-whisper-bin", &s.settings_draft.whisper_cpp_bin_edit)
                             .placeholder("留空则使用远端 Whisper API")
                             .width(420.0)
+                            .disabled(s.asr_installing || s.homebrew_whisper_detecting)
                             .on_edit(|st: &mut AppState| {
                                 st.settings_draft.whisper_paths_dirty = true;
                                 &mut st.settings_draft.whisper_cpp_bin_edit
