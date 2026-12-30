@@ -20,6 +20,8 @@ use uuid::Uuid;
 use crate::backup::BackupEvent;
 use crate::paths::AppPaths;
 use crate::roleplay::RoleplayEvent;
+use crate::settings::SettingsEvent;
+use crate::wordbook::WordbookEvent;
 
 #[derive(Clone)]
 pub struct RecoveredStartup {
@@ -512,6 +514,8 @@ pub enum AppEvent {
     },
     Roleplay(RoleplayEvent),
     Backup(BackupEvent),
+    Wordbook(WordbookEvent),
+    Settings(SettingsEvent),
     Error {
         scope: ErrorScope,
         message: String,

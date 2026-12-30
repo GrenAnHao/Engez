@@ -212,16 +212,17 @@ pub fn render_microphone_selector(
     show_virtual_warning: bool,
 ) -> El {
     let default_label = s
+        .settings
         .audio_input_devices
         .iter()
         .find(|d| d.is_default())
         .map(|d| format!("系统默认（{}）", d.name()))
         .unwrap_or_else(|| "系统默认麦克风".to_owned());
     let mut mic_opts = vec![SelectOption::new("", default_label)];
-    for d in &s.audio_input_devices {
+    for d in &s.settings.audio_input_devices {
         mic_opts.push(SelectOption::new(d.id(), d.name()));
     }
-    let active_val = s.selected_input_device_id.as_deref().unwrap_or("");
+    let active_val = s.settings.selected_input_device_id.as_deref().unwrap_or("");
 
     let controls = Flex::new()
         .wrap(true)

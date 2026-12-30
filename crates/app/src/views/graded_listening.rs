@@ -149,7 +149,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         let active_idx = s.graded_listening.active_line_idx.unwrap_or(0);
         let line_rows = unit.payload.lines.iter().enumerate().map(|(idx, line)| {
             let is_active = idx == active_idx;
-            let is_speaking = s.tts_state.active_line_idx == Some(idx);
+            let is_speaking = s.settings.tts_state.active_line_idx == Some(idx);
             let status = s.graded_listening.line_status.get(&idx);
             let play_txt = line.text.clone();
 

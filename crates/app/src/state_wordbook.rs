@@ -12,6 +12,7 @@ use toml::Value;
 
 use crate::events::{AppEvent, ErrorScope, ExamWordbookScopeAppliedPayload};
 use crate::state::AppState;
+use crate::wordbook::WordbookEvent;
 
 pub(crate) struct ExamWordbookScopeTask {
     pub req_seq: u64,
@@ -151,7 +152,7 @@ fn execute_exam_wordbook_scope_change(
 
 impl AppState {
     pub fn effective_exam_wordbook_scope(&self, slug: &str) -> ExamWordbookScope {
-        effective_exam_wordbook_scope(&self.exam_wordbook_scopes, slug)
+        effective_exam_wordbook_scope(&self.wordbook.exam_wordbook_scopes, slug)
     }
 
     /// Switches an exam wordbook (`cet4-core`, `cet6-core`, `ky-core`) between Core 2,000 and
@@ -165,16 +166,19 @@ impl AppState {
         if !is_exam_wordbook_slug(&slug) {
             return;
         }
-        let current = effective_exam_wordbook_scope(&self.exam_wordbook_scopes, &slug);
-        if !self.wordbook_scope_applying && current == scope {
+        let current = effective_exam_wordbook_scope(&self.wordbook.exam_wordbook_scopes, &slug);
+        if !self.wordbook.wordbook_scope_applying && current == scope {
             return;
         }
 
-        self.exam_wordbook_scopes.insert(slug.clone(), scope);
-        self.wordbook_scope_latest_seq = self.wordbook_scope_latest_seq.saturating_add(1);
-        let req_seq = self.wordbook_scope_latest_seq;
-        self.wordbook_scope_applying = true;
-        if let Ok(mut by_slug) = self.wordbook_scope_latest_seq_by_slug.lock() {
+        self.wordbook
+            .exam_wordbook_scopes
+            .insert(slug.clone(), scope);
+        self.wordbook.wordbook_scope_latest_seq =
+            self.wordbook.wordbook_scope_latest_seq.saturating_add(1);
+        let req_seq = self.wordbook.wordbook_scope_latest_seq;
+        self.wordbook.wordbook_scope_applying = true;
+        if let Ok(mut by_slug) = self.wordbook.wordbook_scope_latest_seq_by_slug.lock() {
             by_slug.insert(slug.clone(), req_seq);
         }
 
@@ -182,7 +186,7 @@ impl AppState {
         let active_wb_id = self.profile.active_wordbook_id.clone();
         let waker = self.waker.clone();
 
-        let worker_tx = match self.wordbook_scope_worker_tx.as_ref() {
+        let worker_tx = match self.wordbook.wordbook_scope_worker_tx.as_ref() {
             Some(tx) if !tx.is_closed() => tx.clone(),
             _ => {
                 let (tx_q, mut rx_q) =
@@ -190,7 +194,7 @@ impl AppState {
                 let config_path = self.paths.config_path.clone();
                 let storage = Arc::clone(&self.storage);
                 let event_tx = self.event_tx.clone();
-                let latest_by_slug = Arc::clone(&self.wordbook_scope_latest_seq_by_slug);
+                let latest_by_slug = Arc::clone(&self.wordbook.wordbook_scope_latest_seq_by_slug);
 
                 self.runtime.spawn(async move {
                     while let Some(task) = rx_q.recv().await {
@@ -230,17 +234,18 @@ impl AppState {
                             Ok(inner) => inner,
                             Err(join_err) => Err(join_err.to_string()),
                         };
-                        let _ = event_tx.send(AppEvent::ExamWordbookScopeApplied {
-                            req_seq: task.req_seq,
-                            slug: task.slug,
-                            result,
-                        });
+                        let _ =
+                            event_tx.send(AppEvent::Wordbook(WordbookEvent::ExamScopeApplied {
+                                req_seq: task.req_seq,
+                                slug: task.slug,
+                                result,
+                            }));
                         if let Some(w) = task.waker {
                             w();
                         }
                     }
                 });
-                self.wordbook_scope_worker_tx = Some(tx_q.clone());
+                self.wordbook.wordbook_scope_worker_tx = Some(tx_q.clone());
                 tx_q
             }
         };
@@ -261,12 +266,13 @@ impl AppState {
         slug: String,
         result: Result<ExamWordbookScopeAppliedPayload, String>,
     ) {
-        if req_seq <= self.wordbook_scope_applied_seq {
+        if req_seq <= self.wordbook.wordbook_scope_applied_seq {
             return;
         }
-        self.wordbook_scope_applied_seq = req_seq;
-        let is_latest_overall = req_seq == self.wordbook_scope_latest_seq;
+        self.wordbook.wordbook_scope_applied_seq = req_seq;
+        let is_latest_overall = req_seq == self.wordbook.wordbook_scope_latest_seq;
         let is_latest_for_slug = self
+            .wordbook
             .wordbook_scope_latest_seq_by_slug
             .lock()
             .ok()
@@ -277,23 +283,24 @@ impl AppState {
             Ok(payload) => {
                 // Always advance persisted baseline & wordbook counts even on intermediate
                 // completions so later failures on another slug never revert committed work.
-                self.applied_exam_wordbook_scopes = payload.applied_scopes.clone();
-                self.wordbooks = payload.wordbooks;
+                self.wordbook.applied_exam_wordbook_scopes = payload.applied_scopes.clone();
+                self.wordbook.wordbooks = payload.wordbooks;
 
                 if is_latest_for_slug {
-                    self.exam_wordbook_scopes
+                    self.wordbook
+                        .exam_wordbook_scopes
                         .insert(slug.clone(), payload.scope);
                     if self.profile.active_wordbook_id.as_deref() == Some(slug.as_str()) {
                         if let Some((progress, mut batch)) = payload.active_batch {
                             // Advance batch watermark so older in-flight WordbookBatchLoaded
                             // responses from before the scope change cannot overwrite new totals.
-                            self.wordbook_apply_watermark = self.wordbook_batch_guard.begin();
-                            self.wordbook_latest_req_id = Some(slug.clone());
-                            if !self.wordbook_pending_known.is_empty() {
-                                batch.retain(|e| !self.wordbook_pending_known.contains(&e.lemma));
+                            self.wordbook.apply_watermark = self.wordbook.batch_guard.begin();
+                            self.wordbook.latest_req_id = Some(slug.clone());
+                            if !self.wordbook.pending_known.is_empty() {
+                                batch.retain(|e| !self.wordbook.pending_known.contains(&e.lemma));
                             }
-                            self.active_wordbook_progress = Some(progress);
-                            self.active_wordbook_batch = batch;
+                            self.wordbook.active_wordbook_progress = Some(progress);
+                            self.wordbook.active_wordbook_batch = batch;
                             self.sync_wordbook_quiz_for_current();
                         } else {
                             // Learner switched INTO `slug` while the background switch was running;
@@ -305,9 +312,11 @@ impl AppState {
                 }
 
                 if is_latest_overall {
-                    self.wordbook_scope_applying = false;
-                    self.exam_wordbook_scopes = self.applied_exam_wordbook_scopes.clone();
+                    self.wordbook.wordbook_scope_applying = false;
+                    self.wordbook.exam_wordbook_scopes =
+                        self.wordbook.applied_exam_wordbook_scopes.clone();
                     let word_count = self
+                        .wordbook
                         .wordbooks
                         .iter()
                         .find(|w| w.slug == slug)
@@ -327,18 +336,21 @@ impl AppState {
                 let full_msg = format!("切换词书范围失败：{message}");
                 self.logger.error(&full_msg);
                 if is_latest_overall {
-                    self.wordbook_scope_applying = false;
+                    self.wordbook.wordbook_scope_applying = false;
                     // Roll back the entire optimistic map to the exact persisted baseline.
-                    self.exam_wordbook_scopes = self.applied_exam_wordbook_scopes.clone();
+                    self.wordbook.exam_wordbook_scopes =
+                        self.wordbook.applied_exam_wordbook_scopes.clone();
                     self.last_error = Some((ErrorScope::Wordbook, full_msg.clone(), true));
                     self.messages.error(full_msg);
                 } else if is_latest_for_slug {
                     // Intermediate failure for a different slug while another slug is still running:
                     // restore only this slug from the persisted baseline and report the error.
-                    if let Some(&prev) = self.applied_exam_wordbook_scopes.get(&slug) {
-                        self.exam_wordbook_scopes.insert(slug.clone(), prev);
+                    if let Some(&prev) = self.wordbook.applied_exam_wordbook_scopes.get(&slug) {
+                        self.wordbook
+                            .exam_wordbook_scopes
+                            .insert(slug.clone(), prev);
                     } else {
-                        self.exam_wordbook_scopes.remove(&slug);
+                        self.wordbook.exam_wordbook_scopes.remove(&slug);
                     }
                     self.last_error = Some((ErrorScope::Wordbook, full_msg.clone(), true));
                     self.messages.error(full_msg);
@@ -347,12 +359,18 @@ impl AppState {
                     && self.profile.active_wordbook_id.as_deref() == Some(slug.as_str())
                 {
                     let expected_total = self
+                        .wordbook
                         .wordbooks
                         .iter()
                         .find(|w| w.slug == slug)
                         .map(|w| w.word_count as usize);
                     if expected_total.is_some()
-                        && self.active_wordbook_progress.as_ref().map(|p| p.total) != expected_total
+                        && self
+                            .wordbook
+                            .active_wordbook_progress
+                            .as_ref()
+                            .map(|p| p.total)
+                            != expected_total
                     {
                         let daily_new = self.profile.daily_new_words.max(1) as usize;
                         self.load_wordbook_batch(slug, daily_new);
@@ -387,18 +405,21 @@ mod tests {
 
         // Simulate two in-flight requests where latest_seq = 2 (Full) superseded seq = 1 (Core).
         state
+            .wordbook
             .applied_exam_wordbook_scopes
             .insert("cet4-core".to_owned(), ExamWordbookScope::Core);
         state
+            .wordbook
             .exam_wordbook_scopes
             .insert("cet4-core".to_owned(), ExamWordbookScope::Full);
-        state.wordbook_scope_latest_seq = 2;
+        state.wordbook.wordbook_scope_latest_seq = 2;
         state
+            .wordbook
             .wordbook_scope_latest_seq_by_slug
             .lock()
             .unwrap()
             .insert("cet4-core".to_owned(), 2);
-        state.wordbook_scope_applying = true;
+        state.wordbook.wordbook_scope_applying = true;
 
         // Stale req_seq = 1 failure must NOT clear applying or roll back newer optimistic value.
         state
@@ -410,7 +431,7 @@ mod tests {
             })
             .unwrap();
         state.drain_events();
-        assert!(state.wordbook_scope_applying);
+        assert!(state.wordbook.wordbook_scope_applying);
         assert_eq!(
             state.effective_exam_wordbook_scope("cet4-core"),
             ExamWordbookScope::Full
@@ -426,7 +447,7 @@ mod tests {
             })
             .unwrap();
         state.drain_events();
-        assert!(!state.wordbook_scope_applying);
+        assert!(!state.wordbook.wordbook_scope_applying);
         assert_eq!(
             state.effective_exam_wordbook_scope("cet4-core"),
             ExamWordbookScope::Core
@@ -435,15 +456,17 @@ mod tests {
 
         // Newer req_seq = 3 success updates wordbooks and applied scope.
         state
+            .wordbook
             .exam_wordbook_scopes
             .insert("cet4-core".to_owned(), ExamWordbookScope::Full);
-        state.wordbook_scope_latest_seq = 3;
+        state.wordbook.wordbook_scope_latest_seq = 3;
         state
+            .wordbook
             .wordbook_scope_latest_seq_by_slug
             .lock()
             .unwrap()
             .insert("cet4-core".to_owned(), 3);
-        state.wordbook_scope_applying = true;
+        state.wordbook.wordbook_scope_applying = true;
         let updated_wb = Wordbook {
             id: "cet4-core".to_owned(),
             slug: "cet4-core".to_owned(),
@@ -469,13 +492,13 @@ mod tests {
             })
             .unwrap();
         state.drain_events();
-        assert!(!state.wordbook_scope_applying);
+        assert!(!state.wordbook.wordbook_scope_applying);
         assert_eq!(
             state.effective_exam_wordbook_scope("cet4-core"),
             ExamWordbookScope::Full
         );
-        assert_eq!(state.wordbooks.len(), 1);
-        assert_eq!(state.wordbooks[0].word_count, 3846);
+        assert_eq!(state.wordbook.wordbooks.len(), 1);
+        assert_eq!(state.wordbook.wordbooks[0].word_count, 3846);
     }
 
     #[test]
@@ -552,13 +575,13 @@ mod tests {
         state.profile.active_wordbook_id = Some("cet4-core".to_owned());
 
         // Pre-existing in-flight WordbookBatchLoaded request from before the scope switch.
-        let old_batch_seq = state.wordbook_batch_guard.begin();
-        state.wordbook_latest_req_id = Some("cet4-core".to_owned());
+        let old_batch_seq = state.wordbook.batch_guard.begin();
+        state.wordbook.latest_req_id = Some("cet4-core".to_owned());
 
         // Learner marks "abandon" Known while scope switch is in flight.
-        state.wordbook_pending_known.insert("abandon".to_owned());
-        state.wordbook_scope_latest_seq = 1;
-        state.wordbook_scope_applying = true;
+        state.wordbook.pending_known.insert("abandon".to_owned());
+        state.wordbook.wordbook_scope_latest_seq = 1;
+        state.wordbook.wordbook_scope_applying = true;
 
         let mk_entry = |lemma: &str| LexiconEntry {
             lemma: lemma.to_owned(),
@@ -602,9 +625,17 @@ mod tests {
         state.drain_events();
 
         // Pending-known "abandon" MUST be filtered out while "ability" remains.
-        assert_eq!(state.active_wordbook_progress.as_ref().unwrap().total, 3846);
-        assert_eq!(state.active_wordbook_batch.len(), 1);
-        assert_eq!(state.active_wordbook_batch[0].lemma, "ability");
+        assert_eq!(
+            state
+                .wordbook
+                .active_wordbook_progress
+                .as_ref()
+                .unwrap()
+                .total,
+            3846
+        );
+        assert_eq!(state.wordbook.active_wordbook_batch.len(), 1);
+        assert_eq!(state.wordbook.active_wordbook_batch[0].lemma, "ability");
 
         // Stale WordbookBatchLoaded from `old_batch_seq` (2,000 total) MUST be rejected by watermark!
         state
@@ -625,11 +656,16 @@ mod tests {
             .unwrap();
         state.drain_events();
         assert_eq!(
-            state.active_wordbook_progress.as_ref().unwrap().total,
+            state
+                .wordbook
+                .active_wordbook_progress
+                .as_ref()
+                .unwrap()
+                .total,
             3846,
             "stale WordbookBatchLoaded must not overwrite new scope total"
         );
-        assert_eq!(state.active_wordbook_batch.len(), 1);
-        assert_eq!(state.active_wordbook_batch[0].lemma, "ability");
+        assert_eq!(state.wordbook.active_wordbook_batch.len(), 1);
+        assert_eq!(state.wordbook.active_wordbook_batch[0].lemma, "ability");
     }
 }

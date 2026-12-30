@@ -205,6 +205,7 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
     );
     common::wait_until(&mut state, "habit added to review", |s| {
         let mem_ok = s
+            .wordbook
             .word_states
             .get("habit")
             .is_some_and(|ws| ws.state == WordFamiliarity::Learning)
@@ -224,7 +225,7 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
         mem_ok && db_ok
     });
     assert_eq!(
-        state.word_states.get("habit").unwrap().state,
+        state.wordbook.word_states.get("habit").unwrap().state,
         WordFamiliarity::Learning
     );
     let _ = build_shell(&state, &ui);
@@ -364,7 +365,7 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
 
     // Centralized microphone settings persist only to config.toml, never in exported backup JSON.
     let cfg_path = state.paths.config_path.clone();
-    state.audio_input_devices = vec![
+    state.settings.audio_input_devices = vec![
         AudioInputDevice::new(
             "virt-id-1",
             "麦克风 (ToDesk Virtual Audio)",

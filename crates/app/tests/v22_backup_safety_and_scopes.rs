@@ -62,7 +62,7 @@ fn error_scope_export_import_aitest_are_isolated_without_cross_guessing() {
 
     // AI test failure while import IS loading must NOT turn into "恢复失败" on import_status.
     state.backup.import_status = AsyncStatus::Loading("正在恢复...".to_owned());
-    state.settings_draft.test_status = AsyncStatus::Loading("测试中".to_owned());
+    state.settings.settings_draft.test_status = AsyncStatus::Loading("测试中".to_owned());
     state
         .event_tx
         .send(AppEvent::Error {
@@ -77,7 +77,7 @@ fn error_scope_export_import_aitest_are_isolated_without_cross_guessing() {
         "AiTest error must NOT clobber ongoing import_status"
     );
     assert!(matches!(
-        state.settings_draft.test_status,
+        state.settings.settings_draft.test_status,
         AsyncStatus::Error { .. }
     ));
 }

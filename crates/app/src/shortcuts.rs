@@ -160,7 +160,7 @@ impl AppState {
     }
 
     fn handle_wordbook_shortcut(&mut self, key: &Key) -> bool {
-        let Some(word) = self.active_wordbook_batch.first().cloned() else {
+        let Some(word) = self.wordbook.active_wordbook_batch.first().cloned() else {
             return false;
         };
         match key {

@@ -34,31 +34,31 @@ fn app_state_speaks_via_background_without_blocking_and_updates_boundary_highlig
     let mut state = new_state_with_fake(dir.path(), &fake);
 
     common::wait_until(&mut state, "voice catalog populated", |s| {
-        s.tts_state.local_tts_voices_ready
-            && s.tts_state.local_tts_available == Some(true)
-            && s.tts_state.local_tts_voices.len() == 1
+        s.settings.tts_state.local_tts_voices_ready
+            && s.settings.tts_state.local_tts_available == Some(true)
+            && s.settings.tts_state.local_tts_voices.len() == 1
     });
 
     state.speak_english_line("Good morning everyone.", 2);
     // Optimistic line highlight appears immediately on UI thread.
-    assert_eq!(state.tts_state.active_line_idx, Some(2));
+    assert_eq!(state.settings.tts_state.active_line_idx, Some(2));
 
     common::wait_until(&mut state, "background worker dispatched utterance", |s| {
-        !fake.spoken().is_empty() && s.tts_state.local_tts_is_active
+        !fake.spoken().is_empty() && s.settings.tts_state.local_tts_is_active
     });
     assert_eq!(fake.spoken()[0].text, "Good morning everyone.");
 
     let word_range = fake.step_word().expect("word boundary step");
     common::wait_until(&mut state, "word boundary reflected in AppState", |s| {
-        s.tts_state.active_word == Some(word_range.clone())
-            && s.tts_state.active_line_idx == Some(2)
+        s.settings.tts_state.active_word == Some(word_range.clone())
+            && s.settings.tts_state.active_line_idx == Some(2)
     });
 
     assert!(fake.finish_active());
     common::wait_until(&mut state, "highlight cleared after finish", |s| {
-        !s.tts_state.local_tts_is_active
-            && s.tts_state.active_line_idx.is_none()
-            && s.tts_state.active_word.is_none()
+        !s.settings.tts_state.local_tts_is_active
+            && s.settings.tts_state.active_line_idx.is_none()
+            && s.settings.tts_state.active_word.is_none()
     });
 }
 
@@ -70,16 +70,16 @@ fn rapid_clicks_and_stop_use_sequence_watermark_without_late_overwrite() {
     let mut state = new_state_with_fake(dir.path(), &fake);
 
     common::wait_until(&mut state, "catalog ready", |s| {
-        s.tts_state.local_tts_voices_ready
+        s.settings.tts_state.local_tts_voices_ready
     });
 
     state.speak_english_line("Sentence one.", 0);
     state.speak_english_line("Sentence two.", 1);
     state.stop_all_audio();
 
-    assert_eq!(state.tts_state.active_line_idx, None);
-    assert!(!state.tts_state.local_tts_is_active);
-    assert!(!state.tts_fallback_allowed);
+    assert_eq!(state.settings.tts_state.active_line_idx, None);
+    assert!(!state.settings.tts_state.local_tts_is_active);
+    assert!(!state.settings.tts_fallback_allowed);
 
     // Late online fallback after stop_all_audio must NOT start local playback.
     let spoken_after_stop = fake.spoken().len();
@@ -92,7 +92,7 @@ fn rapid_clicks_and_stop_use_sequence_watermark_without_late_overwrite() {
         })
         .unwrap();
     state.drain_events();
-    assert_eq!(state.tts_state.active_line_idx, None);
+    assert_eq!(state.settings.tts_state.active_line_idx, None);
 
     // Inject stale worker events with seq = 1 (older than stop's intent_seq): must be ignored.
     state.apply_local_tts_worker_event(TtsWorkerEvent::PlaybackState {
@@ -107,15 +107,18 @@ fn rapid_clicks_and_stop_use_sequence_watermark_without_late_overwrite() {
         origin: SpeakOrigin::Single,
         result: Err(LocalTtsFailure::SpeechUnavailable),
     });
-    assert_eq!(state.tts_state.active_line_idx, None);
-    assert!(!state.tts_state.local_tts_is_active);
-    assert_eq!(state.tts_state.notice.as_deref(), Some("在线请求超时"));
+    assert_eq!(state.settings.tts_state.active_line_idx, None);
+    assert!(!state.settings.tts_state.local_tts_is_active);
+    assert_eq!(
+        state.settings.tts_state.notice.as_deref(),
+        Some("在线请求超时")
+    );
 
     // New speak intent after stop succeeds and updates highlights normally.
     state.speak_english_line("Fresh sentence.", 4);
     common::wait_until(&mut state, "fresh sentence spoken", |s| {
         fake.spoken().iter().any(|u| u.text == "Fresh sentence.")
-            && s.tts_state.active_line_idx == Some(4)
+            && s.settings.tts_state.active_line_idx == Some(4)
     });
     assert!(fake.spoken().len() > spoken_after_stop);
     assert!(
@@ -138,8 +141,8 @@ fn settings_voice_dropdown_reads_cache_and_shows_loading_before_first_catalog() 
 
     // Force pre-catalog state and verify Settings renders cleanly with loading placeholder.
     state.profile.tts_mode = TtsMode::Local;
-    state.tts_state.local_tts_voices_ready = false;
-    state.tts_state.local_tts_voices.clear();
+    state.settings.tts_state.local_tts_voices_ready = false;
+    state.settings.tts_state.local_tts_voices.clear();
     state.route = NavRoute::GrowthSettings;
     state.growth_tab = GrowthTab::Settings;
 
@@ -150,9 +153,9 @@ fn settings_voice_dropdown_reads_cache_and_shows_loading_before_first_catalog() 
         Rc::clone(&state.host),
     );
     let _el_loading = build_shell(&state, &ui);
-    assert!(!state.tts_state.local_tts_voices_ready);
+    assert!(!state.settings.tts_state.local_tts_voices_ready);
     assert!(
-        state.tts_state.notice.is_none(),
+        state.settings.tts_state.notice.is_none(),
         "background catalog probe must not emit error notice banner"
     );
 
@@ -164,8 +167,8 @@ fn settings_voice_dropdown_reads_cache_and_shows_loading_before_first_catalog() 
             SpeechVoice::new("en-gb-1", "Libby", "en-GB"),
         ],
     });
-    assert!(state.tts_state.local_tts_voices_ready);
-    assert_eq!(state.tts_state.local_tts_voices.len(), 2);
+    assert!(state.settings.tts_state.local_tts_voices_ready);
+    assert_eq!(state.settings.tts_state.local_tts_voices.len(), 2);
     let _el_ready = build_shell(&state, &ui);
 }
 
@@ -177,7 +180,7 @@ fn phonetics_drill_rate_and_tts_rate_are_isolated_in_fake_speech() {
     let mut state = new_state_with_fake(dir.path(), &fake);
 
     common::wait_until(&mut state, "catalog ready", |s| {
-        s.tts_state.local_tts_voices_ready
+        s.settings.tts_state.local_tts_voices_ready
     });
 
     state.set_tts_rate(1.2);
@@ -219,15 +222,16 @@ fn online_fallback_combines_local_unavailability_notice_asynchronously() {
     let mut state = new_state_with_fake(dir.path(), &fake);
 
     common::wait_until(&mut state, "unavailable catalog detected", |s| {
-        s.tts_state.local_tts_voices_ready && s.tts_state.local_tts_available == Some(false)
+        s.settings.tts_state.local_tts_voices_ready
+            && s.settings.tts_state.local_tts_available == Some(false)
     });
     assert!(
-        state.tts_state.notice.is_none(),
+        state.settings.tts_state.notice.is_none(),
         "background availability probe must not pop an unsolicited notice banner"
     );
 
     let online_reason = "当前 AI 接口不支持语音合成（404），已自动改用本地语音；如需在线语音请在「成长与设置」配置支持 TTS 的接口，或将语音模式切为本地".to_owned();
-    state.tts_fallback_allowed = true;
+    state.settings.tts_fallback_allowed = true;
     state
         .event_tx
         .send(AppEvent::TtsFallbackLocal {
@@ -239,15 +243,16 @@ fn online_fallback_combines_local_unavailability_notice_asynchronously() {
     state.drain_events();
 
     // Immediately displays online fallback reason and activates 10m cooldown.
-    assert!(state.openai_tts_cooldown_until_ms > 1_700_000_000_000_i64);
+    assert!(state.settings.openai_tts_cooldown_until_ms > 1_700_000_000_000_i64);
     assert!(
         state
+            .settings
             .tts_state
             .notice
             .as_deref()
             .is_some_and(|n| n.contains("（404）")),
         "expected immediate online reason, got {:?}",
-        state.tts_state.notice
+        state.settings.tts_state.notice
     );
 
     // Asynchronously upgrades notice once worker reports local TTS is also unavailable.
@@ -255,14 +260,15 @@ fn online_fallback_combines_local_unavailability_notice_asynchronously() {
         &mut state,
         "combined online+local unavailable notice",
         |s| {
-            s.tts_state
+            s.settings
+                .tts_state
                 .notice
                 .as_deref()
                 .is_some_and(|n| n.contains("（404）") && n.contains("本地语音引擎当前也不可用"))
         },
     );
-    assert!(state.openai_tts_cooldown_until_ms > 1_700_000_000_000_i64);
-    assert_eq!(state.tts_state.active_line_idx, None);
+    assert!(state.settings.openai_tts_cooldown_until_ms > 1_700_000_000_000_i64);
+    assert_eq!(state.settings.tts_state.active_line_idx, None);
 }
 
 #[test]
@@ -274,7 +280,8 @@ fn shadowing_ab_compare_and_after_ref_wait_for_local_tts_completion_across_poll(
     ]);
     let mut state = new_state_with_fake(dir.path(), &fake);
     common::wait_until(&mut state, "catalog ready", |s| {
-        s.tts_state.local_tts_voices_ready && s.tts_state.local_tts_available == Some(true)
+        s.settings.tts_state.local_tts_voices_ready
+            && s.settings.tts_state.local_tts_available == Some(true)
     });
 
     // Prepare shadowing target + dummy user recording path for A/B compare in local TTS mode.
@@ -290,7 +297,7 @@ fn shadowing_ab_compare_and_after_ref_wait_for_local_tts_completion_across_poll(
     state.shadowing_start_ab_compare();
     assert_eq!(state.shadowing.phase, ShadowingPhase::PlayingRefForAb);
     assert!(
-        state.tts_state.local_tts_is_active,
+        state.settings.tts_state.local_tts_is_active,
         "speak_local_with_origin must optimistically mark local_tts_is_active = true"
     );
     let mut tx = Tx::default();
@@ -313,7 +320,7 @@ fn shadowing_ab_compare_and_after_ref_wait_for_local_tts_completion_across_poll(
     // Completing FakeSpeech transitions to AbGap on next poll().
     assert!(fake.finish_active());
     common::wait_until(&mut state, "A/B ref finished", |s| {
-        !s.tts_state.local_tts_is_active
+        !s.settings.tts_state.local_tts_is_active
     });
     state.poll(0.3, &mut tx);
     assert!(
@@ -332,7 +339,7 @@ fn shadowing_ab_compare_and_after_ref_wait_for_local_tts_completion_across_poll(
         state.shadowing.phase,
         ShadowingPhase::WaitingRefEndForShadow
     );
-    assert!(state.tts_state.local_tts_is_active);
+    assert!(state.settings.tts_state.local_tts_is_active);
     state.poll(0.4, &mut tx);
     assert_eq!(
         state.shadowing.phase,
@@ -341,7 +348,7 @@ fn shadowing_ab_compare_and_after_ref_wait_for_local_tts_completion_across_poll(
     );
 
     common::wait_until(&mut state, "AfterRef utterance dispatched", |s| {
-        fake.spoken().len() >= 2 && s.tts_state.local_tts_is_active
+        fake.spoken().len() >= 2 && s.settings.tts_state.local_tts_is_active
     });
     state.poll(0.5, &mut tx);
     assert_eq!(
@@ -351,7 +358,7 @@ fn shadowing_ab_compare_and_after_ref_wait_for_local_tts_completion_across_poll(
 
     assert!(fake.finish_active());
     common::wait_until(&mut state, "AfterRef utterance finished", |s| {
-        !s.tts_state.local_tts_is_active
+        !s.settings.tts_state.local_tts_is_active
     });
     state.poll(0.6, &mut tx);
     assert!(
@@ -376,18 +383,19 @@ fn ai_config_saved_suppresses_stale_notice_without_blocking_active_playback_clea
     ]);
     let mut state = new_state_with_fake(dir.path(), &fake);
     common::wait_until(&mut state, "catalog ready", |s| {
-        s.tts_state.local_tts_voices_ready && s.tts_state.local_tts_available == Some(true)
+        s.settings.tts_state.local_tts_voices_ready
+            && s.settings.tts_state.local_tts_available == Some(true)
     });
 
     // Start preview utterance on Settings page.
     state.speak_local_now("Preview voice sample.", 1.0, Some(2));
     common::wait_until(&mut state, "preview voice active", |s| {
-        !fake.spoken().is_empty() && s.tts_state.local_tts_is_active
+        !fake.spoken().is_empty() && s.settings.tts_state.local_tts_is_active
     });
-    assert_eq!(state.tts_state.active_line_idx, Some(2));
+    assert_eq!(state.settings.tts_state.active_line_idx, Some(2));
 
     // User saves AI config while preview utterance is still playing.
-    state.tts_state.notice = Some("旧在线提示".to_owned());
+    state.settings.tts_state.notice = Some("旧在线提示".to_owned());
     state
         .event_tx
         .send(AppEvent::AiConfigSaved {
@@ -396,13 +404,13 @@ fn ai_config_saved_suppresses_stale_notice_without_blocking_active_playback_clea
         })
         .unwrap();
     state.drain_events();
-    assert_eq!(state.tts_state.notice, None);
+    assert_eq!(state.settings.tts_state.notice, None);
 
     // When the active preview finishes, its PlaybackState { is_active: false } MUST still apply.
     assert!(fake.finish_active());
     common::wait_until(&mut state, "active preview cleanup applied", |s| {
-        !s.tts_state.local_tts_is_active && s.tts_state.active_line_idx.is_none()
+        !s.settings.tts_state.local_tts_is_active && s.settings.tts_state.active_line_idx.is_none()
     });
-    assert_eq!(state.tts_state.active_word, None);
-    assert_eq!(state.tts_state.active_sentence, None);
+    assert_eq!(state.settings.tts_state.active_word, None);
+    assert_eq!(state.settings.tts_state.active_sentence, None);
 }

@@ -349,15 +349,15 @@ fn tts_cache_clear_runs_in_background_with_reentry_guard() {
 
     state.clear_tts_cache();
     assert!(
-        state.tts_cache_clearing,
+        state.settings.tts_cache_clearing,
         "flag set synchronously at dispatch"
     );
     // Second click while in-flight is ignored (flag remains owned by first task).
     state.clear_tts_cache();
-    assert!(state.tts_cache_clearing);
+    assert!(state.settings.tts_cache_clearing);
 
     common::wait_until(&mut state, "TtsCacheCleared applied", |s| {
-        !s.tts_cache_clearing
+        !s.settings.tts_cache_clearing
             && std::fs::read_dir(&s.paths.tts_cache_dir)
                 .map(|it| it.count() == 0)
                 .unwrap_or(true)

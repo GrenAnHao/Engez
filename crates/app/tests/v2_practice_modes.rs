@@ -78,15 +78,17 @@ fn wordbook_graded_reader_listening_and_library_flows() {
     // 1. Wordbook: switch wordbook, mark known, add word to review (deduplicated).
     state.select_wordbook("a1-survival".to_owned());
     common::wait_until(&mut state, "wordbook batch loaded for a1-survival", |s| {
-        !s.active_wordbook_batch.is_empty() && s.active_wordbook_progress.is_some()
+        !s.wordbook.active_wordbook_batch.is_empty()
+            && s.wordbook.active_wordbook_progress.is_some()
     });
-    let batch = state.active_wordbook_batch.clone();
+    let batch = state.wordbook.active_wordbook_batch.clone();
     assert!(!batch.is_empty());
 
     let w0 = batch[0].lemma.clone();
     state.mark_word_familiarity(w0.clone(), Some(w0.clone()), WordFamiliarity::Known, false);
     common::wait_until(&mut state, "w0 marked Known in memory and sqlite", |s| {
-        s.word_states
+        s.wordbook
+            .word_states
             .get(&w0)
             .is_some_and(|ws| ws.state == WordFamiliarity::Known)
             && s.storage
@@ -97,7 +99,10 @@ fn wordbook_graded_reader_listening_and_library_flows() {
                 .flatten()
                 .is_some_and(|ws| ws.state == WordFamiliarity::Known)
     });
-    assert_eq!(state.word_states[&w0].state, WordFamiliarity::Known);
+    assert_eq!(
+        state.wordbook.word_states[&w0].state,
+        WordFamiliarity::Known
+    );
 
     let w1 = batch[1].clone();
     state.add_word_to_review(
@@ -189,12 +194,16 @@ fn wordbook_graded_reader_listening_and_library_flows() {
         true,
     );
     common::wait_until(&mut state, "study marked Learning", |st| {
-        st.word_states
+        st.wordbook
+            .word_states
             .get("study")
             .map(|s| s.state == WordFamiliarity::Learning)
             .unwrap_or(false)
     });
-    assert_eq!(state.word_states["study"].state, WordFamiliarity::Learning);
+    assert_eq!(
+        state.wordbook.word_states["study"].state,
+        WordFamiliarity::Learning
+    );
     assert_eq!(
         state.word_familiarity_for_token("studies"),
         WordFamiliarity::Learning
@@ -203,7 +212,8 @@ fn wordbook_graded_reader_listening_and_library_flows() {
     // Marking base lemma updates inflected reading highlights without clicking the inflected token.
     state.mark_word_familiarity("near".to_owned(), None, WordFamiliarity::Known, true);
     common::wait_until(&mut state, "near marked Known", |st| {
-        st.word_states
+        st.wordbook
+            .word_states
             .get("near")
             .map(|s| s.state == WordFamiliarity::Known)
             .unwrap_or(false)
@@ -216,7 +226,8 @@ fn wordbook_graded_reader_listening_and_library_flows() {
     // Guard against prefix/substring false positives ("for" must not color "forest").
     state.mark_word_familiarity("for".to_owned(), None, WordFamiliarity::Known, true);
     common::wait_until(&mut state, "for marked Known", |st| {
-        st.word_states
+        st.wordbook
+            .word_states
             .get("for")
             .map(|s| s.state == WordFamiliarity::Known)
             .unwrap_or(false)
@@ -235,13 +246,13 @@ fn wordbook_graded_reader_listening_and_library_flows() {
         .cloned()
         .unwrap();
     state.speak_english_line(&unit.payload.lines[0].text, 3);
-    assert_eq!(state.tts_state.active_line_idx, Some(3));
+    assert_eq!(state.settings.tts_state.active_line_idx, Some(3));
     common::wait_until(&mut state, "fake speech spoke line 3", |_| {
         !fake.spoken().is_empty()
     });
 
     state.speak_english("word");
-    assert_eq!(state.tts_state.active_line_idx, None);
+    assert_eq!(state.settings.tts_state.active_line_idx, None);
 
     let before_listen = state
         .storage
@@ -629,12 +640,21 @@ fn wordbook_quiz_first_choice_spelling_browse_and_shortcuts() {
 
     state.select_wordbook("a1-survival".to_owned());
     common::wait_until(&mut state, "wordbook batch and progress loaded", |s| {
-        s.active_wordbook_progress
+        s.wordbook
+            .active_wordbook_progress
             .as_ref()
             .is_some_and(|p| p.total >= 500)
-            && !s.active_wordbook_batch.is_empty()
+            && !s.wordbook.active_wordbook_batch.is_empty()
     });
-    assert!(state.active_wordbook_progress.as_ref().unwrap().total >= 500);
+    assert!(
+        state
+            .wordbook
+            .active_wordbook_progress
+            .as_ref()
+            .unwrap()
+            .total
+            >= 500
+    );
     assert_eq!(state.wordbook_study.mode, WordbookQuizMode::Choice);
     assert!(!state.wordbook_study.revealed);
     assert_eq!(state.wordbook_study.options.len(), 4);
@@ -657,7 +677,7 @@ fn wordbook_quiz_first_choice_spelling_browse_and_shortcuts() {
     let _ = build_shell(&state, &ui);
 
     // Spelling mode verifies exact lemma match.
-    let target = state.active_wordbook_batch[0].lemma.clone();
+    let target = state.wordbook.active_wordbook_batch[0].lemma.clone();
     state.wordbook_set_mode(WordbookQuizMode::Spelling);
     assert!(!state.wordbook_study.revealed);
     state.wordbook_study.spelling_edit = rune::TextEdit::new(&target);

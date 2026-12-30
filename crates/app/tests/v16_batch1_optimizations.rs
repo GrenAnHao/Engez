@@ -380,7 +380,7 @@ fn perf4_estimated_vocab_and_recommended_unit_match_core_oracles() {
     let dir = tempdir().unwrap();
     let mut state = new_state(dir.path());
 
-    state.word_states.clear();
+    state.wordbook.word_states.clear();
     for (lemma, fam) in [
         ("a", WordFamiliarity::Known),
         ("b", WordFamiliarity::Known),
@@ -396,10 +396,11 @@ fn perf4_estimated_vocab_and_recommended_unit_match_core_oracles() {
         ("l", WordFamiliarity::New),
     ] {
         state
+            .wordbook
             .word_states
             .insert(lemma.to_owned(), word_state(lemma, fam));
     }
-    let oracle_states: Vec<UserWordState> = state.word_states.values().cloned().collect();
+    let oracle_states: Vec<UserWordState> = state.wordbook.word_states.values().cloned().collect();
 
     // With placement baseline: 1500 + 3 known + (5 learning / 2) = 1505.
     state.profile.placement_vocab_est = Some(1500);

@@ -51,13 +51,13 @@ fn env_api_key_never_persists_from_file_or_missing_key() {
     assert_eq!(env_cfg.api_key, "sk-env-supersecret-abcdef123456");
 
     let mut state = make_state(dir.path(), env_cfg, sources);
-    assert!(state.settings_draft.api_key_from_env);
+    assert!(state.settings.settings_draft.api_key_from_env);
     assert_eq!(
-        state.settings_draft.api_key_edit.text, "",
+        state.settings.settings_draft.api_key_edit.text, "",
         "env plaintext key must not sit in UI draft"
     );
 
-    state.settings_draft.model_edit = TextEdit::new("deepseek-reasoner");
+    state.settings.settings_draft.model_edit = TextEdit::new("deepseek-reasoner");
     state.save_and_test_ai_config(false);
     state.drain_events();
 
@@ -76,9 +76,9 @@ fn env_api_key_never_persists_from_file_or_missing_key() {
     );
 
     // Debug formatting must redact secrets on both AiConfig and SettingsDraft.
-    state.settings_draft.api_key_edit = TextEdit::new("sk-manual-draft-secret-9999");
-    let cfg_dbg = format!("{:?}", state.ai_config);
-    let draft_dbg = format!("{:?}", state.settings_draft);
+    state.settings.settings_draft.api_key_edit = TextEdit::new("sk-manual-draft-secret-9999");
+    let cfg_dbg = format!("{:?}", state.settings.ai_config);
+    let draft_dbg = format!("{:?}", state.settings.settings_draft);
     assert!(
         !cfg_dbg.contains("sk-env-supersecret-abcdef123456"),
         "{cfg_dbg}"
@@ -101,7 +101,7 @@ fn env_api_key_never_persists_from_file_or_missing_key() {
         (key == "ENGLISH_STUDIO_AI_API_KEY").then(|| "sk-env-only-never-write-9988".to_owned())
     });
     let mut state2 = make_state(dir2.path(), env_cfg2, sources2);
-    state2.settings_draft.model_edit = TextEdit::new("deepseek-chat-custom");
+    state2.settings.settings_draft.model_edit = TextEdit::new("deepseek-chat-custom");
     state2.save_and_test_ai_config(false);
     state2.drain_events();
 
@@ -116,7 +116,7 @@ fn env_api_key_never_persists_from_file_or_missing_key() {
     );
     // Runtime effective config matches load_with_sources reload after save.
     assert_eq!(
-        state2.ai_config,
+        state2.settings.ai_config,
         AiConfig::load_with_sources(Some(&cfg_path2)).0
     );
 }
@@ -130,11 +130,11 @@ fn manual_api_key_edit_under_env_source_can_write_and_explicitly_clear() {
         (key == "ENGLISH_STUDIO_AI_API_KEY").then(|| "sk-env-active-key-12345".to_owned())
     });
     let mut state = make_state(dir.path(), env_cfg, sources);
-    assert!(state.settings_draft.api_key_from_env);
+    assert!(state.settings.settings_draft.api_key_from_env);
 
     // User types a manual key (via on_edit dirty flag or non-empty text change).
-    state.settings_draft.api_key_dirty = true;
-    state.settings_draft.api_key_edit = TextEdit::new("sk-user-typed-key-654321");
+    state.settings.settings_draft.api_key_dirty = true;
+    state.settings.settings_draft.api_key_edit = TextEdit::new("sk-user-typed-key-654321");
     state.save_and_test_ai_config(false);
     state.drain_events();
     assert_eq!(
@@ -143,13 +143,13 @@ fn manual_api_key_edit_under_env_source_can_write_and_explicitly_clear() {
     );
 
     // User explicitly clears the input while env key still overrides runtime.
-    state.settings_draft.api_key_dirty = true;
-    state.settings_draft.api_key_edit = TextEdit::new("");
+    state.settings.settings_draft.api_key_dirty = true;
+    state.settings.settings_draft.api_key_edit = TextEdit::new("");
     state.save_and_test_ai_config(false);
     state.drain_events();
     assert!(ai_str(&read_toml(&cfg_path), "api_key").is_none());
     assert_eq!(
-        state.ai_config,
+        state.settings.ai_config,
         AiConfig::load_with_sources(Some(&cfg_path)).0
     );
 }
@@ -161,14 +161,14 @@ fn stale_whisper_draft_never_clobbers_background_asr_install_paths() {
     std::fs::write(&cfg_path, "[ai]\nmodel = \"deepseek-chat\"\n").unwrap();
     let sources = english_ai::AiConfigSources::default();
     let mut state = make_state(dir.path(), AiConfig::default(), sources);
-    assert!(!state.settings_draft.whisper_paths_dirty);
+    assert!(!state.settings.settings_draft.whisper_paths_dirty);
 
     // Background ASR install patches paths to disk before UI draft refreshes.
     let new_bin = dir.path().join("asr-install/bin/whisper-cli.exe");
     let new_model = dir.path().join("asr-install/models/ggml-base.en.bin");
     patch_whisper_paths_in_config(&cfg_path, &new_bin, &new_model).unwrap();
 
-    state.settings_draft.model_edit = TextEdit::new("deepseek-chat-v2");
+    state.settings.settings_draft.model_edit = TextEdit::new("deepseek-chat-v2");
     state.save_and_test_ai_config(false);
     state.drain_events();
 
@@ -184,15 +184,22 @@ fn stale_whisper_draft_never_clobbers_background_asr_install_paths() {
     );
     assert_eq!(ai_str(&val, "model").as_deref(), Some("deepseek-chat-v2"));
     assert_eq!(
-        PathBuf::from(state.settings_draft.whisper_cpp_bin_edit.text.trim()),
+        PathBuf::from(
+            state
+                .settings
+                .settings_draft
+                .whisper_cpp_bin_edit
+                .text
+                .trim()
+        ),
         new_bin,
         "draft whisper path inputs sync to current file paths after save"
     );
 
     // Manual whisper path edit (via dirty flag or programmatic divergence) still saves.
     let manual_bin = dir.path().join("manual/whisper-custom.exe");
-    state.settings_draft.whisper_paths_dirty = true;
-    state.settings_draft.whisper_cpp_bin_edit =
+    state.settings.settings_draft.whisper_paths_dirty = true;
+    state.settings.settings_draft.whisper_cpp_bin_edit =
         TextEdit::new(manual_bin.to_string_lossy().into_owned());
     state.save_and_test_ai_config(false);
     state.drain_events();
@@ -212,22 +219,22 @@ fn corrupt_config_toml_is_never_overwritten_and_reports_error() {
         AiConfig::load(Some(&cfg_path)),
         english_ai::AiConfigSources::default(),
     );
-    state.settings_draft.model_edit = TextEdit::new("deepseek-chat");
+    state.settings.settings_draft.model_edit = TextEdit::new("deepseek-chat");
     state.save_and_test_ai_config(false);
     state.drain_events();
     assert!(!matches!(
-        state.settings_draft.test_status,
+        state.settings.settings_draft.test_status,
         AsyncStatus::Error { .. }
     ));
 
     let corrupt = b"[ai\napi_key = \"sk-must-survive-999\"\nbroken = ";
     std::fs::write(&cfg_path, corrupt).unwrap();
-    state.settings_draft.model_edit = TextEdit::new("should-not-persist");
+    state.settings.settings_draft.model_edit = TextEdit::new("should-not-persist");
     state.save_and_test_ai_config(false);
     state.drain_events();
 
     assert_eq!(std::fs::read(&cfg_path).unwrap(), corrupt);
-    match &state.settings_draft.test_status {
+    match &state.settings.settings_draft.test_status {
         AsyncStatus::Error { message, .. } => {
             assert!(message.contains("写入 config.toml 失败"), "{message}");
         }

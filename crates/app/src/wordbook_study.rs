@@ -263,7 +263,7 @@ pub fn build_wordbook_choices(
 
 impl AppState {
     pub fn sync_wordbook_quiz_for_current(&mut self) {
-        let Some(first) = self.active_wordbook_batch.first() else {
+        let Some(first) = self.wordbook.active_wordbook_batch.first() else {
             self.wordbook_study.active_lemma = None;
             self.wordbook_study.options.clear();
             self.wordbook_study.selected_idx = None;
@@ -278,8 +278,11 @@ impl AppState {
         {
             return;
         }
-        let (options, correct_idx) =
-            build_wordbook_choices(first, &self.active_wordbook_batch, &self.builtin_lexicon);
+        let (options, correct_idx) = build_wordbook_choices(
+            first,
+            &self.wordbook.active_wordbook_batch,
+            &self.builtin_lexicon,
+        );
         self.wordbook_study.active_lemma = Some(first.lemma.clone());
         self.wordbook_study.options = options;
         self.wordbook_study.correct_idx = correct_idx;
@@ -313,7 +316,13 @@ impl AppState {
         self.wordbook_study.selected_idx = Some(idx);
         self.wordbook_study.passed = Some(ok);
         self.wordbook_study.revealed = true;
-        if !ok && let Some(lemma) = self.active_wordbook_batch.first().map(|w| w.lemma.clone()) {
+        if !ok
+            && let Some(lemma) = self
+                .wordbook
+                .active_wordbook_batch
+                .first()
+                .map(|w| w.lemma.clone())
+        {
             let m = new_mistake(
                 chosen,
                 lemma,
@@ -330,7 +339,12 @@ impl AppState {
     }
 
     pub fn wordbook_submit_spelling(&mut self) {
-        let Some(target) = self.active_wordbook_batch.first().map(|w| w.lemma.clone()) else {
+        let Some(target) = self
+            .wordbook
+            .active_wordbook_batch
+            .first()
+            .map(|w| w.lemma.clone())
+        else {
             return;
         };
         let attempt = self.wordbook_study.spelling_edit.text.clone();

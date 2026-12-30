@@ -78,25 +78,31 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
     assert_eq!(def_cfg.chat_path, "/chat/completions");
     assert_eq!(def_cfg.model, "deepseek-chat");
     let ollama = PROVIDER_PRESETS.iter().find(|p| p.id == "ollama").unwrap();
-    state.settings_draft.api_key_edit = TextEdit::new("");
+    state.settings.settings_draft.api_key_edit = TextEdit::new("");
     state.apply_ai_preset(ollama);
-    assert_eq!(state.settings_draft.base_url_edit.text, ollama.base_url);
-    assert_eq!(state.settings_draft.model_edit.text, ollama.model);
-    assert_eq!(state.settings_draft.api_key_edit.text, "ollama");
+    assert_eq!(
+        state.settings.settings_draft.base_url_edit.text,
+        ollama.base_url
+    );
+    assert_eq!(state.settings.settings_draft.model_edit.text, ollama.model);
+    assert_eq!(state.settings.settings_draft.api_key_edit.text, "ollama");
     let ds = PROVIDER_PRESETS
         .iter()
         .find(|p| p.id == "deepseek-chat")
         .unwrap();
     state.apply_ai_preset(ds);
     assert_eq!(
-        state.settings_draft.base_url_edit.text,
+        state.settings.settings_draft.base_url_edit.text,
         "https://api.deepseek.com/v1"
     );
     assert_eq!(
-        state.settings_draft.chat_path_edit.text,
+        state.settings.settings_draft.chat_path_edit.text,
         "/chat/completions"
     );
-    assert_eq!(state.settings_draft.model_edit.text, "deepseek-chat");
+    assert_eq!(
+        state.settings.settings_draft.model_edit.text,
+        "deepseek-chat"
+    );
 
     // 1. CEFR switch persists and updates StageProfile defaults.
     let before_seq = state.snapshot_seq;
@@ -110,20 +116,20 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
 
     // 2. Save config.toml with custom chat_path & test connection.
     let secret = "sk-settings-test-secret";
-    state.settings_draft = SettingsDraft::from_config(&AiConfig::default());
-    state.settings_draft.base_url_edit = TextEdit::new(&base_url);
-    state.settings_draft.chat_path_edit = TextEdit::new("/custom/chat");
-    state.settings_draft.api_key_edit = TextEdit::new(secret);
-    state.settings_draft.model_edit = TextEdit::new("deepseek-chat");
+    state.settings.settings_draft = SettingsDraft::from_config(&AiConfig::default());
+    state.settings.settings_draft.base_url_edit = TextEdit::new(&base_url);
+    state.settings.settings_draft.chat_path_edit = TextEdit::new("/custom/chat");
+    state.settings.settings_draft.api_key_edit = TextEdit::new(secret);
+    state.settings.settings_draft.model_edit = TextEdit::new("deepseek-chat");
     state.save_and_test_ai_config(true);
     common::wait_until(&mut state, "AI config saved and tested", |s| {
-        cfg_path.is_file() && matches!(s.settings_draft.test_status, AsyncStatus::Ready(_))
+        cfg_path.is_file() && matches!(s.settings.settings_draft.test_status, AsyncStatus::Ready(_))
     });
     assert!(cfg_path.is_file());
     let cfg_raw = std::fs::read_to_string(&cfg_path).unwrap();
     assert!(cfg_raw.contains("chat_path = \"/custom/chat\""));
     assert!(matches!(
-        state.settings_draft.test_status,
+        state.settings.settings_draft.test_status,
         AsyncStatus::Ready(_)
     ));
     let req_lines = hit_paths.lock().unwrap();
@@ -149,8 +155,10 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
         .unwrap();
     }
     state.attach_external_ecdict_path(good_dict);
-    common::wait_until(&mut state, "good ECDICT attached", |s| s.ecdict_attached);
-    assert!(state.ecdict_attached);
+    common::wait_until(&mut state, "good ECDICT attached", |s| {
+        s.settings.ecdict_attached
+    });
+    assert!(state.settings.ecdict_attached);
     assert!(
         state
             .storage
@@ -164,15 +172,17 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
     let bad_dict = dir.path().join("bad.sqlite");
     std::fs::write(&bad_dict, b"not a sqlite db").unwrap();
     state.attach_external_ecdict_path(bad_dict);
-    common::wait_until(&mut state, "bad ECDICT rejected", |s| !s.ecdict_attached);
-    assert!(!state.ecdict_attached);
+    common::wait_until(&mut state, "bad ECDICT rejected", |s| {
+        !s.settings.ecdict_attached
+    });
+    assert!(!state.settings.ecdict_attached);
 
-    state.settings_draft.ecdict_notice = None;
+    state.settings.settings_draft.ecdict_notice = None;
     state.detach_external_ecdict();
     common::wait_until(&mut state, "ECDICT detached", |s| {
-        s.settings_draft.ecdict_notice.is_some() && !s.ecdict_attached
+        s.settings.settings_draft.ecdict_notice.is_some() && !s.settings.ecdict_attached
     });
-    assert!(!state.ecdict_attached);
+    assert!(!state.settings.ecdict_attached);
 
     // 4. Full v2 JSON export excludes secrets.
     let export_path = dir.path().join("v2-export.json");
@@ -371,24 +381,24 @@ fn ecdict_one_click_download_extracts_validates_and_attaches() {
         },
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while state.settings_draft.ecdict_downloading && std::time::Instant::now() < deadline {
+    while state.settings.settings_draft.ecdict_downloading && std::time::Instant::now() < deadline {
         state.drain_events();
-        if state.settings_draft.ecdict_downloading {
+        if state.settings.settings_draft.ecdict_downloading {
             std::thread::sleep(Duration::from_millis(15));
         }
     }
     state.drain_events();
 
     assert!(
-        !state.settings_draft.ecdict_downloading,
+        !state.settings.settings_draft.ecdict_downloading,
         "download should finish cleanly"
     );
     assert!(
-        state.ecdict_attached,
+        state.settings.ecdict_attached,
         "expected ecdict attached, notice={:?}",
-        state.settings_draft.ecdict_notice
+        state.settings.settings_draft.ecdict_notice
     );
-    assert_eq!(state.ecdict_entry_count, Some(1));
+    assert_eq!(state.settings.ecdict_entry_count, Some(1));
     assert!(state.paths.default_ecdict_path().is_file());
     let found = state
         .storage
@@ -429,8 +439,9 @@ fn deepseek_reports_no_remote_asr_and_settings_saves_whisper_cpp_model() {
     state.speaking_seed_attempted = true;
     assert!(!state.warmup_asr_available());
 
-    state.settings_draft.whisper_cpp_bin_edit = TextEdit::new("C:/tools/whisper-cli.exe");
-    state.settings_draft.whisper_cpp_model_edit = TextEdit::new("C:/models/ggml-base.en.bin");
+    state.settings.settings_draft.whisper_cpp_bin_edit = TextEdit::new("C:/tools/whisper-cli.exe");
+    state.settings.settings_draft.whisper_cpp_model_edit =
+        TextEdit::new("C:/models/ggml-base.en.bin");
     state.save_and_test_ai_config(false);
     state.drain_events();
 
@@ -510,28 +521,29 @@ fn daily_goals_persist_and_ecdict_download_cancels_cleanly() {
     });
 
     state.download_and_attach_ecdict_from_url(url);
-    assert!(state.settings_draft.ecdict_downloading);
+    assert!(state.settings.settings_draft.ecdict_downloading);
     std::thread::sleep(Duration::from_millis(60));
     state.cancel_ecdict_download();
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while state.settings_draft.ecdict_downloading && std::time::Instant::now() < deadline {
+    while state.settings.settings_draft.ecdict_downloading && std::time::Instant::now() < deadline {
         state.drain_events();
-        if state.settings_draft.ecdict_downloading {
+        if state.settings.settings_draft.ecdict_downloading {
             std::thread::sleep(Duration::from_millis(15));
         }
     }
     state.drain_events();
-    assert!(!state.settings_draft.ecdict_downloading);
-    assert!(!state.ecdict_attached);
+    assert!(!state.settings.settings_draft.ecdict_downloading);
+    assert!(!state.settings.ecdict_attached);
     assert!(
         state
+            .settings
             .settings_draft
             .ecdict_notice
             .as_ref()
             .is_some_and(|(ok, msg)| !ok && msg.contains("已取消")),
         "expected cancellation notice, got {:?}",
-        state.settings_draft.ecdict_notice
+        state.settings.settings_draft.ecdict_notice
     );
     assert!(!state.paths.dict_dir.join("ecdict.download.tmp").exists());
     assert!(!state.paths.dict_dir.join("ecdict.sqlite.tmp").exists());
@@ -702,4 +714,85 @@ fn user_data_paths_are_separated_legacy_migrates_and_tts_cache_clears_safely() {
     assert!(decoded.wordbooks.is_empty());
     assert!(decoded.curriculum_units.is_empty());
     assert_eq!(decoded.cards.len(), 1);
+}
+
+#[test]
+fn settings_error_routes_to_explicit_target_without_import_loading_guess() {
+    use english_app::events::{AppEvent, ErrorScope};
+
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    let mut state =
+        AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
+
+    // Case 1: import_status is Idle while AI connection test is Loading ->
+    // ErrorScope::Settings routes ONLY to settings.settings_draft.test_status
+    // and never mutates backup.import_status.
+    state.backup.import_status = AsyncStatus::Idle;
+    state.settings.settings_draft.test_status =
+        AsyncStatus::Loading("正在测试 AI 连接...".to_owned());
+    state
+        .event_tx
+        .send(AppEvent::Error {
+            scope: ErrorScope::Settings,
+            message: "settings endpoint unreachable".to_owned(),
+            retryable: true,
+        })
+        .unwrap();
+    state.drain_events();
+
+    assert!(
+        matches!(state.backup.import_status, AsyncStatus::Idle),
+        "Settings error must never mutate backup.import_status"
+    );
+    assert!(
+        matches!(
+            &state.settings.settings_draft.test_status,
+            AsyncStatus::Error { message, retryable: true } if message == "settings endpoint unreachable"
+        ),
+        "Settings error while test_status is Loading must land on settings_draft.test_status"
+    );
+
+    // Case 2: import_status is Loading while test_status is Idle ->
+    // ErrorScope::Settings must NOT guess import_status and must leave both states intact;
+    // explicit ErrorScope::AiTest routes strictly to test_status while leaving import_status Loading.
+    state.backup.import_status = AsyncStatus::Loading("正在恢复备份...".to_owned());
+    state.settings.settings_draft.test_status = AsyncStatus::Idle;
+    state
+        .event_tx
+        .send(AppEvent::Error {
+            scope: ErrorScope::Settings,
+            message: "unrelated settings warning".to_owned(),
+            retryable: false,
+        })
+        .unwrap();
+    state.drain_events();
+
+    assert!(
+        matches!(state.backup.import_status, AsyncStatus::Loading(_)),
+        "ErrorScope::Settings must never guess or overwrite backup.import_status"
+    );
+    assert!(matches!(
+        state.settings.settings_draft.test_status,
+        AsyncStatus::Idle
+    ));
+
+    state
+        .event_tx
+        .send(AppEvent::Error {
+            scope: ErrorScope::AiTest,
+            message: "401 unauthorized".to_owned(),
+            retryable: false,
+        })
+        .unwrap();
+    state.drain_events();
+
+    assert!(matches!(
+        state.backup.import_status,
+        AsyncStatus::Loading(_)
+    ));
+    assert!(matches!(
+        &state.settings.settings_draft.test_status,
+        AsyncStatus::Error { message, retryable: false } if message == "401 unauthorized"
+    ));
 }

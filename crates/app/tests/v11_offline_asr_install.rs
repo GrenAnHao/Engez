@@ -198,10 +198,14 @@ fn asr_install_success_writes_config_only_reloads_client_and_excludes_paths_from
 
     let opts = options_for(&server.url, &bin_zip, &model, asr_root.clone());
     state.download_and_install_offline_asr_with_options(opts);
-    assert!(state.asr_installing);
+    assert!(state.settings.asr_installing);
 
     common::wait_until(&mut state, "ASR install finished ok", |s| {
-        !s.asr_installing && s.asr_install_notice.as_ref().is_some_and(|(ok, _)| *ok)
+        !s.settings.asr_installing
+            && s.settings
+                .asr_install_notice
+                .as_ref()
+                .is_some_and(|(ok, _)| *ok)
     });
 
     let installed_bin = asr_root.join("bin/whisper-cli");
@@ -218,15 +222,16 @@ fn asr_install_success_writes_config_only_reloads_client_and_excludes_paths_from
         "reloaded AiClient uses offline whisper"
     );
     assert_eq!(
-        state.ai_config.whisper_cpp_bin.as_deref(),
+        state.settings.ai_config.whisper_cpp_bin.as_deref(),
         Some(installed_bin.as_path())
     );
     assert_eq!(
-        state.ai_config.whisper_cpp_model.as_deref(),
+        state.settings.ai_config.whisper_cpp_model.as_deref(),
         Some(installed_model.as_path())
     );
     assert!(
         state
+            .settings
             .settings_draft
             .whisper_cpp_bin_edit
             .text
@@ -347,7 +352,11 @@ fn bad_model_magic_or_bad_bin_hash_never_clobbers_old_config_or_model() {
     let opts = options_for(&server.url, &bin_zip, &bad_model, asr_root.clone());
     state.download_and_install_offline_asr_with_options(opts);
     common::wait_until(&mut state, "bad magic model install fails", |s| {
-        !s.asr_installing && s.asr_install_notice.as_ref().is_some_and(|(ok, _)| !*ok)
+        !s.settings.asr_installing
+            && s.settings
+                .asr_install_notice
+                .as_ref()
+                .is_some_and(|(ok, _)| !*ok)
     });
     let cfg1 = std::fs::read_to_string(&state.paths.config_path).unwrap();
     assert!(cfg1.contains("/old/bin/whisper-cli") && cfg1.contains("/old/models/old-model.bin"));
@@ -368,7 +377,7 @@ fn bad_model_magic_or_bad_bin_hash_never_clobbers_old_config_or_model() {
         Some("0000000000000000000000000000000000000000000000000000000000000000".to_owned());
     state.download_and_install_offline_asr_with_options(opts_bad_sha);
     common::wait_until(&mut state, "bad bin sha install fails", |s| {
-        !s.asr_installing
+        !s.settings.asr_installing
     });
     let cfg2 = std::fs::read_to_string(&state.paths.config_path).unwrap();
     assert!(cfg2.contains("/old/bin/whisper-cli") && cfg2.contains("/old/models/old-model.bin"));
@@ -414,7 +423,7 @@ fn cancel_mid_model_download_cleans_partial_files_and_leaves_config_untouched() 
         model_only: false,
     };
     state.download_and_install_offline_asr_with_options(opts);
-    assert!(state.asr_installing);
+    assert!(state.settings.asr_installing);
 
     // Cancel only once model download has actually started and streamed bytes:
     // the server confirms >=64 KiB of /model.bin body written (~4s of stream left),
@@ -423,8 +432,9 @@ fn cancel_mid_model_download_cleans_partial_files_and_leaves_config_untouched() 
     let min_model_bytes = 64 * 1024usize;
     common::wait_until(&mut state, "model download streaming in progress", |s| {
         model_bytes_sent.load(Ordering::SeqCst) >= min_model_bytes
-            && s.asr_installing
-            && s.asr_install_stage
+            && s.settings.asr_installing
+            && s.settings
+                .asr_install_stage
                 .as_deref()
                 .is_some_and(|stage| stage.contains("ggml"))
     });
@@ -434,8 +444,9 @@ fn cancel_mid_model_download_cleans_partial_files_and_leaves_config_untouched() 
         &mut state,
         "cancel finishes and resets installing flag",
         |s| {
-            !s.asr_installing
-                && s.asr_install_notice
+            !s.settings.asr_installing
+                && s.settings
+                    .asr_install_notice
                     .as_ref()
                     .is_some_and(|(ok, msg)| !*ok && msg.contains("已取消"))
         },
@@ -447,14 +458,15 @@ fn cancel_mid_model_download_cleans_partial_files_and_leaves_config_untouched() 
     );
     assert!(
         state
+            .settings
             .asr_install_notice
             .as_ref()
             .is_some_and(|(ok, msg)| !*ok && msg.contains("模型下载")),
         "cancel must abort in the model download branch, got {:?}",
-        state.asr_install_notice
+        state.settings.asr_install_notice
     );
-    assert!(!state.asr_installing);
-    assert!(state.asr_cancel_flag.is_none());
+    assert!(!state.settings.asr_installing);
+    assert!(state.settings.asr_cancel_flag.is_none());
     if state.paths.config_path.is_file() {
         let cfg = std::fs::read_to_string(&state.paths.config_path).unwrap();
         assert!(
@@ -535,7 +547,7 @@ fn settings_offline_asr_buttons_render_in_light_and_dark_without_duplicate_keys(
     // also exercise homebrew_whisper_detecting = true loading state without panic.
     rt.update(|st, _| {
         st.select_whisper_model_tier(WhisperModelTier::Small);
-        st.homebrew_whisper_detecting = true;
+        st.settings.homebrew_whisper_detecting = true;
     });
     rt.frame(0.25);
     assert!(
@@ -547,7 +559,7 @@ fn settings_offline_asr_buttons_render_in_light_and_dark_without_duplicate_keys(
     );
 
     rt.update(|st, _| {
-        st.homebrew_whisper_detecting = false;
+        st.settings.homebrew_whisper_detecting = false;
         let dark_theme = ConfigProvider::new().dark(true).resolve();
         let dark_ui = UiCtx::new(
             dark_theme,
@@ -609,16 +621,23 @@ fn small_and_tiny_tier_mock_install_updates_model_path_and_preserves_other_tier_
     };
     state.download_and_install_offline_asr_with_options(small_opts);
     common::wait_until(&mut state, "small tier install finished", |s| {
-        !s.asr_installing && s.asr_install_notice.as_ref().is_some_and(|(ok, _)| *ok)
+        !s.settings.asr_installing
+            && s.settings
+                .asr_install_notice
+                .as_ref()
+                .is_some_and(|(ok, _)| *ok)
     });
-    assert_eq!(state.selected_whisper_model_tier, WhisperModelTier::Small);
+    assert_eq!(
+        state.settings.selected_whisper_model_tier,
+        WhisperModelTier::Small
+    );
     assert_eq!(std::fs::read(&base_path).unwrap(), base_bytes);
     assert_eq!(
         std::fs::read(asr_root.join("models").join(WHISPER_SMALL_EN_FILENAME)).unwrap(),
         small_bytes
     );
     assert_eq!(
-        state.ai_config.whisper_cpp_model.as_deref(),
+        state.settings.ai_config.whisper_cpp_model.as_deref(),
         Some(
             asr_root
                 .join("models")
@@ -643,9 +662,16 @@ fn small_and_tiny_tier_mock_install_updates_model_path_and_preserves_other_tier_
     };
     state.download_and_install_offline_asr_with_options(tiny_opts);
     common::wait_until(&mut state, "tiny model-only install finished", |s| {
-        !s.asr_installing && s.asr_install_notice.as_ref().is_some_and(|(ok, _)| *ok)
+        !s.settings.asr_installing
+            && s.settings
+                .asr_install_notice
+                .as_ref()
+                .is_some_and(|(ok, _)| *ok)
     });
-    assert_eq!(state.selected_whisper_model_tier, WhisperModelTier::Tiny);
+    assert_eq!(
+        state.settings.selected_whisper_model_tier,
+        WhisperModelTier::Tiny
+    );
     assert_eq!(std::fs::read(&base_path).unwrap(), base_bytes);
     assert_eq!(
         std::fs::read(asr_root.join("models").join(WHISPER_SMALL_EN_FILENAME)).unwrap(),
@@ -708,7 +734,11 @@ fn model_only_install_preserves_existing_whisper_cpp_bin_and_cancel_keeps_custom
         model_only: true,
     });
     common::wait_until(&mut state, "bad magic rejected", |s| {
-        !s.asr_installing && s.asr_install_notice.as_ref().is_some_and(|(ok, _)| !*ok)
+        !s.settings.asr_installing
+            && s.settings
+                .asr_install_notice
+                .as_ref()
+                .is_some_and(|(ok, _)| !*ok)
     });
     let (cfg_bad, _) = AiConfig::load_with_sources(Some(&state.paths.config_path));
     assert_eq!(
@@ -735,12 +765,13 @@ fn model_only_install_preserves_existing_whisper_cpp_bin_and_cancel_keeps_custom
         model_only: true,
     });
     common::wait_until(&mut state, "slow model streaming", |s| {
-        sent.load(Ordering::SeqCst) >= 64 * 1024 && s.asr_installing
+        sent.load(Ordering::SeqCst) >= 64 * 1024 && s.settings.asr_installing
     });
     state.cancel_offline_asr_install();
     common::wait_until(&mut state, "cancel finished", |s| {
-        !s.asr_installing
-            && s.asr_install_notice
+        !s.settings.asr_installing
+            && s.settings
+                .asr_install_notice
                 .as_ref()
                 .is_some_and(|(ok, msg)| !*ok && msg.contains("已取消"))
     });
@@ -765,7 +796,11 @@ fn model_only_install_preserves_existing_whisper_cpp_bin_and_cancel_keeps_custom
         model_only: true,
     });
     common::wait_until(&mut state, "model-only ok", |s| {
-        !s.asr_installing && s.asr_install_notice.as_ref().is_some_and(|(ok, _)| *ok)
+        !s.settings.asr_installing
+            && s.settings
+                .asr_install_notice
+                .as_ref()
+                .is_some_and(|(ok, _)| *ok)
     });
     let (cfg_ok, _) = AiConfig::load_with_sources(Some(&state.paths.config_path));
     assert_eq!(
@@ -788,12 +823,15 @@ fn model_only_install_preserves_existing_whisper_cpp_bin_and_cancel_keeps_custom
 fn tier_dropdown_selection_and_custom_path_save_never_overwrite_config_model() {
     let dir = tempdir().unwrap();
     let mut state = new_state(dir.path());
-    assert_eq!(state.selected_whisper_model_tier, WhisperModelTier::Base);
+    assert_eq!(
+        state.settings.selected_whisper_model_tier,
+        WhisperModelTier::Base
+    );
 
     let custom_model = dir.path().join("my-custom/model-v3.bin");
-    state.settings_draft.whisper_cpp_model_edit =
+    state.settings.settings_draft.whisper_cpp_model_edit =
         TextEdit::new(custom_model.to_string_lossy().into_owned());
-    state.settings_draft.whisper_paths_dirty = true;
+    state.settings.settings_draft.whisper_paths_dirty = true;
     state.save_and_test_ai_config(false);
     state.drain_events();
 
@@ -822,10 +860,10 @@ fn homebrew_detect_and_timeout_suggestion_respect_custom_and_env_sources() {
     // 1. Timeout suggestion with Default source (<300): never auto-written, explicit call writes 300.
     state.select_whisper_model_tier(WhisperModelTier::Small);
     assert_eq!(
-        state.ai_config_sources.whisper_timeout_secs,
+        state.settings.ai_config_sources.whisper_timeout_secs,
         ConfigValueSource::Default
     );
-    assert_eq!(state.ai_config.whisper_timeout_secs, 180);
+    assert_eq!(state.settings.ai_config.whisper_timeout_secs, 180);
     if state.paths.config_path.is_file() {
         assert!(
             !std::fs::read_to_string(&state.paths.config_path)
@@ -841,10 +879,13 @@ fn homebrew_detect_and_timeout_suggestion_respect_custom_and_env_sources() {
     .unwrap();
     state.apply_whisper_timeout_suggestion_300();
     common::wait_until(&mut state, "timeout 300 applied", |s| {
-        s.ai_config.whisper_timeout_secs == 300
-            && s.ai_config_sources.whisper_timeout_secs == ConfigValueSource::File
+        s.settings.ai_config.whisper_timeout_secs == 300
+            && s.settings.ai_config_sources.whisper_timeout_secs == ConfigValueSource::File
     });
-    assert_eq!(state.settings_draft.whisper_timeout_secs_edit.text, "300");
+    assert_eq!(
+        state.settings.settings_draft.whisper_timeout_secs_edit.text,
+        "300"
+    );
     let (loaded_300, _) = AiConfig::load_with_sources(Some(&state.paths.config_path));
     assert_eq!(loaded_300.whisper_timeout_secs, 300);
     assert_eq!(loaded_300.api_key, "sk-keep-timeout");
@@ -856,10 +897,10 @@ fn homebrew_detect_and_timeout_suggestion_respect_custom_and_env_sources() {
     )
     .unwrap();
     let (cfg_120, src_120) = AiConfig::load_with_sources(Some(&state.paths.config_path));
-    state.ai_config = cfg_120;
-    state.ai_config_sources = src_120;
+    state.settings.ai_config = cfg_120;
+    state.settings.ai_config_sources = src_120;
     assert_eq!(
-        state.ai_config_sources.whisper_timeout_secs,
+        state.settings.ai_config_sources.whisper_timeout_secs,
         ConfigValueSource::File
     );
     state.apply_whisper_timeout_suggestion_300();
@@ -872,8 +913,8 @@ fn homebrew_detect_and_timeout_suggestion_respect_custom_and_env_sources() {
     let dir_env = tempdir().unwrap();
     let mut state_env = new_state(dir_env.path());
     std::fs::write(&state_env.paths.config_path, "[ai]\napi_key = \"sk-env\"\n").unwrap();
-    state_env.ai_config.whisper_timeout_secs = 150;
-    state_env.ai_config_sources.whisper_timeout_secs = ConfigValueSource::Env;
+    state_env.settings.ai_config.whisper_timeout_secs = 150;
+    state_env.settings.ai_config_sources.whisper_timeout_secs = ConfigValueSource::Env;
     state_env.apply_whisper_timeout_suggestion_300();
     std::thread::sleep(Duration::from_millis(50));
     state_env.drain_events();
@@ -902,9 +943,9 @@ fn homebrew_detect_and_timeout_suggestion_respect_custom_and_env_sources() {
             Duration::from_millis(300),
         );
         common::wait_until(&mut state, "miss finished", |s| {
-            !s.homebrew_whisper_detecting && s.homebrew_whisper_notice.is_some()
+            !s.settings.homebrew_whisper_detecting && s.settings.homebrew_whisper_notice.is_some()
         });
-        assert!(!state.homebrew_whisper_notice.as_ref().unwrap().0);
+        assert!(!state.settings.homebrew_whisper_notice.as_ref().unwrap().0);
         assert_eq!(std::fs::read(&state.paths.config_path).unwrap(), cfg_before);
 
         // 4b. Hit with existing non-empty model -> preserves existing model
@@ -920,8 +961,9 @@ fn homebrew_detect_and_timeout_suggestion_respect_custom_and_env_sources() {
         state
             .detect_whisper_cli_with_candidates(vec![good_cli.clone()], Duration::from_millis(500));
         common::wait_until(&mut state, "hit keeping model", |s| {
-            !s.homebrew_whisper_detecting
-                && s.homebrew_whisper_notice
+            !s.settings.homebrew_whisper_detecting
+                && s.settings
+                    .homebrew_whisper_notice
                     .as_ref()
                     .is_some_and(|(ok, _)| *ok)
         });
@@ -942,8 +984,9 @@ fn homebrew_detect_and_timeout_suggestion_respect_custom_and_env_sources() {
         state
             .detect_whisper_cli_with_candidates(vec![good_cli.clone()], Duration::from_millis(500));
         common::wait_until(&mut state, "hit attaching managed model", |s| {
-            !s.homebrew_whisper_detecting
-                && s.homebrew_whisper_notice
+            !s.settings.homebrew_whisper_detecting
+                && s.settings
+                    .homebrew_whisper_notice
                     .as_ref()
                     .is_some_and(|(ok, _)| *ok)
         });
@@ -969,9 +1012,9 @@ fn background_whisper_patches_and_manual_settings_save_never_clobber_each_other(
     )
     .unwrap();
     let (cfg0, src0) = AiConfig::load_with_sources(Some(&state.paths.config_path));
-    state.ai_config = cfg0;
-    state.ai_config_sources = src0;
-    state.settings_draft.api_key_edit = TextEdit::new("sk-survive-cross-entry");
+    state.settings.ai_config = cfg0;
+    state.settings.ai_config_sources = src0;
+    state.settings.settings_draft.api_key_edit = TextEdit::new("sk-survive-cross-entry");
 
     // 1. Model-only install updates whisper_cpp_model and refreshes settings_draft baseline.
     let tiny_bytes = make_fake_model("CROSS-ENTRY-TINY");
@@ -990,17 +1033,26 @@ fn background_whisper_patches_and_manual_settings_save_never_clobber_each_other(
         model_only: true,
     });
     common::wait_until(&mut state, "tiny installed", |s| {
-        !s.asr_installing && s.asr_install_notice.as_ref().is_some_and(|(ok, _)| *ok)
+        !s.settings.asr_installing
+            && s.settings
+                .asr_install_notice
+                .as_ref()
+                .is_some_and(|(ok, _)| *ok)
     });
     let expected_model = asr_root.join("models").join(WHISPER_TINY_EN_FILENAME);
-    assert!(!state.settings_draft.whisper_paths_dirty);
+    assert!(!state.settings.settings_draft.whisper_paths_dirty);
     assert_eq!(
-        state.settings_draft.whisper_paths_baseline.1.as_deref(),
+        state
+            .settings
+            .settings_draft
+            .whisper_paths_baseline
+            .1
+            .as_deref(),
         Some(expected_model.as_path())
     );
 
     // 2. Manual AI settings save (changing model name only) must NOT erase installed whisper_cpp_model.
-    state.settings_draft.model_edit = TextEdit::new("gpt-4o-mini");
+    state.settings.settings_draft.model_edit = TextEdit::new("gpt-4o-mini");
     state.save_and_test_ai_config(false);
     state.drain_events();
 
@@ -1021,49 +1073,55 @@ fn timeout_suggestion_preserves_unsaved_drafts_and_never_overwrites_concurrent_f
     let mut state = new_state(dir.path());
     std::fs::write(&state.paths.config_path, "[ai]\napi_key = \"sk-base\"\n").unwrap();
     let (cfg0, src0) = AiConfig::load_with_sources(Some(&state.paths.config_path));
-    state.ai_config = cfg0;
-    state.ai_config_sources = src0;
-    state.settings_draft.whisper_paths_baseline = (None, None);
+    state.settings.ai_config = cfg0;
+    state.settings.ai_config_sources = src0;
+    state.settings.settings_draft.whisper_paths_baseline = (None, None);
 
     // 1. User types unsaved custom whisper bin/model AND an env-override API key, then clicks 300s suggestion.
     let unsaved_bin = dir.path().join("unsaved-whisper-cli");
     let unsaved_model = dir.path().join("unsaved-custom.bin");
-    state.settings_draft.whisper_cpp_bin_edit =
+    state.settings.settings_draft.whisper_cpp_bin_edit =
         TextEdit::new(unsaved_bin.to_string_lossy().into_owned());
-    state.settings_draft.whisper_cpp_model_edit =
+    state.settings.settings_draft.whisper_cpp_model_edit =
         TextEdit::new(unsaved_model.to_string_lossy().into_owned());
-    state.settings_draft.whisper_paths_dirty = true;
-    state.settings_draft.api_key_from_env = true;
-    state.settings_draft.api_key_edit = TextEdit::new("sk-unsaved-override");
-    state.settings_draft.api_key_dirty = true;
+    state.settings.settings_draft.whisper_paths_dirty = true;
+    state.settings.settings_draft.api_key_from_env = true;
+    state.settings.settings_draft.api_key_edit = TextEdit::new("sk-unsaved-override");
+    state.settings.settings_draft.api_key_dirty = true;
 
     state.apply_whisper_timeout_suggestion_300();
     common::wait_until(
         &mut state,
         "timeout 300 applied without clobbering drafts",
         |s| {
-            s.ai_config.whisper_timeout_secs == 300
-                && s.ai_config_sources.whisper_timeout_secs == ConfigValueSource::File
+            s.settings.ai_config.whisper_timeout_secs == 300
+                && s.settings.ai_config_sources.whisper_timeout_secs == ConfigValueSource::File
         },
     );
 
     // Draft dirty flags, unsaved custom paths, and unsaved API key override MUST survive intact.
-    assert!(state.settings_draft.whisper_paths_dirty);
-    assert_eq!(state.settings_draft.whisper_paths_baseline, (None, None));
+    assert!(state.settings.settings_draft.whisper_paths_dirty);
     assert_eq!(
-        state.settings_draft.whisper_cpp_bin_edit.text,
+        state.settings.settings_draft.whisper_paths_baseline,
+        (None, None)
+    );
+    assert_eq!(
+        state.settings.settings_draft.whisper_cpp_bin_edit.text,
         unsaved_bin.to_string_lossy()
     );
     assert_eq!(
-        state.settings_draft.whisper_cpp_model_edit.text,
+        state.settings.settings_draft.whisper_cpp_model_edit.text,
         unsaved_model.to_string_lossy()
     );
-    assert!(state.settings_draft.api_key_dirty);
+    assert!(state.settings.settings_draft.api_key_dirty);
     assert_eq!(
-        state.settings_draft.api_key_edit.text,
+        state.settings.settings_draft.api_key_edit.text,
         "sk-unsaved-override"
     );
-    assert_eq!(state.settings_draft.whisper_timeout_secs_edit.text, "300");
+    assert_eq!(
+        state.settings.settings_draft.whisper_timeout_secs_edit.text,
+        "300"
+    );
 
     // Subsequent manual save writes all unsaved fields plus preserves timeout=300.
     state.save_and_test_ai_config(false);
@@ -1084,8 +1142,8 @@ fn timeout_suggestion_preserves_unsaved_drafts_and_never_overwrites_concurrent_f
     // The in-lock check MUST keep 120 and never overwrite it with 300.
     let dir2 = tempdir().unwrap();
     let mut state2 = new_state(dir2.path());
-    state2.ai_config.whisper_timeout_secs = 180;
-    state2.ai_config_sources.whisper_timeout_secs = ConfigValueSource::Default;
+    state2.settings.ai_config.whisper_timeout_secs = 180;
+    state2.settings.ai_config_sources.whisper_timeout_secs = ConfigValueSource::Default;
     std::fs::write(
         &state2.paths.config_path,
         "[ai]\napi_key = \"sk-race\"\nwhisper_timeout_secs = 120\n",
@@ -1093,12 +1151,19 @@ fn timeout_suggestion_preserves_unsaved_drafts_and_never_overwrites_concurrent_f
     .unwrap();
     state2.apply_whisper_timeout_suggestion_300();
     common::wait_until(&mut state2, "in-lock guard preserved 120", |s| {
-        s.ai_config.whisper_timeout_secs == 120
-            && s.ai_config_sources.whisper_timeout_secs == ConfigValueSource::File
+        s.settings.ai_config.whisper_timeout_secs == 120
+            && s.settings.ai_config_sources.whisper_timeout_secs == ConfigValueSource::File
     });
     let (disk_cfg, _) = AiConfig::load_with_sources(Some(&state2.paths.config_path));
     assert_eq!(disk_cfg.whisper_timeout_secs, 120);
-    assert_eq!(state2.settings_draft.whisper_timeout_secs_edit.text, "120");
+    assert_eq!(
+        state2
+            .settings
+            .settings_draft
+            .whisper_timeout_secs_edit
+            .text,
+        "120"
+    );
 }
 
 #[test]
@@ -1109,16 +1174,16 @@ fn partial_whisper_path_updates_keep_other_unsaved_side_dirty_for_next_save() {
 
     std::fs::write(&state.paths.config_path, "[ai]\napi_key = \"sk-partial\"\n").unwrap();
     let (cfg0, src0) = AiConfig::load_with_sources(Some(&state.paths.config_path));
-    state.ai_config = cfg0;
-    state.ai_config_sources = src0;
-    state.settings_draft.api_key_edit = TextEdit::new("sk-partial");
-    state.settings_draft.whisper_paths_baseline = (None, None);
+    state.settings.ai_config = cfg0;
+    state.settings.ai_config_sources = src0;
+    state.settings.settings_draft.api_key_edit = TextEdit::new("sk-partial");
+    state.settings.settings_draft.whisper_paths_baseline = (None, None);
 
     // 1. User edits whisper_cpp_bin_edit (unsaved), then runs model_only install.
     let unsaved_bin = dir.path().join("my-custom-whisper-cli");
-    state.settings_draft.whisper_cpp_bin_edit =
+    state.settings.settings_draft.whisper_cpp_bin_edit =
         TextEdit::new(unsaved_bin.to_string_lossy().into_owned());
-    state.settings_draft.whisper_paths_dirty = true;
+    state.settings.settings_draft.whisper_paths_dirty = true;
 
     let tiny_bytes = make_fake_model("PARTIAL-MODEL-ONLY");
     let server = spawn_mock(vec![("/tiny.bin", MockBody::Static(tiny_bytes.clone()))]);
@@ -1136,17 +1201,26 @@ fn partial_whisper_path_updates_keep_other_unsaved_side_dirty_for_next_save() {
         model_only: true,
     });
     common::wait_until(&mut state, "model_only finished", |s| {
-        !s.asr_installing && s.asr_install_notice.as_ref().is_some_and(|(ok, _)| *ok)
+        !s.settings.asr_installing
+            && s.settings
+                .asr_install_notice
+                .as_ref()
+                .is_some_and(|(ok, _)| *ok)
     });
 
     let installed_model = asr_root.join("models").join(WHISPER_TINY_EN_FILENAME);
-    assert_eq!(state.settings_draft.whisper_paths_baseline.0, None);
+    assert_eq!(state.settings.settings_draft.whisper_paths_baseline.0, None);
     assert_eq!(
-        state.settings_draft.whisper_paths_baseline.1.as_deref(),
+        state
+            .settings
+            .settings_draft
+            .whisper_paths_baseline
+            .1
+            .as_deref(),
         Some(installed_model.as_path())
     );
     assert!(
-        state.settings_draft.whisper_paths_dirty,
+        state.settings.settings_draft.whisper_paths_dirty,
         "unsaved bin draft must remain dirty after model_only install"
     );
 
@@ -1176,15 +1250,15 @@ fn partial_whisper_path_updates_keep_other_unsaved_side_dirty_for_next_save() {
         )
         .unwrap();
         let (cfg_b, src_b) = AiConfig::load_with_sources(Some(&state2.paths.config_path));
-        state2.ai_config = cfg_b;
-        state2.ai_config_sources = src_b;
-        state2.settings_draft.api_key_edit = TextEdit::new("sk-brew-partial");
-        state2.settings_draft.whisper_paths_baseline = (None, None);
+        state2.settings.ai_config = cfg_b;
+        state2.settings.ai_config_sources = src_b;
+        state2.settings.settings_draft.api_key_edit = TextEdit::new("sk-brew-partial");
+        state2.settings.settings_draft.whisper_paths_baseline = (None, None);
 
         let unsaved_model = dir2.path().join("unsaved-homebrew-model.bin");
-        state2.settings_draft.whisper_cpp_model_edit =
+        state2.settings.settings_draft.whisper_cpp_model_edit =
             TextEdit::new(unsaved_model.to_string_lossy().into_owned());
-        state2.settings_draft.whisper_paths_dirty = true;
+        state2.settings.settings_draft.whisper_paths_dirty = true;
 
         let brew_dir = dir2.path().join("brew");
         std::fs::create_dir_all(&brew_dir).unwrap();
@@ -1195,19 +1269,28 @@ fn partial_whisper_path_updates_keep_other_unsaved_side_dirty_for_next_save() {
         state2
             .detect_whisper_cli_with_candidates(vec![good_cli.clone()], Duration::from_millis(500));
         common::wait_until(&mut state2, "brew detect bin only finished", |s| {
-            !s.homebrew_whisper_detecting
-                && s.homebrew_whisper_notice
+            !s.settings.homebrew_whisper_detecting
+                && s.settings
+                    .homebrew_whisper_notice
                     .as_ref()
                     .is_some_and(|(ok, _)| *ok)
         });
 
         assert_eq!(
-            state2.settings_draft.whisper_paths_baseline.0.as_deref(),
+            state2
+                .settings
+                .settings_draft
+                .whisper_paths_baseline
+                .0
+                .as_deref(),
             Some(good_cli.as_path())
         );
-        assert_eq!(state2.settings_draft.whisper_paths_baseline.1, None);
+        assert_eq!(
+            state2.settings.settings_draft.whisper_paths_baseline.1,
+            None
+        );
         assert!(
-            state2.settings_draft.whisper_paths_dirty,
+            state2.settings.settings_draft.whisper_paths_dirty,
             "unsaved model draft must remain dirty after bin-only Homebrew detect"
         );
 

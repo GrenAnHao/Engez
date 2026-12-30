@@ -11,18 +11,16 @@ use chrono::Utc;
 use english_ai::{
     AiClient, AiConfig, AiConfigSources, SentenceAnalysis, SpeakingFeedback, WordExplanation,
 };
-use english_audio::{
-    HybridAudioPlayer, LocalTtsService, LocalTtsServiceConfig, SpeakOrigin, TtsEngine,
-};
+use english_audio::{HybridAudioPlayer, LocalTtsService, LocalTtsServiceConfig, TtsEngine};
 use english_core::{
-    Card, CardType, CefrLevel, CurriculumUnit, DailyPlan, DailyPlanInput, DictationDiff,
-    ExamWordbookScopes, Item, ItemKind, LearnerProfile, LexiconEntry, ListeningCardFront, Material,
-    MaterialSourceType, Mistake, MistakeSource, PlacementQuestion, Review, Segment,
-    SpeakingSession, StudyStats, UnitProgress, UserWordState, WordFamiliarity, Wordbook,
-    build_daily_plan, compare_dictation, compute_study_stats_with_boundary,
-    exam_wordbook_scopes_from_raw_strings, infer_card_type, parse_subtitles,
+    Card, CardType, CefrLevel, CurriculumUnit, DailyPlan, DailyPlanInput, DictationDiff, Item,
+    ItemKind, LearnerProfile, LexiconEntry, ListeningCardFront, Material, MaterialSourceType,
+    Mistake, MistakeSource, PlacementQuestion, Review, Segment, SpeakingSession, StudyStats,
+    UnitProgress, UserWordState, build_daily_plan, compare_dictation,
+    compute_study_stats_with_boundary, exam_wordbook_scopes_from_raw_strings, infer_card_type,
+    parse_subtitles,
 };
-use english_storage::{Storage, WordbookProgress, seeds};
+use english_storage::{Storage, seeds};
 use rune::{FakeMicrophone, TextEdit, Tx, Waker};
 use uuid::Uuid;
 
@@ -31,13 +29,12 @@ use crate::events::{AppEvent, AppSnapshot, AsyncStatus, ErrorScope, RecoveredSta
 use crate::paths::{AppPaths, wav_duration_ms};
 use crate::review::ReviewDomainState;
 use crate::roleplay::{RoleplayEvent, RoleplayState};
+use crate::settings::{SettingsDomainState, SettingsDraft, SettingsEvent};
 use crate::state_mistakes::MistakesUiState;
 use crate::state_phonetics::PhoneticsState;
 use crate::state_shadowing::ShadowingState;
-use crate::state_v2::{
-    GradedListeningState, GuidedSessionState, OnboardingState, SettingsDraft, TtsRuntimeState,
-    WordLookupState,
-};
+use crate::state_v2::{GradedListeningState, GuidedSessionState, OnboardingState, WordLookupState};
+use crate::wordbook::{WordbookDomainState, WordbookEvent};
 use crate::wordbook_study::WordbookStudyState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,32 +202,16 @@ impl TranscribeSlot {
     }
 }
 
-/// Tracks in-flight online TTS synthesis requests keyed by target cache path, storing the latest
-/// `(line_idx, play_gen)` requested while synthesis is running.
-pub(crate) type TtsInflightMap = HashMap<PathBuf, (Option<usize>, u64)>;
-
-/// Context of the currently playing cached neural TTS clip so asynchronous `PlayerState::Failed`
-/// errors can immediately self-heal (delete the corrupt cache file and fall back to local TTS).
-#[derive(Debug, Clone)]
-pub(crate) struct ActiveTtsPlayback {
-    pub cache_path: PathBuf,
-    pub text: String,
-    pub line_idx: Option<usize>,
-    pub rate: f64,
-}
-
 pub struct AppState {
     // Core §8 fields (audio upgraded to HybridAudioPlayer for v2 offline+cached TTS)
     pub storage: Arc<Mutex<Storage>>,
     pub logger: crate::logging::AppLogger,
     pub ai: Arc<AiClient>,
     pub hybrid_audio: Arc<Mutex<HybridAudioPlayer>>,
-    pub local_tts: LocalTtsService,
-    pub(crate) local_tts_intent_seq: u64,
-    pub(crate) local_tts_last_applied_seq: u64,
-    pub(crate) local_tts_notice_watermark_seq: u64,
     pub plan: DailyPlan,
     pub review: ReviewDomainState,
+    pub wordbook: WordbookDomainState,
+    pub settings: SettingsDomainState,
 
     // Async / host / UI infrastructure
     pub runtime: Arc<tokio::runtime::Runtime>,
@@ -245,10 +226,6 @@ pub struct AppState {
     pub messages: MessageState,
     pub notifications: NotificationState,
     pub seeded_once: Arc<AtomicBool>,
-
-    // AI config & sources (never stored in SQLite)
-    pub ai_config: AiConfig,
-    pub ai_config_sources: AiConfigSources,
 
     // Navigation & shell state
     pub route: NavRoute,
@@ -288,38 +265,13 @@ pub struct AppState {
     // v2 bundled read-only seeds & cached snapshots
     pub placement_bank: Vec<PlacementQuestion>,
     pub builtin_lexicon: Vec<LexiconEntry>,
-    pub wordbooks: Vec<Wordbook>,
-    pub exam_wordbook_scopes: ExamWordbookScopes,
-    pub(crate) applied_exam_wordbook_scopes: ExamWordbookScopes,
-    pub wordbook_scope_applying: bool,
-    pub(crate) wordbook_scope_latest_seq: u64,
-    pub(crate) wordbook_scope_applied_seq: u64,
-    pub(crate) wordbook_scope_latest_seq_by_slug: Arc<Mutex<HashMap<String, u64>>>,
-    pub(crate) wordbook_scope_worker_tx:
-        Option<tokio::sync::mpsc::UnboundedSender<crate::state_wordbook::ExamWordbookScopeTask>>,
-    pub active_wordbook_progress: Option<WordbookProgress>,
-    pub active_wordbook_batch: Vec<LexiconEntry>,
     pub curriculum_units: Vec<CurriculumUnit>,
     pub unit_progress: HashMap<String, UnitProgress>,
-    pub word_states: HashMap<String, UserWordState>,
     pub resolved_lemmas: HashMap<String, String>,
-    pub ecdict_attached: bool,
-    pub ecdict_entry_count: Option<usize>,
-    pub ecdict_cancel_flag: Option<Arc<AtomicBool>>,
-    pub asr_installing: bool,
-    pub asr_install_pct: f32,
-    pub asr_install_stage: Option<String>,
-    pub asr_install_notice: Option<(bool, String)>,
-    pub asr_cancel_flag: Option<Arc<AtomicBool>>,
-    pub selected_whisper_model_tier: english_storage::WhisperModelTier,
-    pub homebrew_whisper_detecting: bool,
-    pub homebrew_whisper_notice: Option<(bool, String)>,
-    pub homebrew_whisper_cancel_flag: Option<Arc<AtomicBool>>,
     pub lexicon_count: usize,
     pub asr_speaking: TranscribeSlot,
     pub asr_guided: TranscribeSlot,
     pub asr_shadowing: TranscribeSlot,
-    pub tts_cache_clearing: bool,
 
     // v2 Learn roadmap & AI custom lesson generator
     pub roadmap_cefr_filter: Option<CefrLevel>,
@@ -334,21 +286,13 @@ pub struct AppState {
     pub graded_reader_show_translation: bool,
     pub reader_lookup_popover: Option<WordLookupState>,
     pub lookup_return_to: Option<(String, String)>,
-    pub openai_tts_cooldown_until_ms: i64,
 
     // v2 Graded Listening & Roleplay
     pub graded_listening: GradedListeningState,
     pub roleplay: RoleplayState,
 
     // v2 Library & Mistakes filters
-    pub word_state_filter: Option<WordFamiliarity>,
-    pub word_state_search_edit: TextEdit,
-    pub word_state_visible_limit: usize,
     pub show_resolved_mistakes: bool,
-
-    // v2 Settings draft & TTS runtime
-    pub settings_draft: SettingsDraft,
-    pub tts_state: TtsRuntimeState,
 
     // v3 Phonetics & minimal pairs
     pub phonetics: PhoneticsState,
@@ -392,21 +336,10 @@ pub struct AppState {
     // Shared recall/request guards & device state
     pub(crate) next_recall_session_epoch: u64,
     pub lexicon_lookup_guard: crate::LatestRequestGuard,
-    pub tts_play_guard: crate::LatestRequestGuard,
-    pub tts_fallback_allowed: bool,
-    pub(crate) tts_inflight: Arc<Mutex<TtsInflightMap>>,
-    pub(crate) active_tts_playback: Option<ActiveTtsPlayback>,
-    pub(crate) tts_bad_cache_pending_delete: HashSet<PathBuf>,
     pub ai_draft_guard: crate::LatestRequestGuard,
-    pub wordbook_batch_guard: crate::LatestRequestGuard,
-    pub wordbook_latest_req_id: Option<String>,
-    pub wordbook_apply_watermark: u64,
-    pub wordbook_pending_known: HashSet<String>,
     pub wordbook_study: WordbookStudyState,
     pub recording_level: f32,
     pub recorder_starting: bool,
-    pub audio_input_devices: Vec<english_audio::AudioInputDevice>,
-    pub selected_input_device_id: Option<String>,
 
     // Vocabulary Library state
     pub vocab_kind_filter: Option<ItemKind>,
@@ -500,17 +433,18 @@ impl AppState {
     }
 
     pub fn set_tts_engine(&mut self, tts: TtsEngine) {
-        self.tts_state.local_tts_available = None;
-        self.tts_state.local_tts_voices.clear();
-        self.tts_state.local_tts_voices_ready = false;
-        self.tts_state.local_tts_is_active = false;
-        self.tts_state.active_line_idx = None;
-        self.tts_state.active_word = None;
-        self.tts_state.active_sentence = None;
-        let client = self.local_tts.client();
+        self.settings.tts_state.local_tts_available = None;
+        self.settings.tts_state.local_tts_voices.clear();
+        self.settings.tts_state.local_tts_voices_ready = false;
+        self.settings.tts_state.local_tts_is_active = false;
+        self.settings.tts_state.active_line_idx = None;
+        self.settings.tts_state.active_word = None;
+        self.settings.tts_state.active_sentence = None;
+        let client = self.settings.local_tts.client();
         let seq = client.replace_engine(tts);
-        self.local_tts_intent_seq = self.local_tts_intent_seq.max(seq);
-        self.local_tts_notice_watermark_seq = self.local_tts_notice_watermark_seq.max(seq);
+        self.settings.local_tts_intent_seq = self.settings.local_tts_intent_seq.max(seq);
+        self.settings.local_tts_notice_watermark_seq =
+            self.settings.local_tts_notice_watermark_seq.max(seq);
         client.refresh_voices(true);
     }
 
@@ -609,7 +543,7 @@ impl AppState {
             LocalTtsServiceConfig::default(),
             Box::new(TtsEngine::new),
             Arc::new(move |ev| {
-                let _ = tx_for_tts.send(AppEvent::LocalTts(ev));
+                let _ = tx_for_tts.send(AppEvent::Settings(SettingsEvent::LocalTts(ev)));
             }),
         );
         if fatal_startup_error.is_none() {
@@ -619,15 +553,20 @@ impl AppState {
         let initial_whisper_tier = english_storage::WhisperModelTier::infer_from_model_path(
             ai_config.whisper_cpp_model.as_deref(),
         );
+        let wordbook = WordbookDomainState::new(initial_exam_scopes);
+        let settings = SettingsDomainState::new(
+            ai_config,
+            ai_config_sources,
+            settings_draft,
+            initial_whisper_tier,
+            selected_input_device_id,
+            local_tts,
+        );
         Self {
             storage: Arc::new(Mutex::new(storage)),
             logger: logger_handle,
             ai: Arc::new(ai),
             hybrid_audio: Arc::new(Mutex::new(hybrid_audio)),
-            local_tts,
-            local_tts_intent_seq: 0,
-            local_tts_last_applied_seq: 0,
-            local_tts_notice_watermark_seq: 0,
             plan: DailyPlan {
                 due_cards: Vec::new(),
                 new_cards: Vec::new(),
@@ -635,6 +574,8 @@ impl AppState {
                 speaking_prompts: Vec::new(),
             },
             review: ReviewDomainState::default(),
+            wordbook,
+            settings,
             runtime: Arc::new(runtime),
             paths,
             event_tx,
@@ -652,8 +593,6 @@ impl AppState {
             messages: MessageState::default().with_max_count(3),
             notifications: NotificationState::default(),
             seeded_once: Arc::new(AtomicBool::new(false)),
-            ai_config,
-            ai_config_sources,
             route: NavRoute::Learn,
             library_tab: LibraryTab::WordStates,
             growth_tab: GrowthTab::Overview,
@@ -685,37 +624,13 @@ impl AppState {
             onboarding: OnboardingState::default(),
             placement_bank,
             builtin_lexicon,
-            wordbooks: Vec::new(),
-            exam_wordbook_scopes: initial_exam_scopes.clone(),
-            applied_exam_wordbook_scopes: initial_exam_scopes,
-            wordbook_scope_applying: false,
-            wordbook_scope_latest_seq: 0,
-            wordbook_scope_applied_seq: 0,
-            wordbook_scope_latest_seq_by_slug: Arc::new(Mutex::new(HashMap::new())),
-            wordbook_scope_worker_tx: None,
-            active_wordbook_progress: None,
-            active_wordbook_batch: Vec::new(),
             curriculum_units: Vec::new(),
             unit_progress: HashMap::new(),
-            word_states: HashMap::new(),
             resolved_lemmas: HashMap::new(),
-            ecdict_attached: false,
-            ecdict_entry_count: None,
-            ecdict_cancel_flag: None,
-            asr_installing: false,
-            asr_install_pct: 0.0,
-            asr_install_stage: None,
-            asr_install_notice: None,
-            asr_cancel_flag: None,
-            selected_whisper_model_tier: initial_whisper_tier,
-            homebrew_whisper_detecting: false,
-            homebrew_whisper_notice: None,
-            homebrew_whisper_cancel_flag: None,
             lexicon_count: 0,
             asr_speaking: TranscribeSlot::default(),
             asr_guided: TranscribeSlot::default(),
             asr_shadowing: TranscribeSlot::default(),
-            tts_cache_clearing: false,
             roadmap_cefr_filter: None,
             custom_unit_prompt_edit: TextEdit::default(),
             custom_unit_status: AsyncStatus::Idle,
@@ -724,15 +639,9 @@ impl AppState {
             graded_reader_show_translation: true,
             reader_lookup_popover: None,
             lookup_return_to: None,
-            openai_tts_cooldown_until_ms: 0,
             graded_listening: GradedListeningState::default(),
             roleplay: RoleplayState::with_scenarios(roleplay_scenarios),
-            word_state_filter: None,
-            word_state_search_edit: TextEdit::default(),
-            word_state_visible_limit: 60,
             show_resolved_mistakes: false,
-            settings_draft,
-            tts_state: TtsRuntimeState::default(),
             phonetics: PhoneticsState::default(),
             mistakes_ui: MistakesUiState::default(),
             shadowing: ShadowingState::default(),
@@ -772,16 +681,7 @@ impl AppState {
             draft_source_material_id: None,
             next_recall_session_epoch: 0,
             lexicon_lookup_guard: crate::LatestRequestGuard::new(),
-            tts_play_guard: crate::LatestRequestGuard::new(),
-            tts_fallback_allowed: true,
-            tts_inflight: Arc::new(Mutex::new(HashMap::new())),
-            active_tts_playback: None,
-            tts_bad_cache_pending_delete: HashSet::new(),
             ai_draft_guard: crate::LatestRequestGuard::new(),
-            wordbook_batch_guard: crate::LatestRequestGuard::new(),
-            wordbook_latest_req_id: None,
-            wordbook_apply_watermark: 0,
-            wordbook_pending_known: HashSet::new(),
             vocab_kind_filter: None,
             vocab_tag_edit: TextEdit::default(),
             selected_vocab_item_id: None,
@@ -818,8 +718,6 @@ impl AppState {
             wordbook_study: WordbookStudyState::default(),
             recording_level: 0.0,
             recorder_starting: false,
-            audio_input_devices: Vec::new(),
-            selected_input_device_id,
             backup: BackupDomainState::default(),
             active_study,
         }
@@ -846,7 +744,7 @@ impl AppState {
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             hybrid.audio_mut().set_waker(waker.clone());
         }
-        self.local_tts.set_waker(waker);
+        self.settings.local_tts.set_waker(waker);
         if self.fatal_startup_error.is_some() {
             return;
         }
@@ -854,8 +752,8 @@ impl AppState {
     }
 
     fn start_normal_background_tasks(&mut self) {
-        if !self.tts_state.local_tts_voices_ready {
-            self.local_tts.client().refresh_voices(false);
+        if !self.settings.tts_state.local_tts_voices_ready {
+            self.settings.local_tts.client().refresh_voices(false);
         }
         self.refresh_all();
         self.refresh_audio_input_devices();
@@ -907,8 +805,8 @@ impl AppState {
         self.startup_init_seq = self.startup_init_seq.saturating_add(1);
         let seq = self.startup_init_seq;
         let need_runtime = !self.runtime_ready;
-        let fallback_ai_config = self.ai_config.clone();
-        let fallback_ai_sources = self.ai_config_sources.clone();
+        let fallback_ai_config = self.settings.ai_config.clone();
+        let fallback_ai_sources = self.settings.ai_config_sources.clone();
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
 
@@ -1048,7 +946,9 @@ impl AppState {
             if let Ok(devices) =
                 tokio::task::spawn_blocking(english_audio::list_input_devices).await
             {
-                let _ = tx.send(AppEvent::AudioInputDevicesLoaded(devices));
+                let _ = tx.send(AppEvent::Settings(SettingsEvent::AudioInputDevicesLoaded(
+                    devices,
+                )));
                 if let Some(w) = waker {
                     w();
                 }
@@ -1060,12 +960,13 @@ impl AppState {
         let normalized = device_id
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        self.selected_input_device_id = normalized.clone();
+        self.settings.selected_input_device_id = normalized.clone();
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             hybrid.audio_mut().set_input_device(normalized.clone());
         }
         let label = match normalized.as_deref() {
             Some(id) => self
+                .settings
                 .audio_input_devices
                 .iter()
                 .find(|d| d.id() == id)
@@ -1088,7 +989,9 @@ impl AppState {
                 Ok(result) => result,
                 Err(e) => Err(e.to_string()),
             };
-            let _ = tx.send(AppEvent::AudioInputDeviceSaveResult(payload));
+            let _ = tx.send(AppEvent::Settings(
+                SettingsEvent::AudioInputDeviceSaveResult(payload),
+            ));
             if let Some(w) = waker {
                 w();
             }
@@ -1096,15 +999,20 @@ impl AppState {
     }
 
     pub fn effective_input_device(&self) -> Option<&english_audio::AudioInputDevice> {
-        if let Some(sel) = self.selected_input_device_id.as_deref()
-            && let Some(found) = self.audio_input_devices.iter().find(|d| d.id() == sel)
+        if let Some(sel) = self.settings.selected_input_device_id.as_deref()
+            && let Some(found) = self
+                .settings
+                .audio_input_devices
+                .iter()
+                .find(|d| d.id() == sel)
         {
             return Some(found);
         }
-        self.audio_input_devices
+        self.settings
+            .audio_input_devices
             .iter()
             .find(|d| d.is_default())
-            .or_else(|| self.audio_input_devices.first())
+            .or_else(|| self.settings.audio_input_devices.first())
     }
 
     pub fn suggested_physical_input_device(&self) -> Option<&english_audio::AudioInputDevice> {
@@ -1112,7 +1020,8 @@ impl AppState {
         if !english_audio::is_likely_virtual_microphone(eff.name()) {
             return None;
         }
-        self.audio_input_devices
+        self.settings
+            .audio_input_devices
             .iter()
             .find(|d| !english_audio::is_likely_virtual_microphone(d.name()))
     }
@@ -1145,7 +1054,7 @@ impl AppState {
             recorder_interrupted = hybrid.audio_mut().take_recorder_interrupted();
             recorder_auto_stopped = hybrid.audio_mut().take_recorder_auto_stopped();
             max_recording_duration = hybrid.audio().max_recording_duration();
-            let tts_active = self.tts_state.local_tts_is_active;
+            let tts_active = self.settings.tts_state.local_tts_is_active;
             let file_line = hybrid.cached_active_line_idx();
             let audio = hybrid.audio();
             let pos = audio.position_ms();
@@ -1157,12 +1066,14 @@ impl AppState {
             let level = audio.recording_level();
             if !tts_active {
                 if playing {
-                    if file_line.is_some() && self.tts_state.active_line_idx != file_line {
-                        self.tts_state.active_line_idx = file_line;
+                    if file_line.is_some() && self.settings.tts_state.active_line_idx != file_line {
+                        self.settings.tts_state.active_line_idx = file_line;
                         dirty = true;
                     }
-                } else if self.listening_is_playing && self.tts_state.active_line_idx.is_some() {
-                    self.tts_state.active_line_idx = None;
+                } else if self.listening_is_playing
+                    && self.settings.tts_state.active_line_idx.is_some()
+                {
+                    self.settings.tts_state.active_line_idx = None;
                     dirty = true;
                 }
             }
@@ -1482,15 +1393,15 @@ impl AppState {
                 self.stats = snap.stats;
 
                 // v2 snapshot fields
-                self.wordbooks = snap.wordbooks;
-                self.active_wordbook_progress = snap.active_wordbook_progress;
-                self.active_wordbook_batch = snap.active_wordbook_batch;
+                self.wordbook.wordbooks = snap.wordbooks;
+                self.wordbook.active_wordbook_progress = snap.active_wordbook_progress;
+                self.wordbook.active_wordbook_batch = snap.active_wordbook_batch;
                 self.curriculum_units = snap.curriculum_units;
                 self.unit_progress = snap.unit_progress;
-                self.word_states = snap.word_states;
+                self.wordbook.word_states = snap.word_states;
                 self.roleplay.dialogue_sessions = snap.dialogue_sessions;
-                self.ecdict_attached = snap.ecdict_attached;
-                self.ecdict_entry_count = snap.ecdict_entry_count;
+                self.settings.ecdict_attached = snap.ecdict_attached;
+                self.settings.ecdict_entry_count = snap.ecdict_entry_count;
                 self.lexicon_count = snap.lexicon_count;
                 self.phonetics.progress_by_id = snap.phoneme_progress;
                 self.phonetics.confusions = snap.phoneme_confusions;
@@ -1504,7 +1415,7 @@ impl AppState {
                         .map(|day| (day.study_day, day.active_ms)),
                 );
                 if let Some(note) = snap.ecdict_notice {
-                    self.settings_draft.ecdict_notice = Some((false, note));
+                    self.settings.settings_draft.ecdict_notice = Some((false, note));
                 }
 
                 if let Some(prof) = snap.profile {
@@ -1534,10 +1445,11 @@ impl AppState {
                             }
                         }
                         if !self.initial_route_resolved || tts_rate_changed {
-                            self.local_tts.client().set_rate(tts_rate);
+                            self.settings.local_tts.client().set_rate(tts_rate);
                         }
                         if !self.initial_route_resolved || voice_changed {
-                            self.local_tts
+                            self.settings
+                                .local_tts
                                 .client()
                                 .set_voice(prof.local_tts_voice.clone());
                         }
@@ -1986,146 +1898,60 @@ impl AppState {
             AppEvent::BackupTransferCancelled { is_import } => {
                 self.handle_backup_event(BackupEvent::TransferCancelled { is_import });
             }
+            AppEvent::Wordbook(ev) => self.handle_wordbook_event(ev),
+            AppEvent::Settings(ev) => self.handle_settings_event(ev),
             AppEvent::ProfileSaved {
                 profile,
                 toast,
                 refresh,
-            } => {
-                // Never overwrite profile fields with a stale save completion (save_learner_profile_opts
-                // already mirrored the newest dispatched profile with monotonic `updated_at`).
-                if profile.updated_at >= self.profile.updated_at {
-                    self.profile_updated_seq_ms =
-                        self.profile_updated_seq_ms.max(profile.updated_at);
-                    self.onboarding_completed = profile.onboarding_completed;
-                    self.v1_upgrade_banner = false;
-                    self.roadmap_cefr_filter = Some(profile.cefr_level);
-                    self.profile = profile;
-                }
-                // Keyed toast updates in place (never stacks), and each refresh still runs; snapshot
-                // delivery is guarded by its own monotonic refresh_id.
-                if let Some(msg) = toast {
-                    self.toast_keyed("profile-saved", NoticeKind::Success, msg);
-                }
-                if refresh {
-                    self.refresh_all();
-                }
-            }
+            } => self.handle_settings_event(SettingsEvent::ProfileSaved {
+                profile: Box::new(profile),
+                toast,
+                refresh,
+            }),
             AppEvent::WordbookBatchLoaded {
                 wordbook_id,
                 progress,
                 batch,
                 request_seq,
-            } => {
-                if (self.wordbook_latest_req_id.is_none()
-                    || self.wordbook_latest_req_id.as_deref() == Some(wordbook_id.as_str()))
-                    && request_seq >= self.wordbook_apply_watermark
-                {
-                    self.wordbook_apply_watermark = request_seq;
-                    let filtered = batch
-                        .into_iter()
-                        .filter(|e| !self.wordbook_pending_known.contains(&e.lemma))
-                        .collect();
-                    self.active_wordbook_progress = Some(progress);
-                    self.active_wordbook_batch = filtered;
-                    self.sync_wordbook_quiz_for_current();
-                }
-            }
+            } => self.handle_wordbook_event(WordbookEvent::BatchLoaded {
+                wordbook_id,
+                progress,
+                batch,
+                request_seq,
+            }),
             AppEvent::WordStateUpdated(state) => {
-                let lemma_key = state.lemma.clone();
-                self.word_states.insert(lemma_key.clone(), state);
-                self.wordbook_pending_known.remove(&lemma_key);
-                if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
-                    let limit = self.profile.daily_new_words.max(1) as usize;
-                    self.load_wordbook_batch(wb_id, limit);
-                }
+                self.handle_wordbook_event(WordbookEvent::WordStateUpdated(state));
             }
             AppEvent::WordStateWriteFailed {
                 lemma,
                 previous,
                 message,
-            } => {
-                match previous {
-                    Some(ws) => {
-                        self.word_states.insert(lemma.clone(), ws);
-                    }
-                    None => {
-                        self.word_states.remove(&lemma);
-                    }
-                }
-                self.wordbook_pending_known.remove(&lemma);
-                self.logger
-                    .error(&format!("词态写库失败已回滚 (lemma={lemma}): {message}"));
-                self.messages.error(message);
-                if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
-                    let limit = self.profile.daily_new_words.max(1) as usize;
-                    self.load_wordbook_batch(wb_id, limit);
-                }
-            }
+            } => self.handle_wordbook_event(WordbookEvent::WordStateWriteFailed {
+                lemma,
+                previous,
+                message,
+            }),
             AppEvent::WordAddedToReview {
                 lemma,
                 created_new,
                 word_state,
-            } => {
-                self.word_states
-                    .insert(word_state.lemma.clone(), word_state);
-                if created_new {
-                    self.toast_keyed(
-                        "word-review",
-                        NoticeKind::Success,
-                        format!("已将 \"{lemma}\" 加入 FSRS 复习队列"),
-                    );
-                } else {
-                    self.toast_keyed(
-                        "word-review",
-                        NoticeKind::Info,
-                        format!("\"{lemma}\" 已在复习队列中，未重复创建"),
-                    );
-                }
-                self.refresh_cards_and_stats();
-                if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
-                    let limit = self.profile.daily_new_words.max(1) as usize;
-                    self.load_wordbook_batch(wb_id, limit);
-                }
-            }
+            } => self.handle_wordbook_event(WordbookEvent::WordAddedToReview {
+                lemma,
+                created_new,
+                word_state,
+            }),
             AppEvent::UnitKeyVocabEnrolled {
                 unit_title,
                 created_count,
                 existing_count,
                 word_states,
-            } => {
-                for ws in word_states {
-                    if let Some(ref mut gs) = self.guided {
-                        gs.vocab_marked.insert(ws.lemma.clone(), ws.state);
-                    }
-                    self.word_states.insert(ws.lemma.clone(), ws);
-                }
-                if let Some(ref mut gs) = self.guided {
-                    gs.words_added_count += created_count;
-                }
-                let msg = if created_count > 0 && existing_count > 0 {
-                    format!(
-                        "「{unit_title}」已新增 {created_count} 张核心词组卡片（{existing_count} 张已在队列中）"
-                    )
-                } else if created_count > 0 {
-                    format!("「{unit_title}」已将 {created_count} 个核心词组全部加入 FSRS 复习")
-                } else {
-                    format!("「{unit_title}」的 {existing_count} 个核心词组均已在复习队列中")
-                };
-                self.toast_keyed(
-                    "unit-vocab-batch",
-                    if created_count > 0 {
-                        NoticeKind::Success
-                    } else {
-                        NoticeKind::Info
-                    },
-                    msg,
-                );
-                self.refresh_cards_and_stats();
-                if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
-                    let limit = self.profile.daily_new_words.max(1) as usize;
-                    self.load_wordbook_batch(wb_id, limit);
-                }
-            }
+            } => self.handle_wordbook_event(WordbookEvent::UnitKeyVocabEnrolled {
+                unit_title,
+                created_count,
+                existing_count,
+                word_states,
+            }),
             AppEvent::LexiconLookupReady {
                 surface,
                 context,
@@ -2207,118 +2033,44 @@ impl AppState {
                 downloaded_bytes,
                 total_bytes,
                 stage,
-            } => {
-                self.settings_draft.ecdict_downloading = true;
-                self.settings_draft.ecdict_download_stage = Some(stage);
-                if let Some(total) = total_bytes
-                    && total > 0
-                {
-                    let pct = ((downloaded_bytes as f64 / total as f64) * 90.0).clamp(0.0, 90.0);
-                    self.settings_draft.ecdict_download_pct = pct as f32;
-                }
-            }
+            } => self.handle_settings_event(SettingsEvent::EcdictDownloadProgress {
+                downloaded_bytes,
+                total_bytes,
+                stage,
+            }),
             AppEvent::EcdictStatusChanged {
                 attached,
                 path,
                 entry_count,
                 message,
-            } => {
-                if message.contains("失败") {
-                    self.logger.warn(&format!(
-                        "ECDICT status (failure) attached={attached}: {message}"
-                    ));
-                } else {
-                    self.logger.info(&format!(
-                        "ECDICT status attached={attached} entries={entry_count:?}: {message}"
-                    ));
-                }
-                self.ecdict_cancel_flag = None;
-                self.settings_draft.ecdict_downloading = false;
-                self.settings_draft.ecdict_download_stage = None;
-                self.settings_draft.ecdict_download_pct = if attached { 100.0 } else { 0.0 };
-                self.ecdict_attached = attached;
-                self.ecdict_entry_count = entry_count;
-                self.resolved_lemmas.clear();
-                self.profile.external_ecdict_path = path;
-                self.settings_draft.ecdict_notice = Some((attached, message.clone()));
-                if attached {
-                    self.toast_keyed("ecdict-status", NoticeKind::Success, message);
-                } else {
-                    self.toast_keyed("ecdict-status", NoticeKind::Info, message);
-                }
-            }
+            } => self.handle_settings_event(SettingsEvent::EcdictStatusChanged {
+                attached,
+                path,
+                entry_count,
+                message,
+            }),
             AppEvent::AiConfigSaved { config, sources } => {
-                self.openai_tts_cooldown_until_ms = 0;
-                self.tts_state.notice = None;
-                let seq = self.local_tts.client().allocate_seq();
-                self.local_tts_notice_watermark_seq = self.local_tts_notice_watermark_seq.max(seq);
-                self.settings_draft.whisper_timeout_secs_edit =
-                    TextEdit::new(config.whisper_timeout_secs.to_string());
-                self.settings_draft
-                    .mark_ai_config_saved_sync(&config, &sources);
-                self.ai_config_sources = sources;
-                if let Ok(client) = AiClient::from_config(config.clone()) {
-                    self.ai = Arc::new(client);
-                }
-                self.ai_config = config;
-                self.toast_keyed(
-                    "ai-config-saved",
-                    NoticeKind::Success,
-                    "已保存 AI 配置至 config.toml",
-                );
+                self.handle_settings_event(SettingsEvent::AiConfigSaved {
+                    config: Box::new(config),
+                    sources: Box::new(sources),
+                });
             }
             AppEvent::AiConnectionTested(res) => {
-                self.settings_draft.test_status = AsyncStatus::Ready(res.clone());
-                self.messages
-                    .success(format!("连接成功：{}（{} ms）", res.model, res.latency_ms));
+                self.handle_settings_event(SettingsEvent::AiConnectionTested(res));
             }
             AppEvent::TtsAudioCached {
                 path,
                 text,
                 line_idx,
                 play_gen,
-            } => {
-                self.tts_bad_cache_pending_delete.remove(&path);
-                if play_gen != self.tts_play_guard.current() {
-                    return;
-                }
-                self.tts_state.notice = None;
-                self.stop_local_tts();
-                let rate = self.profile.tts_rate.clamp(0.5, 1.5);
-                let play_res = self
-                    .hybrid_audio
-                    .lock()
-                    .map_err(|e| e.to_string())
-                    .and_then(|mut hybrid| {
-                        hybrid.set_rate(rate);
-                        hybrid
-                            .play_cached_file_with_line(&path, line_idx)
-                            .map_err(|e| e.to_string())
-                    });
-                match play_res {
-                    Ok(_) => {
-                        self.active_tts_playback = Some(ActiveTtsPlayback {
-                            cache_path: path,
-                            text,
-                            line_idx,
-                            rate,
-                        });
-                        self.listening_is_playing = true;
-                        self.tts_state.active_line_idx = line_idx;
-                    }
-                    Err(err_msg) => {
-                        self.active_tts_playback = Some(ActiveTtsPlayback {
-                            cache_path: path.clone(),
-                            text,
-                            line_idx,
-                            rate,
-                        });
-                        self.handle_audio_player_failure(path, err_msg);
-                    }
-                }
-            }
+            } => self.handle_settings_event(SettingsEvent::TtsAudioCached {
+                path,
+                text,
+                line_idx,
+                play_gen,
+            }),
             AppEvent::TtsBadCacheCleaned(path) => {
-                self.tts_bad_cache_pending_delete.remove(&path);
+                self.handle_settings_event(SettingsEvent::TtsBadCacheCleaned(path));
             }
             AppEvent::ShadowingRecordingCleanup {
                 attempt_id,
@@ -2337,36 +2089,13 @@ impl AppState {
                 text,
                 reason,
                 line_idx,
-            } => {
-                self.logger
-                    .warn(&format!("TTS fallback to local: {reason}"));
-                // Only unrecoverable endpoint/auth errors enter the long cooldown. Transient
-                // failures (429/5xx/timeout/network) were already retried automatically inside
-                // `AiClient`; keep them out of the cooldown so the next click can try again.
-                self.openai_tts_cooldown_until_ms =
-                    if reason.contains("（404）") || reason.contains("鉴权失败") {
-                        now_utc_ms() + 10 * 60 * 1000
-                    } else {
-                        0
-                    };
-                if self.tts_fallback_allowed {
-                    let rate = self.profile.tts_rate.clamp(0.5, 1.5);
-                    self.tts_state.notice = Some(reason.clone());
-                    self.toast_keyed("tts-fallback", NoticeKind::Warning, reason.clone());
-                    let _ = self.speak_local_with_origin(
-                        &text,
-                        rate,
-                        line_idx,
-                        SpeakOrigin::OnlineFallback {
-                            online_reason: reason,
-                        },
-                    );
-                } else {
-                    self.tts_state.notice = Some(reason);
-                }
-            }
+            } => self.handle_settings_event(SettingsEvent::TtsFallbackLocal {
+                text,
+                reason,
+                line_idx,
+            }),
             AppEvent::LocalTts(ev) => {
-                self.apply_local_tts_worker_event(ev);
+                self.handle_settings_event(SettingsEvent::LocalTts(ev));
             }
             AppEvent::MistakeQueueReady { cards } => {
                 self.set_standalone_review_queue(cards);
@@ -2500,7 +2229,7 @@ impl AppState {
                 self.apply_shadowing_missed_words_finished(requested, saved_count, failed_keys);
             }
             AppEvent::TtsCacheCleared(res) => {
-                self.on_tts_cache_cleared(res);
+                self.handle_settings_event(SettingsEvent::TtsCacheCleared(res));
             }
             AppEvent::AsrCancelled { scope, seq } => {
                 self.apply_asr_cancelled(scope, seq);
@@ -2546,32 +2275,13 @@ impl AppState {
                 self.apply_quick_dict_failed(request_seq, message);
             }
             AppEvent::AudioInputDevicesLoaded(devices) => {
-                self.audio_input_devices = devices;
-                if let Some(sel) = self.selected_input_device_id.as_deref()
-                    && !self.audio_input_devices.is_empty()
-                {
-                    let present = self.audio_input_devices.iter().any(|d| d.id() == sel);
-                    if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-                        hybrid
-                            .audio_mut()
-                            .set_input_device(present.then(|| sel.to_owned()));
-                    }
-                }
+                self.handle_settings_event(SettingsEvent::AudioInputDevicesLoaded(devices));
             }
-            AppEvent::AudioInputDeviceSaveResult(result) => match result {
-                Ok(label) => {
-                    self.toast_keyed("mic-selected", NoticeKind::Success, label);
-                }
-                Err(e) => {
-                    self.logger.error(&format!("保存麦克风配置失败: {e}"));
-                    self.messages
-                        .error(format!("麦克风已切换，但写入 config.toml 失败：{e}"));
-                }
-            },
+            AppEvent::AudioInputDeviceSaveResult(result) => {
+                self.handle_settings_event(SettingsEvent::AudioInputDeviceSaveResult(result));
+            }
             AppEvent::AsrInstallProgress { percent, stage } => {
-                self.asr_installing = true;
-                self.asr_install_pct = percent.clamp(0.0, 99.0);
-                self.asr_install_stage = Some(stage);
+                self.handle_settings_event(SettingsEvent::AsrInstallProgress { percent, stage });
             }
             AppEvent::AsrInstallFinished {
                 ok,
@@ -2579,123 +2289,31 @@ impl AppState {
                 message,
                 bin_path,
                 model_path,
-            } => {
-                self.asr_installing = false;
-                self.asr_install_pct = if ok { 100.0 } else { 0.0 };
-                self.asr_install_stage = None;
-                self.asr_cancel_flag = None;
-                self.asr_install_notice = Some((ok, message.clone()));
-                if ok {
-                    if let Some(model) = model_path {
-                        let (cfg, sources) =
-                            AiConfig::load_with_sources(Some(&self.paths.config_path));
-                        if let Ok(client) = AiClient::from_config(cfg.clone()) {
-                            self.ai = Arc::new(client);
-                        }
-                        let bin_written = bin_path.is_some();
-                        if let Some(bin) = bin_path {
-                            self.settings_draft.whisper_cpp_bin_edit =
-                                TextEdit::new(bin.to_string_lossy().into_owned());
-                        }
-                        self.settings_draft.whisper_cpp_model_edit =
-                            TextEdit::new(model.to_string_lossy().into_owned());
-                        let (cur_bin, cur_model) = self.settings_draft.current_whisper_paths();
-                        if bin_written {
-                            self.settings_draft.whisper_paths_baseline.0 = cur_bin;
-                        }
-                        self.settings_draft.whisper_paths_baseline.1 = cur_model;
-                        self.settings_draft.whisper_paths_dirty =
-                            self.settings_draft.current_whisper_paths()
-                                != self.settings_draft.whisper_paths_baseline;
-                        self.selected_whisper_model_tier =
-                            english_storage::WhisperModelTier::infer_from_model_path(Some(&model));
-                        self.ai_config = cfg;
-                        self.ai_config_sources = sources;
-                    }
-                    self.logger
-                        .info(&format!("Offline ASR install succeeded: {message}"));
-                    self.messages.success(message.clone());
-                } else if cancelled {
-                    self.logger
-                        .info(&format!("Offline ASR install cancelled: {message}"));
-                    self.messages.warning(message.clone());
-                } else {
-                    self.logger
-                        .warn(&format!("Offline ASR install failed: {message}"));
-                    self.messages.error(message.clone());
-                }
-            }
+            } => self.handle_settings_event(SettingsEvent::AsrInstallFinished {
+                ok,
+                cancelled,
+                message,
+                bin_path,
+                model_path,
+            }),
             AppEvent::HomebrewWhisperDetectFinished {
                 bin_path,
                 model_path,
                 message,
-            } => {
-                self.homebrew_whisper_detecting = false;
-                self.homebrew_whisper_cancel_flag = None;
-                let ok = bin_path.is_some();
-                self.homebrew_whisper_notice = Some((ok, message.clone()));
-                if let Some(bin) = bin_path {
-                    let (cfg, sources) = AiConfig::load_with_sources(Some(&self.paths.config_path));
-                    if let Ok(client) = AiClient::from_config(cfg.clone()) {
-                        self.ai = Arc::new(client);
-                    }
-                    self.settings_draft.whisper_cpp_bin_edit =
-                        TextEdit::new(bin.to_string_lossy().into_owned());
-                    let model_written = model_path.is_some();
-                    if let Some(model) = model_path {
-                        self.settings_draft.whisper_cpp_model_edit =
-                            TextEdit::new(model.to_string_lossy().into_owned());
-                        self.selected_whisper_model_tier =
-                            english_storage::WhisperModelTier::infer_from_model_path(Some(&model));
-                    }
-                    let (cur_bin, cur_model) = self.settings_draft.current_whisper_paths();
-                    self.settings_draft.whisper_paths_baseline.0 = cur_bin;
-                    if model_written {
-                        self.settings_draft.whisper_paths_baseline.1 = cur_model;
-                    }
-                    self.settings_draft.whisper_paths_dirty =
-                        self.settings_draft.current_whisper_paths()
-                            != self.settings_draft.whisper_paths_baseline;
-                    self.ai_config = cfg;
-                    self.ai_config_sources = sources;
-                    self.logger
-                        .info(&format!("Homebrew whisper-cli detected: {message}"));
-                    self.messages.success(message);
-                } else {
-                    self.logger
-                        .warn(&format!("Homebrew whisper-cli detection missed: {message}"));
-                    self.messages.warning(message);
-                }
-            }
+            } => self.handle_settings_event(SettingsEvent::HomebrewWhisperDetectFinished {
+                bin_path,
+                model_path,
+                message,
+            }),
             AppEvent::WhisperTimeoutSuggestedApplied {
                 config,
                 sources,
                 applied,
-            } => {
-                self.settings_draft.whisper_timeout_secs_edit =
-                    TextEdit::new(config.whisper_timeout_secs.to_string());
-                self.ai_config_sources = sources;
-                if let Ok(client) = AiClient::from_config(config.clone()) {
-                    self.ai = Arc::new(client);
-                }
-                self.ai_config = config;
-                if applied {
-                    self.toast_keyed(
-                        "whisper-timeout-applied",
-                        NoticeKind::Success,
-                        format!(
-                            "已将本地转写超时调整为 {} 秒并写入 config.toml",
-                            crate::asr_manager::SMALL_TIER_RECOMMENDED_TIMEOUT_SECS
-                        ),
-                    );
-                } else {
-                    self.toast_keyed(
-                        "whisper-timeout-applied",
-                        NoticeKind::Info,
-                        "已保留配置文件中的自定义本地转写超时",
-                    );
-                }
-            }
+            } => self.handle_settings_event(SettingsEvent::WhisperTimeoutSuggestedApplied {
+                config: Box::new(config),
+                sources: Box::new(sources),
+                applied,
+            }),
             AppEvent::StartupRecoveryFinished {
                 seq,
                 target_paths,
@@ -2713,15 +2331,17 @@ impl AppState {
                         self.paths = target_paths;
                         self.storage = recovered.storage;
                         self.ai = recovered.ai;
-                        self.ai_config = recovered.ai_config;
-                        self.ai_config_sources = recovered.ai_config_sources;
-                        self.selected_whisper_model_tier =
+                        self.settings.ai_config = recovered.ai_config;
+                        self.settings.ai_config_sources = recovered.ai_config_sources;
+                        self.settings.selected_whisper_model_tier =
                             english_storage::WhisperModelTier::infer_from_model_path(
-                                self.ai_config.whisper_cpp_model.as_deref(),
+                                self.settings.ai_config.whisper_cpp_model.as_deref(),
                             );
-                        self.settings_draft = SettingsDraft::from_config(&self.ai_config);
-                        self.settings_draft
-                            .apply_api_key_source(&self.ai_config_sources);
+                        self.settings.settings_draft =
+                            SettingsDraft::from_config(&self.settings.ai_config);
+                        self.settings
+                            .settings_draft
+                            .apply_api_key_source(&self.settings.ai_config_sources);
                         if let Some(rt) = recovered.runtime {
                             self.runtime = rt;
                             self.runtime_ready = true;
@@ -2770,7 +2390,11 @@ impl AppState {
                 slug,
                 result,
             } => {
-                self.apply_exam_wordbook_scope_applied(req_seq, slug, result);
+                self.handle_wordbook_event(WordbookEvent::ExamScopeApplied {
+                    req_seq,
+                    slug,
+                    result,
+                });
             }
             AppEvent::StudyActiveTimeFlushed {
                 flushed_deltas,
@@ -2839,19 +2463,8 @@ impl AppState {
                         message: message.clone(),
                         retryable,
                     };
-                } else if scope == ErrorScope::AiTest {
-                    self.settings_draft.test_status = AsyncStatus::Error {
-                        message: message.clone(),
-                        retryable,
-                    };
-                } else if scope == ErrorScope::Settings {
-                    // Legacy fallback only; never guess import vs AI-test from import_status.
-                    if self.settings_draft.test_status.is_loading() {
-                        self.settings_draft.test_status = AsyncStatus::Error {
-                            message: message.clone(),
-                            retryable,
-                        };
-                    }
+                } else if scope == ErrorScope::AiTest || scope == ErrorScope::Settings {
+                    self.handle_settings_error(scope, &message, retryable);
                 } else if scope == ErrorScope::Stats {
                     self.backup.export_status = AsyncStatus::Error {
                         message: message.clone(),
@@ -2880,7 +2493,7 @@ impl AppState {
         }
 
         let day_boundary = self.current_day_boundary();
-        let initial_exam_scopes = self.exam_wordbook_scopes.clone();
+        let initial_exam_scopes = self.wordbook.exam_wordbook_scopes.clone();
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<AppSnapshot, String> {
                 let mut st = storage.lock().map_err(|e| e.to_string())?;

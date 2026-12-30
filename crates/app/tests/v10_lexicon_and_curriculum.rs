@@ -93,7 +93,7 @@ fn expanded_curriculum_recommends_matching_goal_and_exam_wordbooks_serve_words_i
     let dir = tempdir().unwrap();
     let mut state = new_state(dir.path());
     assert_eq!(state.curriculum_units.len(), 26);
-    assert_eq!(state.wordbooks.len(), 9);
+    assert_eq!(state.wordbook.wordbooks.len(), 9);
 
     // Learner with A1 level and Immersion goal: with 25 combos covered, recommended unit goal_tag matches.
     state.profile.cefr_level = CefrLevel::A1;
@@ -111,10 +111,11 @@ fn expanded_curriculum_recommends_matching_goal_and_exam_wordbooks_serve_words_i
     // Load first exam wordbook batch via AppState async method.
     state.load_wordbook_batch("cet4-core".to_owned(), 20);
     common::wait_until(&mut state, "cet4 batch loaded", |s| {
-        !s.active_wordbook_batch.is_empty()
-            && s.active_wordbook_batch
+        !s.wordbook.active_wordbook_batch.is_empty()
+            && s.wordbook
+                .active_wordbook_batch
                 .iter()
                 .all(|w| !w.zh_meaning.is_empty())
     });
-    assert!(state.active_wordbook_batch.len() >= 10);
+    assert!(state.wordbook.active_wordbook_batch.len() >= 10);
 }

@@ -326,7 +326,7 @@ impl AppState {
             })
             .collect();
         let target_words: Vec<String> = self
-            .word_states
+            .word_states()
             .values()
             .filter(|s| s.state == WordFamiliarity::Learning)
             .take(5)

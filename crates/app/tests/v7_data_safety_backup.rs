@@ -346,9 +346,9 @@ fn ecdict_failed_or_cancelled_download_never_drops_existing_attached_dict() {
         small_test_opts(),
     );
     common::wait_until(&mut state, "initial ECDICT attached", |s| {
-        !s.settings_draft.ecdict_downloading && s.ecdict_attached
+        !s.settings.settings_draft.ecdict_downloading && s.settings.ecdict_attached
     });
-    assert_eq!(state.ecdict_entry_count, Some(2));
+    assert_eq!(state.settings.ecdict_entry_count, Some(2));
     assert!(
         state
             .storage
@@ -370,15 +370,19 @@ fn ecdict_failed_or_cancelled_download_never_drops_existing_attached_dict() {
         &mut state,
         "corrupt download finished with failure notice",
         |s| {
-            !s.settings_draft.ecdict_downloading
-                && s.settings_draft
+            !s.settings.settings_draft.ecdict_downloading
+                && s.settings
+                    .settings_draft
                     .ecdict_notice
                     .as_ref()
                     .is_some_and(|(_, m)| m.contains("原有词典未受影响"))
         },
     );
-    assert!(state.ecdict_attached, "UI attached flag must stay true");
-    assert_eq!(state.ecdict_entry_count, Some(2));
+    assert!(
+        state.settings.ecdict_attached,
+        "UI attached flag must stay true"
+    );
+    assert_eq!(state.settings.ecdict_entry_count, Some(2));
     assert_eq!(
         state.profile.external_ecdict_path.as_deref(),
         dest_path.to_str()
@@ -403,13 +407,14 @@ fn ecdict_failed_or_cancelled_download_never_drops_existing_attached_dict() {
         bad_hash_opts,
     );
     common::wait_until(&mut state, "hash mismatch finished", |s| {
-        !s.settings_draft.ecdict_downloading
-            && s.settings_draft
+        !s.settings.settings_draft.ecdict_downloading
+            && s.settings
+                .settings_draft
                 .ecdict_notice
                 .as_ref()
                 .is_some_and(|(_, m)| m.contains("SHA-256") || m.contains("原有词典未受影响"))
     });
-    assert!(state.ecdict_attached);
+    assert!(state.settings.ecdict_attached);
     assert!(
         state
             .storage
@@ -423,21 +428,22 @@ fn ecdict_failed_or_cancelled_download_never_drops_existing_attached_dict() {
 
     // 3) Cancel mid-download with existing mounted dictionary -> old stays attached.
     state.download_and_attach_ecdict_from_url(format!("{}/slow.zip", server.base_url));
-    assert!(state.settings_draft.ecdict_downloading);
+    assert!(state.settings.settings_draft.ecdict_downloading);
     std::thread::sleep(Duration::from_millis(60));
     state.cancel_ecdict_download();
     common::wait_until(&mut state, "cancelled download finished", |s| {
-        !s.settings_draft.ecdict_downloading
-            && s.settings_draft
+        !s.settings.settings_draft.ecdict_downloading
+            && s.settings
+                .settings_draft
                 .ecdict_notice
                 .as_ref()
                 .is_some_and(|(_, m)| m.contains("已取消"))
     });
     assert!(
-        state.ecdict_attached,
+        state.settings.ecdict_attached,
         "cancel must not detach previously attached ECDICT"
     );
-    assert_eq!(state.ecdict_entry_count, Some(2));
+    assert_eq!(state.settings.ecdict_entry_count, Some(2));
     assert!(
         state
             .storage

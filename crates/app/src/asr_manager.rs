@@ -15,6 +15,7 @@ use english_storage::{
 use uuid::Uuid;
 
 use crate::events::{AppEvent, ErrorScope};
+use crate::settings::SettingsEvent;
 use crate::state::AppState;
 
 /// Recommended minimum local Whisper timeout (in seconds) when using the `small.en` tier on CPU.
@@ -100,12 +101,12 @@ impl AppState {
     /// Updates the in-memory tier selector ONLY. Never modifies `config.toml` or overwrites any
     /// user-entered custom `whisper_cpp_model` path until the user explicitly clicks apply/download.
     pub fn select_whisper_model_tier(&mut self, tier: WhisperModelTier) {
-        self.selected_whisper_model_tier = tier;
+        self.settings.selected_whisper_model_tier = tier;
     }
 
     pub fn download_and_install_offline_asr(&mut self) {
         let asr_root = self.paths.assets_dir.join("asr");
-        let tier = self.selected_whisper_model_tier;
+        let tier = self.settings.selected_whisper_model_tier;
         let opts = match OfflineAsrInstallOptions::official_for_tier(asr_root.clone(), tier) {
             Some(full) => full,
             None => OfflineAsrInstallOptions::model_only_for_tier(asr_root, tier),
@@ -114,11 +115,11 @@ impl AppState {
     }
 
     pub fn cancel_offline_asr_install(&mut self) {
-        if let Some(flag) = &self.asr_cancel_flag {
+        if let Some(flag) = &self.settings.asr_cancel_flag {
             flag.store(true, Ordering::SeqCst);
-            self.asr_install_stage = Some("正在取消离线转写下载...".to_owned());
+            self.settings.asr_install_stage = Some("正在取消离线转写下载...".to_owned());
         }
-        if let Some(flag) = &self.homebrew_whisper_cancel_flag {
+        if let Some(flag) = &self.settings.homebrew_whisper_cancel_flag {
             flag.store(true, Ordering::SeqCst);
         }
     }
@@ -127,14 +128,14 @@ impl AppState {
         &mut self,
         opts: OfflineAsrInstallOptions,
     ) {
-        if self.asr_installing || self.homebrew_whisper_detecting {
+        if self.settings.asr_installing || self.settings.homebrew_whisper_detecting {
             return;
         }
         let bin_url = opts.bin_url.trim().to_owned();
         let model_url = opts.model_url.trim().to_owned();
         let valid_http = |u: &str| u.starts_with("http://") || u.starts_with("https://");
         if (!opts.model_only && !valid_http(&bin_url)) || !valid_http(&model_url) {
-            self.asr_install_notice = Some((
+            self.settings.asr_install_notice = Some((
                 false,
                 "离线转写下载地址必须是 http:// 或 https:// 开头。".to_owned(),
             ));
@@ -143,15 +144,15 @@ impl AppState {
 
         let asr_root = opts.asr_root.clone();
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        self.asr_cancel_flag = Some(Arc::clone(&cancel_flag));
-        self.asr_installing = true;
-        self.asr_install_pct = 0.0;
-        self.asr_install_stage = Some(if opts.model_only {
+        self.settings.asr_cancel_flag = Some(Arc::clone(&cancel_flag));
+        self.settings.asr_installing = true;
+        self.settings.asr_install_pct = 0.0;
+        self.settings.asr_install_stage = Some(if opts.model_only {
             format!("正在连接模型下载源（{}）...", opts.model_file_name)
         } else {
             "正在连接离线转写下载源...".to_owned()
         });
-        self.asr_install_notice = None;
+        self.settings.asr_install_notice = None;
 
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
@@ -201,7 +202,12 @@ impl AppState {
                                     format!("正在下载 whisper.cpp 程序包（1/2）：{mb:.1} MB..."),
                                 ),
                             };
-                            let _ = tx_b.send(AppEvent::AsrInstallProgress { percent: pct, stage });
+                            let _ = tx_b.send(AppEvent::Settings(
+                                SettingsEvent::AsrInstallProgress {
+                                    percent: pct,
+                                    stage,
+                                },
+                            ));
                             if let Some(w) = &w_b {
                                 w();
                             }
@@ -225,10 +231,10 @@ impl AppState {
                     }
 
                     // 2. Prepare candidate staging without touching existing bin/.
-                    let _ = tx.send(AppEvent::AsrInstallProgress {
+                    let _ = tx.send(AppEvent::Settings(SettingsEvent::AsrInstallProgress {
                         percent: 39.0,
                         stage: "正在解压并校验程序包（旧版本保持可用）...".to_owned(),
-                    });
+                    }));
                     let a_root_p = asr_root.clone();
                     let bin_tmp_p = bin_dl_tmp.clone();
                     let fmt = opts_clean.format;
@@ -257,10 +263,10 @@ impl AppState {
                     }
 
                     // 3. Atomic swap bin directory.
-                    let _ = tx.send(AppEvent::AsrInstallProgress {
+                    let _ = tx.send(AppEvent::Settings(SettingsEvent::AsrInstallProgress {
                         percent: 44.0,
                         stage: "正在原子切换 whisper.cpp 程序目录...".to_owned(),
-                    });
+                    }));
                     let a_root_c = asr_root.clone();
                     let commit_res = tokio::task::spawn_blocking(move || {
                         commit_prepared_whisper_bin(&a_root_c, &mut prepared)
@@ -317,7 +323,10 @@ impl AppState {
                                 ),
                             ),
                         };
-                        let _ = tx_m.send(AppEvent::AsrInstallProgress { percent: pct, stage });
+                        let _ = tx_m.send(AppEvent::Settings(SettingsEvent::AsrInstallProgress {
+                            percent: pct,
+                            stage,
+                        }));
                         if let Some(w) = &w_m {
                             w();
                         }
@@ -335,10 +344,10 @@ impl AppState {
                 }
 
                 // 5. Verify and atomically install model.
-                let _ = tx.send(AppEvent::AsrInstallProgress {
+                let _ = tx.send(AppEvent::Settings(SettingsEvent::AsrInstallProgress {
                     percent: 96.0,
                     stage: "正在校验模型 SHA-256 与 GGML 文件头...".to_owned(),
-                });
+                }));
                 let a_root_m = asr_root.clone();
                 let model_tmp_m = model_dl_tmp.clone();
                 let m_name = opts_clean.model_file_name.clone();
@@ -366,10 +375,10 @@ impl AppState {
                 }
 
                 // 6. Patch ONLY target whisper key(s) in config.toml under shared atomic lock.
-                let _ = tx.send(AppEvent::AsrInstallProgress {
+                let _ = tx.send(AppEvent::Settings(SettingsEvent::AsrInstallProgress {
                     percent: 99.0,
                     stage: "正在写入本地 config.toml 并启用离线转写...".to_owned(),
-                });
+                }));
                 let cfg_p = config_path.clone();
                 let bin_for_cfg = installed_bin.clone();
                 let model_for_cfg = installed_model.clone();
@@ -417,21 +426,21 @@ impl AppState {
                             "已下载并应用离线语音模型：{fname}（仅更新模型路径，未改动 whisper-cli 二进制路径；路径仅保存在 config.toml）"
                         )
                     };
-                    AppEvent::AsrInstallFinished {
+                    AppEvent::Settings(SettingsEvent::AsrInstallFinished {
                         ok: true,
                         cancelled: false,
                         message: msg,
                         bin_path: bin,
                         model_path: Some(model),
-                    }
+                    })
                 }
-                Err((cancelled, msg)) => AppEvent::AsrInstallFinished {
+                Err((cancelled, msg)) => AppEvent::Settings(SettingsEvent::AsrInstallFinished {
                     ok: false,
                     cancelled,
                     message: msg,
                     bin_path: None,
                     model_path: None,
-                },
+                }),
             };
             let _ = tx.send(ev);
             if let Some(w) = waker {
@@ -456,13 +465,13 @@ impl AppState {
         candidates: Vec<PathBuf>,
         probe_timeout: Duration,
     ) {
-        if self.homebrew_whisper_detecting || self.asr_installing {
+        if self.settings.homebrew_whisper_detecting || self.settings.asr_installing {
             return;
         }
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        self.homebrew_whisper_cancel_flag = Some(Arc::clone(&cancel_flag));
-        self.homebrew_whisper_detecting = true;
-        self.homebrew_whisper_notice = None;
+        self.settings.homebrew_whisper_cancel_flag = Some(Arc::clone(&cancel_flag));
+        self.settings.homebrew_whisper_detecting = true;
+        self.settings.homebrew_whisper_notice = None;
 
         let config_path = self.paths.config_path.clone();
         let selected_tier_model = self
@@ -470,7 +479,7 @@ impl AppState {
             .assets_dir
             .join("asr")
             .join("models")
-            .join(self.selected_whisper_model_tier.model_file_name());
+            .join(self.settings.selected_whisper_model_tier.model_file_name());
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
 
@@ -570,16 +579,18 @@ impl AppState {
             .await;
 
             let ev = match outcome {
-                Ok((bin_path, model_path, message)) => AppEvent::HomebrewWhisperDetectFinished {
-                    bin_path,
-                    model_path,
-                    message,
-                },
-                Err(e) => AppEvent::HomebrewWhisperDetectFinished {
+                Ok((bin_path, model_path, message)) => {
+                    AppEvent::Settings(SettingsEvent::HomebrewWhisperDetectFinished {
+                        bin_path,
+                        model_path,
+                        message,
+                    })
+                }
+                Err(e) => AppEvent::Settings(SettingsEvent::HomebrewWhisperDetectFinished {
                     bin_path: None,
                     model_path: None,
                     message: format!("检测 Homebrew whisper-cli 任务异常：{e}"),
-                },
+                }),
             };
             let _ = tx.send(ev);
             if let Some(w) = waker {
@@ -592,8 +603,8 @@ impl AppState {
     /// timeout comes from the built-in default (`ConfigValueSource::Default`) and is `< 300`.
     /// Never overwrites user-configured file (`File`) or environment (`Env`) timeouts.
     pub fn apply_whisper_timeout_suggestion_300(&mut self) {
-        if self.ai_config_sources.whisper_timeout_secs != ConfigValueSource::Default
-            || self.ai_config.whisper_timeout_secs >= SMALL_TIER_RECOMMENDED_TIMEOUT_SECS
+        if self.settings.ai_config_sources.whisper_timeout_secs != ConfigValueSource::Default
+            || self.settings.ai_config.whisper_timeout_secs >= SMALL_TIER_RECOMMENDED_TIMEOUT_SECS
         {
             return;
         }
@@ -632,11 +643,13 @@ impl AppState {
 
             match res {
                 Ok(Ok((config, sources, applied))) => {
-                    let _ = tx.send(AppEvent::WhisperTimeoutSuggestedApplied {
-                        config,
-                        sources,
-                        applied,
-                    });
+                    let _ = tx.send(AppEvent::Settings(
+                        SettingsEvent::WhisperTimeoutSuggestedApplied {
+                            config: Box::new(config),
+                            sources: Box::new(sources),
+                            applied,
+                        },
+                    ));
                 }
                 Ok(Err(message)) => {
                     let _ = tx.send(AppEvent::Error {

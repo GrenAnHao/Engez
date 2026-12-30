@@ -113,7 +113,7 @@ fn builds_views_with_long_dynamic_copy_and_popover_phrases() {
     };
     state.curriculum_units.push(unit.clone());
     state.graded_reader_unit_id = Some(unit.id.clone());
-    state.word_states.insert(
+    state.wordbook.word_states.insert(
         "supercalifragilistic".to_owned(),
         UserWordState {
             lemma: "supercalifragilistic".to_owned(),
@@ -124,7 +124,7 @@ fn builds_views_with_long_dynamic_copy_and_popover_phrases() {
             updated_at: 1,
         },
     );
-    state.active_wordbook_batch.push(LexiconEntry {
+    state.wordbook.active_wordbook_batch.push(LexiconEntry {
         lemma: "station".to_owned(),
         phonetic: Some("/ˈsteɪʃn/".to_owned()),
         pos: Some("n.".to_owned()),
@@ -147,7 +147,7 @@ fn builds_views_with_long_dynamic_copy_and_popover_phrases() {
         context: "Excuse me, where is the nearest subway station?".to_owned(),
         line_idx: 0,
         tok_idx: 7,
-        entry: state.active_wordbook_batch.first().cloned(),
+        entry: state.wordbook.active_wordbook_batch.first().cloned(),
         state: None,
     });
     state.roleplay.active_scenario_id = state.roleplay.scenarios.first().map(|sc| sc.id.clone());

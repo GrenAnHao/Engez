@@ -8,7 +8,8 @@ use crate::views::common::{elevated_card_pad, soft_shadow};
 use crate::views::word_lookup::cefr_tag_color;
 
 fn wordbook_title_for_stage<'a>(s: &'a AppState, stage: &StageProfile) -> &'a str {
-    s.wordbooks
+    s.wordbook
+        .wordbooks
         .iter()
         .find(|w| w.slug == stage.default_wordbook_slug || w.id == stage.default_wordbook_slug)
         .map(|w| w.title.as_str())
@@ -79,7 +80,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             28.0,
             ui,
         ))
-        .children(s.tts_state.notice.as_deref().map(|note| {
+        .children(s.settings.tts_state.notice.as_deref().map(|note| {
             Alert::new(note)
                 .key("onboarding-tts-notice")
                 .alert_type(AlertType::Warning)

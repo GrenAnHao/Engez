@@ -42,13 +42,22 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
 
 fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let needle = s.word_state_search_edit.text.trim().to_ascii_lowercase();
+    let needle = s
+        .wordbook
+        .word_state_search_edit
+        .text
+        .trim()
+        .to_ascii_lowercase();
 
     let mut chips = row().gap(8.0).center_y();
     chips = chips.child(
-        CheckableTag::new("ws-filter-all", "全部", s.word_state_filter.is_none())
-            .on_change(|st: &mut AppState| st.word_state_filter = None)
-            .build(ui),
+        CheckableTag::new(
+            "ws-filter-all",
+            "全部",
+            s.wordbook.word_state_filter.is_none(),
+        )
+        .on_change(|st: &mut AppState| st.wordbook.word_state_filter = None)
+        .build(ui),
     );
     for state in [
         WordFamiliarity::New,
@@ -60,23 +69,23 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
             CheckableTag::new(
                 format!("ws-filter-{}", state.as_str()),
                 state.label_zh(),
-                s.word_state_filter == Some(state),
+                s.wordbook.word_state_filter == Some(state),
             )
-            .on_change(move |st: &mut AppState| st.word_state_filter = Some(state))
+            .on_change(move |st: &mut AppState| st.wordbook.word_state_filter = Some(state))
             .build(ui),
         );
     }
 
     let mut rows_data: Vec<_> = s
-        .word_states
+        .word_states()
         .values()
-        .filter(|ws| s.word_state_filter.is_none_or(|f| ws.state == f))
+        .filter(|ws| s.wordbook.word_state_filter.is_none_or(|f| ws.state == f))
         .filter(|ws| needle.is_empty() || ws.lemma.contains(&needle))
         .collect();
     rows_data.sort_by_key(|ws| std::cmp::Reverse(ws.updated_at));
 
     let total_matched = rows_data.len();
-    let visible_limit = s.word_state_visible_limit.max(60);
+    let visible_limit = s.wordbook.word_state_visible_limit.max(60);
     let shown_count = total_matched.min(visible_limit);
 
     let list_body = if rows_data.is_empty() {
@@ -229,8 +238,11 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
                 Button::new(format!("加载更多（+60，剩余 {remaining} 词）"))
                     .key("ws-load-more")
                     .on_press(|st: &mut AppState| {
-                        st.word_state_visible_limit =
-                            st.word_state_visible_limit.max(60).saturating_add(60);
+                        st.wordbook.word_state_visible_limit = st
+                            .wordbook
+                            .word_state_visible_limit
+                            .max(60)
+                            .saturating_add(60);
                     })
                     .build(ui),
             );
@@ -240,7 +252,7 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
                         .key("ws-show-all")
                         .text_btn()
                         .on_press(move |st: &mut AppState| {
-                            st.word_state_visible_limit = total_matched;
+                            st.wordbook.word_state_visible_limit = total_matched;
                         })
                         .build(ui),
                 );
@@ -256,17 +268,17 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
             .title(if total_matched > shown_count {
                 format!(
                     "词态追踪（共 {} 词，已显示 {shown_count} / {total_matched}）",
-                    s.word_states.len()
+                    s.word_states().len()
                 )
             } else {
-                format!("词态追踪（共 {} 词）", s.word_states.len())
+                format!("词态追踪（共 {} 词）", s.word_states().len())
             })
             .extra(
-                Input::new("ws-search-input", &s.word_state_search_edit)
+                Input::new("ws-search-input", &s.wordbook.word_state_search_edit)
                     .prefix_icon(&icons::SEARCH)
                     .placeholder("搜索单词...")
                     .width(200.0)
-                    .on_edit(|st: &mut AppState| &mut st.word_state_search_edit)
+                    .on_edit(|st: &mut AppState| &mut st.wordbook.word_state_search_edit)
                     .build(ui),
             )
             .child(col().w_full().gap(14.0).child(chips).child(list_body)),

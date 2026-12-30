@@ -601,7 +601,7 @@ fn word_familiarity_write_failure_rolls_back_optimistic_update() {
     }
     common::refresh_and_wait(&mut state);
     assert_eq!(
-        state.word_states.get("familiarollback"),
+        state.wordbook.word_states.get("familiarollback"),
         Some(&initial_ws),
         "initial word state loaded into memory"
     );
@@ -621,7 +621,11 @@ fn word_familiarity_write_failure_rolls_back_optimistic_update() {
         false,
     );
     assert_eq!(
-        state.word_states.get("familiarollback").map(|s| s.state),
+        state
+            .wordbook
+            .word_states
+            .get("familiarollback")
+            .map(|s| s.state),
         Some(WordFamiliarity::Known),
         "familiarity changes optimistically in memory before async write"
     );
@@ -630,7 +634,7 @@ fn word_familiarity_write_failure_rolls_back_optimistic_update() {
         &mut state,
         "failed word state write restores previous snapshot",
         |s| {
-            s.word_states.get("familiarollback") == Some(&initial_ws)
+            s.wordbook.word_states.get("familiarollback") == Some(&initial_ws)
                 && has_toast_containing(s, "词态保存失败")
         },
     );
@@ -658,7 +662,8 @@ fn word_familiarity_write_failure_rolls_back_optimistic_update() {
         false,
     );
     common::wait_until(&mut state, "word state retry succeeds", |s| {
-        s.word_states
+        s.wordbook
+            .word_states
             .get("familiarollback")
             .is_some_and(|ws| ws.state == WordFamiliarity::Known)
             && s.storage
@@ -670,7 +675,7 @@ fn word_familiarity_write_failure_rolls_back_optimistic_update() {
     });
 
     // Case 2: previously absent lemma is removed from map on rollback.
-    state.word_states.remove("brandnewlemma");
+    state.wordbook.word_states.remove("brandnewlemma");
     exec_db_sql(
         &state,
         "CREATE TRIGGER v19_fail_ws_insert2 BEFORE INSERT ON user_word_states
@@ -682,9 +687,10 @@ fn word_familiarity_write_failure_rolls_back_optimistic_update() {
         WordFamiliarity::Learning,
         false,
     );
-    assert!(state.word_states.contains_key("brandnewlemma"));
+    assert!(state.wordbook.word_states.contains_key("brandnewlemma"));
     common::wait_until(&mut state, "absent lemma removed on write failure", |s| {
-        !s.word_states.contains_key("brandnewlemma") && has_toast_containing(s, "词态保存失败")
+        !s.wordbook.word_states.contains_key("brandnewlemma")
+            && has_toast_containing(s, "词态保存失败")
     });
     assert!(
         state

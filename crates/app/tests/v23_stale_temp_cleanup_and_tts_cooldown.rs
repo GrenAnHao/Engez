@@ -169,7 +169,7 @@ fn tts_cooldown_only_for_unrecoverable_errors_and_transient_failures_retry_immed
         },
     );
     assert_eq!(
-        state.openai_tts_cooldown_until_ms, 0,
+        state.settings.openai_tts_cooldown_until_ms, 0,
         "timeout fallback must not set the long cooldown"
     );
     // 429 fallback: still no cooldown.
@@ -181,7 +181,7 @@ fn tts_cooldown_only_for_unrecoverable_errors_and_transient_failures_retry_immed
             line_idx: None,
         },
     );
-    assert_eq!(state.openai_tts_cooldown_until_ms, 0);
+    assert_eq!(state.settings.openai_tts_cooldown_until_ms, 0);
 
     // Unrecoverable 404 fallback: enters the 10-minute cooldown.
     let before = english_app::state::now_utc_ms();
@@ -194,13 +194,13 @@ fn tts_cooldown_only_for_unrecoverable_errors_and_transient_failures_retry_immed
         },
     );
     assert!(
-        state.openai_tts_cooldown_until_ms >= before + 9 * 60 * 1000,
+        state.settings.openai_tts_cooldown_until_ms >= before + 9 * 60 * 1000,
         "404 must set the long cooldown, got {}",
-        state.openai_tts_cooldown_until_ms
+        state.settings.openai_tts_cooldown_until_ms
     );
 
     // Auth failure fallback also enters the long cooldown.
-    state.openai_tts_cooldown_until_ms = 0;
+    state.settings.openai_tts_cooldown_until_ms = 0;
     let before = english_app::state::now_utc_ms();
     send_ev(
         &mut state,
@@ -211,7 +211,7 @@ fn tts_cooldown_only_for_unrecoverable_errors_and_transient_failures_retry_immed
         },
     );
     assert!(
-        state.openai_tts_cooldown_until_ms >= before + 9 * 60 * 1000,
+        state.settings.openai_tts_cooldown_until_ms >= before + 9 * 60 * 1000,
         "auth failure must set the long cooldown"
     );
 }
@@ -716,12 +716,13 @@ fn tts_cache_atomic_write_inflight_dedup_bad_cache_self_heal_and_budget_prune() 
     }
     assert!(
         state
+            .settings
             .tts_state
             .notice
             .as_deref()
             .is_some_and(|n| n.contains("损坏")),
         "expected self-heal notice, got {:?}",
-        state.tts_state.notice
+        state.settings.tts_state.notice
     );
 
     let user_audio = state.paths.audio_dir.join("user-clip.mp3");
@@ -837,17 +838,18 @@ fn tts_cache_atomic_write_inflight_dedup_bad_cache_self_heal_and_budget_prune() 
     );
 
     // ENOENT inside `cache/tts/` (e.g. concurrently cleared) must not trigger corrupt-cache notice.
-    state.tts_state.notice = None;
+    state.settings.tts_state.notice = None;
     let missing_cache = state.paths.tts_cache_dir.join("already-cleared.mp3");
     state.handle_audio_player_failure(missing_cache, "file not found".to_owned());
     assert!(
         state
+            .settings
             .tts_state
             .notice
             .as_deref()
             .is_none_or(|n| !n.contains("损坏")),
         "missing cache file must not misreport corrupt TTS cache, got {:?}",
-        state.tts_state.notice
+        state.settings.tts_state.notice
     );
 
     drop(rt);

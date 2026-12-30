@@ -225,8 +225,7 @@ pub fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupSt
         .map(|e| e.lemma.clone())
         .unwrap_or_else(|| lookup.surface.trim().to_ascii_lowercase());
     let current_state = s
-        .word_states
-        .get(&lemma)
+        .word_state(&lemma)
         .or(lookup.state.as_ref())
         .map(|ws| ws.state)
         .unwrap_or(WordFamiliarity::New);

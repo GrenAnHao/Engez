@@ -452,23 +452,24 @@ fn tts_fallback_hides_raw_json_and_sets_cooldown_cleared_by_config_save() {
         })
         .unwrap();
     state.drain_events();
-    assert!(state.openai_tts_cooldown_until_ms > 1_700_000_000_000_i64);
+    assert!(state.settings.openai_tts_cooldown_until_ms > 1_700_000_000_000_i64);
     assert!(
         state
+            .settings
             .tts_state
             .notice
             .as_deref()
             .is_some_and(|n| n.contains("（404）") && !n.contains('{')),
         "notice={:?}",
-        state.tts_state.notice
+        state.settings.tts_state.notice
     );
 
     state.profile.tts_mode = TtsMode::OpenAi;
     state.speak_english("cooldown bypasses network call");
-    assert!(state.openai_tts_cooldown_until_ms > 1_700_000_000_000_i64);
+    assert!(state.settings.openai_tts_cooldown_until_ms > 1_700_000_000_000_i64);
 
-    let cfg = state.ai_config.clone();
-    let sources = state.ai_config_sources.clone();
+    let cfg = state.settings.ai_config.clone();
+    let sources = state.settings.ai_config_sources.clone();
     state
         .event_tx
         .send(AppEvent::AiConfigSaved {
@@ -478,10 +479,10 @@ fn tts_fallback_hides_raw_json_and_sets_cooldown_cleared_by_config_save() {
         .unwrap();
     state.drain_events();
     assert_eq!(
-        state.openai_tts_cooldown_until_ms, 0,
+        state.settings.openai_tts_cooldown_until_ms, 0,
         "saving AI config clears cooldown"
     );
-    assert_eq!(state.tts_state.notice, None);
+    assert_eq!(state.settings.tts_state.notice, None);
 }
 
 // ── 4. Long unresolved mistake row text wraps inside its compact row ──

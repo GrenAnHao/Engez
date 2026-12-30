@@ -113,7 +113,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 s.reader_lookup_popover.as_ref(),
                 "gr",
                 s.graded_reader_show_translation,
-                s.tts_state.active_line_idx == Some(idx),
+                s.settings.tts_state.active_line_idx == Some(idx),
             )
         });
         col()

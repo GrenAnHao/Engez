@@ -127,7 +127,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 .small(true)
                 .build(ui),
         )
-        .children(s.tts_state.notice.as_deref().map(|note| {
+        .children(s.settings.tts_state.notice.as_deref().map(|note| {
             Alert::new(note)
                 .key("guided-tts-notice")
                 .alert_type(AlertType::Warning)
@@ -176,7 +176,7 @@ fn render_listen_read(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
             gs.lookup_popover.as_ref(),
             "guided-reader",
             gs.show_translation,
-            s.tts_state.active_line_idx == Some(idx),
+            s.settings.tts_state.active_line_idx == Some(idx),
         )
     });
 

@@ -62,7 +62,7 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
     let mut state = new_test_state(dir.path());
 
     // 1. Wordbook spelling error -> spelling_transposition
-    state.active_wordbook_batch = vec![LexiconEntry {
+    state.wordbook.active_wordbook_batch = vec![LexiconEntry {
         lemma: "receive".to_owned(),
         phonetic: None,
         pos: Some("v.".to_owned()),
@@ -512,7 +512,7 @@ fn input_device_config_persists_and_virtual_mic_suggests_physical() {
         "must preserve [ai] after clearing audio key: {raw_after}"
     );
 
-    state.audio_input_devices = vec![
+    state.settings.audio_input_devices = vec![
         english_audio::AudioInputDevice::new(
             "todesk-1",
             "麦克风 (ToDesk Virtual Audio)",

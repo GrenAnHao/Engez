@@ -109,9 +109,9 @@ fn wordbook_batch_stale_seq_and_pending_known_are_filtered() {
     let mut state = new_state(dir.path());
     state.profile.active_wordbook_id = Some("cet4-core".to_owned());
 
-    let s1 = state.wordbook_batch_guard.begin();
-    state.wordbook_latest_req_id = Some("cet4-core".to_owned());
-    let s2 = state.wordbook_batch_guard.begin();
+    let s1 = state.wordbook.batch_guard.begin();
+    state.wordbook.latest_req_id = Some("cet4-core".to_owned());
+    let s2 = state.wordbook.batch_guard.begin();
 
     let progress_a = WordbookProgress {
         wordbook_id: "cet4-core".to_owned(),
@@ -138,7 +138,11 @@ fn wordbook_batch_stale_seq_and_pending_known_are_filtered() {
         },
     );
     assert_eq!(
-        state.active_wordbook_progress.as_ref().map(|p| p.known),
+        state
+            .wordbook
+            .active_wordbook_progress
+            .as_ref()
+            .map(|p| p.known),
         Some(5)
     );
 
@@ -153,7 +157,11 @@ fn wordbook_batch_stale_seq_and_pending_known_are_filtered() {
         },
     );
     assert_eq!(
-        state.active_wordbook_progress.as_ref().map(|p| p.known),
+        state
+            .wordbook
+            .active_wordbook_progress
+            .as_ref()
+            .map(|p| p.known),
         Some(5),
         "older batch seq must not roll back progress"
     );
@@ -161,38 +169,44 @@ fn wordbook_batch_stale_seq_and_pending_known_are_filtered() {
     // In-flight Known word filter: inject synthetic entries by using lookup on real wordbook or
     // verify pending_known gating via a real select_wordbook + mark_word_familiarity flow below.
     state
-        .wordbook_pending_known
+        .wordbook
+        .pending_known
         .insert("filter_me_test".to_owned());
-    assert!(state.wordbook_pending_known.contains("filter_me_test"));
+    assert!(state.wordbook.pending_known.contains("filter_me_test"));
 
     // Real flow: select_wordbook then mark a word Known quickly and verify batch does not contain it.
     common::refresh_and_wait(&mut state);
     state.select_wordbook("a1-survival".to_owned());
     common::wait_until(&mut state, "a1 batch loaded", |s| {
-        !s.active_wordbook_batch.is_empty()
+        !s.wordbook.active_wordbook_batch.is_empty()
     });
-    let target = state.active_wordbook_batch[0].lemma.clone();
+    let target = state.wordbook.active_wordbook_batch[0].lemma.clone();
     state.mark_word_familiarity(
         target.clone(),
         Some(target.clone()),
         WordFamiliarity::Known,
         false,
     );
-    assert!(state.wordbook_pending_known.contains(&target));
+    assert!(state.wordbook.pending_known.contains(&target));
     assert!(
         !state
+            .wordbook
             .active_wordbook_batch
             .iter()
             .any(|e| e.lemma == target),
         "optimistically removed Known word must disappear immediately"
     );
     common::wait_until(&mut state, "WordStateUpdated landed", |s| {
-        s.word_states
+        s.wordbook
+            .word_states
             .get(&target)
             .is_some_and(|ws| ws.state == WordFamiliarity::Known)
-            && !s.wordbook_pending_known.contains(&target)
+            && !s.wordbook.pending_known.contains(&target)
     });
-    assert_eq!(state.word_states[&target].state, WordFamiliarity::Known);
+    assert_eq!(
+        state.wordbook.word_states[&target].state,
+        WordFamiliarity::Known
+    );
 }
 
 #[test]
@@ -223,10 +237,10 @@ fn tts_stop_blocks_late_cached_and_fallback_audio_but_keeps_cooldown_and_notice(
     let dir = tempdir().unwrap();
     let mut state = new_state(dir.path());
 
-    let old_gen = state.tts_play_guard.begin();
-    state.tts_play_guard.current();
+    let old_gen = state.settings.tts_play_guard.begin();
+    state.settings.tts_play_guard.current();
     state.stop_all_audio();
-    assert!(!state.tts_fallback_allowed);
+    assert!(!state.settings.tts_fallback_allowed);
 
     // Late online cached TTS from old generation must be ignored.
     send_ev(
@@ -239,7 +253,7 @@ fn tts_stop_blocks_late_cached_and_fallback_audio_but_keeps_cooldown_and_notice(
         },
     );
     assert!(!state.listening_is_playing);
-    assert_eq!(state.tts_state.active_line_idx, None);
+    assert_eq!(state.settings.tts_state.active_line_idx, None);
 
     // Late fallback after stop updates cooldown & notice but must NOT start local playback.
     send_ev(
@@ -250,9 +264,10 @@ fn tts_stop_blocks_late_cached_and_fallback_audio_but_keeps_cooldown_and_notice(
             line_idx: None,
         },
     );
-    assert!(state.openai_tts_cooldown_until_ms > 1_700_000_000_000_i64);
+    assert!(state.settings.openai_tts_cooldown_until_ms > 1_700_000_000_000_i64);
     assert!(
         state
+            .settings
             .tts_state
             .notice
             .as_deref()
@@ -262,12 +277,12 @@ fn tts_stop_blocks_late_cached_and_fallback_audio_but_keeps_cooldown_and_notice(
         !state.listening_is_playing,
         "stop_all_audio must prevent late fallback from starting local TTS"
     );
-    assert_eq!(state.tts_state.active_line_idx, None);
+    assert_eq!(state.settings.tts_state.active_line_idx, None);
 
     // New user speak intent re-enables fallback allowance and advances generation.
     state.profile.tts_mode = TtsMode::Local;
     state.speak_english("fresh intent");
-    assert!(state.tts_fallback_allowed);
+    assert!(state.settings.tts_fallback_allowed);
 }
 
 #[test]

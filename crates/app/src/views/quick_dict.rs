@@ -47,12 +47,12 @@ pub fn render_drawer(s: &AppState, ui: &UiCtx) -> El {
                 .build(ui),
         )
         .child(
-            Tag::new(if s.ecdict_attached {
+            Tag::new(if s.settings.ecdict_attached {
                 "外接 ECDICT 已挂载"
             } else {
                 "外接 ECDICT 未挂载"
             })
-            .color(if s.ecdict_attached {
+            .color(if s.settings.ecdict_attached {
                 TagColor::Success
             } else {
                 TagColor::Default
@@ -190,7 +190,7 @@ fn render_result(s: &AppState, ui: &UiCtx, res: &QuickDictResult) -> El {
         let actions = Flex::new()
             .wrap(true)
             .gap(FlexGap::Px(8.0))
-            .children((!s.ecdict_attached).then(|| {
+            .children((!s.settings.ecdict_attached).then(|| {
                 Button::new("去挂载完整 ECDICT")
                     .key("quick-dict-goto-ecdict")
                     .primary()
@@ -254,8 +254,7 @@ fn render_result(s: &AppState, ui: &UiCtx, res: &QuickDictResult) -> El {
         .or_else(|| primary_phrase.map(|p| p.phrase.to_ascii_lowercase()))
         .unwrap_or_else(|| res.query.trim().to_ascii_lowercase());
     let current_state = s
-        .word_states
-        .get(&lemma)
+        .word_state(&lemma)
         .or(res.word_state.as_ref())
         .map(|ws| ws.state)
         .unwrap_or(WordFamiliarity::New);

@@ -19,7 +19,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let completed_count = s.completed_units_count();
     let unresolved_count = s.mistakes.iter().filter(|m| !m.resolved).count();
     let unit_progress_vec: Vec<_> = s.unit_progress.values().cloned().collect();
-    let word_states_vec: Vec<_> = s.word_states.values().cloned().collect();
+    let word_states_vec: Vec<_> = s.word_states().values().cloned().collect();
     let now_ms = now_utc_ms();
     let goal = compute_daily_goal_progress_with_boundary(
         now_ms,
