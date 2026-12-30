@@ -7,13 +7,34 @@ use uuid::Uuid;
 
 use crate::events::{AppEvent, ErrorScope, MistakeFailureKind};
 use crate::review::{RatingPersistJob, RecallContext, RecallEffect, RecallHost};
-use crate::state::{AppState, now_utc_ms};
+use crate::state::{AppState, NavRoute, now_utc_ms};
 use crate::state_v2::WarmupAdvanceRollback;
 
 /// Result returned by a rating persistence worker: `(next_due_ms, captured_mistake, mistake_err)`.
 pub type PersistRatingOutcome = Result<(i64, Option<Mistake>, Option<String>), String>;
 
 impl AppState {
+    /// Synchronizes the standalone review queue with updated `self.cards` and `self.plan` after
+    /// `SnapshotLoaded` or `CardsAndStatsRefreshed` (idle rebuild + non-existent card pruning).
+    pub(crate) fn sync_review_queue_after_cards_snapshot(&mut self) {
+        let now_ms = now_utc_ms();
+        let on_review_route = self.route == NavRoute::ReviewQueue;
+        let effects = {
+            let ctx = RecallContext {
+                items: &self.items,
+                cards: &self.cards,
+                builtin_lexicon: &self.builtin_lexicon,
+                curriculum_units: &self.curriculum_units,
+                current_unit_id: None,
+                desired_retention: self.profile.effective_desired_retention(),
+                now_ms,
+            };
+            self.review
+                .sync_after_cards_snapshot(on_review_route, &self.plan, &ctx)
+        };
+        self.execute_recall_effects(RecallHost::StandaloneReview, effects);
+    }
+
     pub(crate) fn next_recall_epoch(&mut self) -> u64 {
         self.next_recall_session_epoch = self.next_recall_session_epoch.wrapping_add(1).max(1);
         self.next_recall_session_epoch

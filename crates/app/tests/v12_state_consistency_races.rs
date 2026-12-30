@@ -1,14 +1,19 @@
 use super::common;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use antd_rune::prelude::*;
+use chrono::Utc;
 use english_ai::AiConfig;
-use english_app::AppState;
-use english_app::events::{AppEvent, CardsAndStatsSnapshot};
+use english_app::events::{AppEvent, CardsAndStatsSnapshot, MistakesSnapshot};
 use english_app::paths::AppPaths;
-use english_core::{Card, CardType};
+use english_app::{AppState, NavRoute};
+use english_core::{
+    Card, CardType, CefrLevel, Item, ItemKind, LearnerProfile, MistakeSource, Rating,
+    WarmupModePreference,
+};
+use rune::TextEdit;
 use tempfile::tempdir;
 use uuid::Uuid;
 
@@ -133,5 +138,306 @@ fn stale_profile_saved_and_stale_snapshots_cannot_roll_back_newer_in_memory_stat
     assert!(
         state.review.recall.queue.iter().all(|c| c.id != ghost_id),
         "deleted card cannot resurrect in review_queue"
+    );
+}
+
+#[test]
+fn mistakes_refreshed_never_overwrites_newer_cards_plan_or_recall_draft() {
+    let dir = tempdir().unwrap();
+    let mut state = new_state(dir.path());
+
+    let item_id = Uuid::new_v4();
+    let card_new = card(Uuid::new_v4(), item_id);
+
+    // Apply a newer CardsAndStatsRefreshed (#200) establishing cards, plan, and review stats.
+    let mut plan = state.plan.clone();
+    plan.due_cards = vec![card_new.clone()];
+    let mut stats = state.stats.clone();
+    stats.reviews_today = 15;
+    stats.streak_days = 6;
+    state
+        .event_tx
+        .send(AppEvent::CardsAndStatsRefreshed(Box::new(
+            CardsAndStatsSnapshot {
+                refresh_id: 200,
+                items: Vec::new(),
+                cards: vec![card_new.clone()],
+                card_counts_by_item: HashMap::from([(item_id, 1usize)]),
+                reviews: Vec::new(),
+                speaking_sessions: Vec::new(),
+                plan: plan.clone(),
+                stats,
+            },
+        )))
+        .unwrap();
+    state.drain_events();
+
+    // Enter active standalone recall and start typing a draft + request a hint.
+    state.set_standalone_review_queue(vec![card_new.clone()]);
+    state.navigate(NavRoute::ReviewQueue);
+    state.review_set_mode(WarmupModePreference::Typing);
+    state.review.recall.input_edit = TextEdit::new("draft in progress");
+    state.review_request_hint();
+    assert_eq!(state.review.recall.hint_level, 1);
+
+    let m_new = english_app::state_mistakes::new_mistake(
+        "he go".to_owned(),
+        "he goes".to_owned(),
+        Some("grammar".to_owned()),
+        MistakeSource::Grammar,
+        None,
+        Some("grammar.agreement".to_owned()),
+        None,
+        None,
+        2_000,
+    );
+    let counts_new = BTreeMap::from([("grammar".to_owned(), 1usize)]);
+    state
+        .event_tx
+        .send(AppEvent::MistakesRefreshed(Box::new(MistakesSnapshot {
+            refresh_id: 201,
+            mistakes: vec![m_new.clone()],
+            unresolved_mistakes_by_error_type: counts_new.clone(),
+        })))
+        .unwrap();
+    // Follow immediately with a stale lower-refresh_id MistakesRefreshed (#50).
+    let m_stale = english_app::state_mistakes::new_mistake(
+        "stale err".to_owned(),
+        "fixed".to_owned(),
+        Some("spelling".to_owned()),
+        MistakeSource::Spelling,
+        None,
+        None,
+        None,
+        None,
+        1_000,
+    );
+    state
+        .event_tx
+        .send(AppEvent::MistakesRefreshed(Box::new(MistakesSnapshot {
+            refresh_id: 50,
+            mistakes: vec![m_stale],
+            unresolved_mistakes_by_error_type: BTreeMap::from([("spelling".to_owned(), 9usize)]),
+        })))
+        .unwrap();
+    state.drain_events();
+
+    // Mistakes updated from #201 (ignoring stale #50).
+    assert_eq!(state.mistakes, vec![m_new]);
+    assert_eq!(state.stats.unresolved_mistakes_by_error_type, counts_new);
+
+    // Cards, plan, review stats, standalone queue, and active recall draft untouched.
+    assert_eq!(state.cards, vec![card_new.clone()]);
+    assert_eq!(state.plan.due_cards, vec![card_new.clone()]);
+    assert_eq!(state.stats.reviews_today, 15);
+    assert_eq!(state.stats.streak_days, 6);
+    assert_eq!(state.review.recall.queue, vec![card_new.clone()]);
+    assert_eq!(
+        state.review.recall.current.as_ref().map(|c| c.id),
+        Some(card_new.id)
+    );
+    assert_eq!(state.review.recall.input_edit.text, "draft in progress");
+    assert_eq!(state.review.recall.hint_level, 1);
+}
+
+#[test]
+fn deleted_card_not_resurrected_by_stale_snapshot_or_optimistic_rollback() {
+    let dir = tempdir().unwrap();
+    let mut state = new_state(dir.path());
+    let now_ms = Utc::now().timestamp_millis();
+
+    // Seed onboarding + two real cards in SQLite so guided warm-up has [c1, c2].
+    let mk_word = |word: &str, due_offset: i64| {
+        let item = Item {
+            id: Uuid::new_v4(),
+            kind: ItemKind::Word,
+            text: word.to_owned(),
+            translation: Some(format!("释义-{word}")),
+            note: None,
+            source_material_id: None,
+            source_segment_id: None,
+            tags: None,
+            created_at: now_ms - 10_000,
+        };
+        let c = Card {
+            id: Uuid::new_v4(),
+            item_id: item.id,
+            card_type: CardType::Word,
+            front: word.to_owned(),
+            back: format!("释义-{word}"),
+            due: now_ms + due_offset,
+            stability: 2.0,
+            difficulty: 5.0,
+            reps: 1,
+            lapses: 0,
+            last_review: None,
+            created_at: now_ms - 10_000,
+        };
+        (item, c)
+    };
+    let (item1, c1) = mk_word("ephemeralalpha", -5_000);
+    let (item2, c2) = mk_word("survivorbeta", -4_000);
+    {
+        let st = state.storage.lock().unwrap();
+        st.upsert_learner_profile(&LearnerProfile {
+            cefr_level: CefrLevel::A1,
+            onboarding_completed: true,
+            updated_at: now_ms,
+            ..LearnerProfile::default()
+        })
+        .unwrap();
+        st.insert_item(&item1).unwrap();
+        st.insert_card(&c1).unwrap();
+        st.insert_item(&item2).unwrap();
+        st.insert_card(&c2).unwrap();
+    }
+    common::refresh_and_wait(&mut state);
+
+    // Put both cards in standalone review and in guided warm-up.
+    state.set_standalone_review_queue(vec![c1.clone(), c2.clone()]);
+    let unit_id = state.curriculum_units[0].id.clone();
+    state.start_guided_session(&unit_id);
+    {
+        let gs = state.guided.as_mut().expect("guided session active");
+        let epoch = gs.recall.session_epoch + 1;
+        let ctx = english_app::review::RecallContext {
+            items: &state.items,
+            cards: &state.cards,
+            builtin_lexicon: &state.builtin_lexicon,
+            curriculum_units: &state.curriculum_units,
+            current_unit_id: Some(unit_id.as_str()),
+            desired_retention: state.profile.effective_desired_retention(),
+            now_ms,
+        };
+        let _ = gs
+            .recall
+            .start_queue(vec![c1.clone(), c2.clone()], epoch, &ctx);
+    }
+
+    // Start optimistic warm-up rating on c1 gated by a channel so it stays in flight while c1 is deleted.
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    state.guided_rate_warmup_card_with_persist(Rating::Good, move |_| {
+        let _ = gate_rx.recv();
+        Err("simulated failure after card deletion".to_owned())
+    });
+    {
+        let gs = state.guided.as_mut().unwrap();
+        assert_eq!(gs.recall.done, 1);
+        assert!(gs.recall.is_card_rating_pending(c1.id));
+        assert_eq!(gs.recall.target_card().map(|c| c.id), Some(c2.id));
+        // User starts typing an answer for c2 while c1's persistence is still in flight.
+        gs.recall.input_edit = TextEdit::new("survivorbeta");
+    }
+
+    // Newer CardsAndStatsRefreshed (#300) arrives without c1 (c1 deleted).
+    let mut plan_only_c2 = state.plan.clone();
+    plan_only_c2.due_cards = vec![c2.clone()];
+    plan_only_c2.new_cards.clear();
+    state
+        .event_tx
+        .send(AppEvent::CardsAndStatsRefreshed(Box::new(
+            CardsAndStatsSnapshot {
+                refresh_id: 300,
+                items: vec![item2.clone()],
+                cards: vec![c2.clone()],
+                card_counts_by_item: HashMap::from([(item2.id, 1usize)]),
+                reviews: Vec::new(),
+                speaking_sessions: Vec::new(),
+                plan: plan_only_c2.clone(),
+                stats: state.stats.clone(),
+            },
+        )))
+        .unwrap();
+    state.drain_events();
+
+    // Standalone review immediately pruned c1 to c2.
+    assert_eq!(
+        state
+            .review
+            .recall
+            .queue
+            .iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>(),
+        vec![c2.id]
+    );
+    assert_eq!(
+        state.review.recall.current.as_ref().map(|c| c.id),
+        Some(c2.id)
+    );
+
+    // Release the failing persistence for deleted c1: rollback must NOT resurrect c1 and must preserve c2's draft!
+    gate_tx.send(()).unwrap();
+    common::wait_until(
+        &mut state,
+        "optimistic failure settled for deleted c1",
+        |s| {
+            s.guided
+                .as_ref()
+                .is_some_and(|gs| !gs.recall.is_card_rating_pending(c1.id))
+        },
+    );
+
+    let gs = state.guided.as_ref().unwrap();
+    assert_eq!(
+        gs.recall.done, 0,
+        "failed optimistic rating must undo its own done increment"
+    );
+    assert_eq!(
+        gs.recall.queue.iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec![c2.id],
+        "deleted card c1 must never be resurrected by optimistic rollback"
+    );
+    assert_eq!(gs.recall.target_card().map(|c| c.id), Some(c2.id));
+    assert_eq!(
+        gs.recall.input_edit.text, "survivorbeta",
+        "in-progress draft on surviving card c2 must not be wiped when deleted c1 fails"
+    );
+
+    // Stale lower-refresh_id CardsAndStatsRefreshed (#10) carrying deleted c1 must also be dropped.
+    let mut stale_plan = state.plan.clone();
+    stale_plan.due_cards = vec![c1.clone(), c2.clone()];
+    state
+        .event_tx
+        .send(AppEvent::CardsAndStatsRefreshed(Box::new(
+            CardsAndStatsSnapshot {
+                refresh_id: 10,
+                items: vec![item1, item2],
+                cards: vec![c1, c2.clone()],
+                card_counts_by_item: HashMap::new(),
+                reviews: Vec::new(),
+                speaking_sessions: Vec::new(),
+                plan: stale_plan,
+                stats: state.stats.clone(),
+            },
+        )))
+        .unwrap();
+    state.drain_events();
+
+    assert_eq!(
+        state.cards.iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec![c2.id]
+    );
+    assert_eq!(
+        state
+            .review
+            .recall
+            .queue
+            .iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>(),
+        vec![c2.id]
+    );
+    assert_eq!(
+        state
+            .guided
+            .as_ref()
+            .unwrap()
+            .recall
+            .queue
+            .iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>(),
+        vec![c2.id]
     );
 }

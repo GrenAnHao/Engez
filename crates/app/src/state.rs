@@ -1331,7 +1331,7 @@ impl AppState {
                 .error(format!("无法启动麦克风录音：{err_msg}"));
             dirty = true;
         } else if let Some((reason, saved_res)) = recorder_interrupted {
-            self.recording_owner = None;
+            let prev_owner = self.recording_owner.take();
             self.speaking_is_recording = false;
             self.speaking_recording_elapsed_ms = 0;
             self.review.recall.is_recording = false;
@@ -1357,8 +1357,30 @@ impl AppState {
                     }
                 }
             } else {
-                if let Ok(abandoned_path) = saved_res {
-                    self.detach_and_reclaim_abandoned_recording(abandoned_path);
+                match saved_res {
+                    Ok(abandoned_path) => {
+                        self.detach_and_reclaim_abandoned_recording(abandoned_path);
+                    }
+                    Err(_) => {
+                        let abandoned_path = match prev_owner {
+                            Some(RecordingOwner::Recall(
+                                crate::review::RecallHost::StandaloneReview,
+                            )) => self.review.recall.voice_audio_path.take(),
+                            Some(RecordingOwner::ReviewSpeaking) => {
+                                self.review.recall.last_recording_path.take()
+                            }
+                            Some(RecordingOwner::Recall(
+                                crate::review::RecallHost::GuidedWarmup,
+                            )) => self
+                                .guided
+                                .as_mut()
+                                .and_then(|gs| gs.recall.voice_audio_path.take()),
+                            _ => None,
+                        };
+                        if let Some(abandoned_path) = abandoned_path {
+                            self.detach_and_reclaim_abandoned_recording(abandoned_path);
+                        }
+                    }
                 }
                 self.messages.warning(format!("麦克风连接中断：{reason}"));
             }
@@ -1603,9 +1625,8 @@ impl AppState {
                     self.speaking_seed_attempted = true;
                     self.seed_speaking_prompts();
                 }
-                self.rebuild_review_queue_if_idle();
                 self.sync_wordbook_quiz_for_current();
-                self.prune_review_queue_to_existing_cards();
+                self.sync_review_queue_after_cards_snapshot();
                 self.prune_guided_recall_to_existing_cards();
                 self.snapshot_seq = self.snapshot_seq.saturating_add(1);
             }
@@ -1621,8 +1642,8 @@ impl AppState {
                 self.speaking_sessions = snap.speaking_sessions;
                 self.plan = snap.plan;
                 // `unresolved_mistakes_by_error_type` is owned by the mistakes pipeline
-                // (`MistakesRefreshed` / `SnapshotLoaded`); `snap.stats` was computed from a
-                // UI-thread clone of `self.mistakes` that may predate newer mistake refreshes.
+                // (`MistakesRefreshed` / `SnapshotLoaded`); `refresh_cards_and_stats` does not
+                // query mistakes so we preserve the already-applied mistake counts here.
                 let unresolved_mistakes_by_error_type =
                     std::mem::take(&mut self.stats.unresolved_mistakes_by_error_type);
                 self.stats = snap.stats;
@@ -1638,8 +1659,7 @@ impl AppState {
                     self.speaking_selected_segment_id = first_prompt.source_segment_id;
                     self.speaking_target_text = first_prompt.text.clone();
                 }
-                self.rebuild_review_queue_if_idle();
-                self.prune_review_queue_to_existing_cards();
+                self.sync_review_queue_after_cards_snapshot();
                 self.prune_guided_recall_to_existing_cards();
             }
             AppEvent::MistakesRefreshed(snap) => {
@@ -3721,21 +3741,6 @@ impl AppState {
         self.set_standalone_review_queue(queue);
     }
 
-    fn rebuild_review_queue_if_idle(&mut self) {
-        if self.route != NavRoute::ReviewQueue && self.review.recall.current.is_none() {
-            let mut seen = HashSet::new();
-            let mut queue = Vec::new();
-            for c in self.plan.due_cards.iter().chain(self.plan.new_cards.iter()) {
-                if seen.insert(c.id) {
-                    queue.push(c.clone());
-                }
-            }
-            self.review.recall.queue = queue;
-            self.review.recall.current = self.review.recall.queue.first().cloned();
-            self.refresh_review_challenge();
-        }
-    }
-
     pub fn rate_current_card(&mut self, rating: english_core::Rating) {
         let now_ms = now_utc_ms();
         let effects = {
@@ -5227,6 +5232,9 @@ impl AppState {
                 Err(e) => {
                     self.review.recall.is_recording = false;
                     self.review.recall.recording_elapsed_ms = 0;
+                    if let Some(abandoned) = self.review.recall.last_recording_path.take() {
+                        self.detach_and_reclaim_abandoned_recording(abandoned);
+                    }
                     self.last_error = Some((ErrorScope::Review, e.clone(), false));
                     self.messages.error(e);
                 }

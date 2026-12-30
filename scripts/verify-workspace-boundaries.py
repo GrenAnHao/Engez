@@ -80,7 +80,15 @@ FORBID_ATTR = re.compile(r"#!\s*\[\s*forbid\s*\(([^)]*)\)\s*\]")
 
 def run_cmd(args: list[str], repo: Path) -> str:
     env = dict(os.environ, CARGO_TERM_COLOR="never")
-    proc = subprocess.run(args, cwd=repo, capture_output=True, text=True, env=env)
+    proc = subprocess.run(
+        args,
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
     if proc.returncode != 0:
         sys.stderr.write(f"Command failed ({proc.returncode}): {' '.join(args)}\n{proc.stderr}\n")
         sys.exit(proc.returncode)
