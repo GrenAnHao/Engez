@@ -150,7 +150,7 @@ fn builds_views_with_long_dynamic_copy_and_popover_phrases() {
         entry: state.active_wordbook_batch.first().cloned(),
         state: None,
     });
-    state.roleplay.active_scenario_id = state.roleplay_scenarios.first().map(|sc| sc.id.clone());
+    state.roleplay.active_scenario_id = state.roleplay.scenarios.first().map(|sc| sc.id.clone());
     state.start_guided_session(&unit.id);
 
     for (route, lib_tab, growth_tab) in [

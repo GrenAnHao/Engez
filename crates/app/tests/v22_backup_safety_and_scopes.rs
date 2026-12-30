@@ -36,12 +36,15 @@ fn error_scope_export_import_aitest_are_isolated_without_cross_guessing() {
         })
         .unwrap();
     state.drain_events();
-    assert!(matches!(state.export_status, AsyncStatus::Error { .. }));
-    assert!(matches!(state.import_status, AsyncStatus::Idle));
+    assert!(matches!(
+        state.backup.export_status,
+        AsyncStatus::Error { .. }
+    ));
+    assert!(matches!(state.backup.import_status, AsyncStatus::Idle));
 
     // Send Import error while export is Ready -> import_status becomes Error, export_status NOT overwritten.
     let exported_path = dir.path().join("keep.json");
-    state.export_status = AsyncStatus::Ready(exported_path.clone());
+    state.backup.export_status = AsyncStatus::Ready(exported_path.clone());
     state
         .event_tx
         .send(AppEvent::Error {
@@ -51,11 +54,14 @@ fn error_scope_export_import_aitest_are_isolated_without_cross_guessing() {
         })
         .unwrap();
     state.drain_events();
-    assert!(matches!(state.import_status, AsyncStatus::Error { .. }));
-    assert!(matches!(state.export_status, AsyncStatus::Ready(ref p) if p == &exported_path));
+    assert!(matches!(
+        state.backup.import_status,
+        AsyncStatus::Error { .. }
+    ));
+    assert!(matches!(state.backup.export_status, AsyncStatus::Ready(ref p) if p == &exported_path));
 
     // AI test failure while import IS loading must NOT turn into "恢复失败" on import_status.
-    state.import_status = AsyncStatus::Loading("正在恢复...".to_owned());
+    state.backup.import_status = AsyncStatus::Loading("正在恢复...".to_owned());
     state.settings_draft.test_status = AsyncStatus::Loading("测试中".to_owned());
     state
         .event_tx
@@ -67,7 +73,7 @@ fn error_scope_export_import_aitest_are_isolated_without_cross_guessing() {
         .unwrap();
     state.drain_events();
     assert!(
-        matches!(state.import_status, AsyncStatus::Loading(_)),
+        matches!(state.backup.import_status, AsyncStatus::Loading(_)),
         "AiTest error must NOT clobber ongoing import_status"
     );
     assert!(matches!(
@@ -86,7 +92,7 @@ fn restore_requires_explicit_confirmation_and_blocks_concurrent_dispatch() {
     let bak_path = dir.path().join("restore-me.json");
     state.export_user_data_to_path(bak_path.clone());
     common::wait_until(&mut state, "json export completed", |s| {
-        matches!(s.export_status, AsyncStatus::Ready(_)) && bak_path.is_file()
+        matches!(s.backup.export_status, AsyncStatus::Ready(_)) && bak_path.is_file()
     });
     // Let background settle.
     std::thread::sleep(Duration::from_millis(50));
@@ -95,38 +101,39 @@ fn restore_requires_explicit_confirmation_and_blocks_concurrent_dispatch() {
     // Picking file only stages pending_restore_path — import_status must stay non-loading (no auto import).
     state.request_backup_restore(bak_path.clone());
     assert_eq!(
-        state.pending_restore_path.as_deref(),
+        state.backup.pending_restore_path.as_deref(),
         Some(bak_path.as_path())
     );
-    assert!(!state.import_status.is_loading());
+    assert!(!state.backup.import_status.is_loading());
 
     // Cancel clears pending without importing.
     state.cancel_pending_backup_restore();
-    assert!(state.pending_restore_path.is_none());
-    assert!(!state.import_status.is_loading());
+    assert!(state.backup.pending_restore_path.is_none());
+    assert!(!state.backup.import_status.is_loading());
 
     // Re-stage and confirm -> actually dispatches import and completes.
     state.request_backup_restore(bak_path.clone());
-    assert!(state.pending_restore_path.is_some());
+    assert!(state.backup.pending_restore_path.is_some());
     state.confirm_pending_backup_restore();
-    assert!(state.pending_restore_path.is_none());
+    assert!(state.backup.pending_restore_path.is_none());
     assert!(
-        state.import_status.is_loading() || matches!(state.import_status, AsyncStatus::Ready(_))
+        state.backup.import_status.is_loading()
+            || matches!(state.backup.import_status, AsyncStatus::Ready(_))
     );
 
     // While import is marked Loading (simulate slow import), concurrent import/export methods all refuse.
-    state.import_status = AsyncStatus::Loading("slow restore in progress".to_owned());
+    state.backup.import_status = AsyncStatus::Loading("slow restore in progress".to_owned());
     state.import_backup_from_path(bak_path.clone());
     state.import_backup_zip_from_path(bak_path.clone());
     state.export_user_data_to_path(dir.path().join("should-not-start.json"));
     state.export_user_data_zip_to_path(dir.path().join("should-not-start.zip"));
     assert!(
-        !state.export_status.is_loading(),
+        !state.backup.export_status.is_loading(),
         "export_status untouched by duplicate import triggers"
     );
     // request_backup_restore also refuses while import Loading:
     state.request_backup_restore(bak_path.clone());
-    assert!(state.pending_restore_path.is_none());
+    assert!(state.backup.pending_restore_path.is_none());
 }
 
 #[test]
@@ -142,9 +149,12 @@ fn export_failure_sets_export_error_and_resolve_mistake_failure_does_not_touch_e
     common::wait_until(
         &mut state,
         "export failure reaches export_status Error",
-        |s| matches!(s.export_status, AsyncStatus::Error { .. }),
+        |s| matches!(s.backup.export_status, AsyncStatus::Error { .. }),
     );
-    assert!(matches!(state.export_status, AsyncStatus::Error { .. }));
+    assert!(matches!(
+        state.backup.export_status,
+        AsyncStatus::Error { .. }
+    ));
     // Old target/backup unrelated preserved; last_error scope must be Export (not Stats).
     assert!(
         state
@@ -156,8 +166,8 @@ fn export_failure_sets_export_error_and_resolve_mistake_failure_does_not_touch_e
     );
 
     // resolve_mistake failure must NOT clobber export_status with an error banner.
-    state.export_status = AsyncStatus::Ready(dir.path().join("good-export.json"));
-    let export_before = state.export_status.clone();
+    state.backup.export_status = AsyncStatus::Ready(dir.path().join("good-export.json"));
+    let export_before = state.backup.export_status.clone();
     // Create trigger failing resolve_mistake UPDATE on mistakes table.
     let conn = rusqlite::Connection::open(&state.paths.db_path).unwrap();
     conn.busy_timeout(Duration::from_secs(5)).unwrap();
@@ -196,7 +206,7 @@ fn export_failure_sets_export_error_and_resolve_mistake_failure_does_not_touch_e
         },
     );
     assert_eq!(
-        format!("{:?}", state.export_status),
+        format!("{:?}", state.backup.export_status),
         format!("{:?}", export_before),
         "resolve_mistake failure must not change export_status"
     );
@@ -225,9 +235,12 @@ fn oversized_json_file_rejected_by_app_without_touching_db() {
     common::wait_until(
         &mut state,
         "oversized file rejected with import Error",
-        |s| matches!(s.import_status, AsyncStatus::Error { .. }),
+        |s| matches!(s.backup.import_status, AsyncStatus::Error { .. }),
     );
-    assert!(matches!(state.import_status, AsyncStatus::Error { .. }));
+    assert!(matches!(
+        state.backup.import_status,
+        AsyncStatus::Error { .. }
+    ));
     assert_eq!(
         state
             .storage
@@ -239,8 +252,8 @@ fn oversized_json_file_rejected_by_app_without_touching_db() {
         items_before
     );
     assert!(
-        format!("{:?}", state.import_status).contains("超过上限"),
+        format!("{:?}", state.backup.import_status).contains("超过上限"),
         "status={:?}",
-        state.import_status
+        state.backup.import_status
     );
 }

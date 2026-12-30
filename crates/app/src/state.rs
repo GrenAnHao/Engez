@@ -15,27 +15,28 @@ use english_audio::{
     HybridAudioPlayer, LocalTtsService, LocalTtsServiceConfig, SpeakOrigin, TtsEngine,
 };
 use english_core::{
-    Card, CardType, CefrLevel, CurriculumUnit, DailyPlan, DailyPlanInput, DialogueSession,
-    DictationDiff, ExamWordbookScopes, Item, ItemKind, LearnerProfile, LexiconEntry,
-    ListeningCardFront, Material, MaterialSourceType, Mistake, MistakeSource, PlacementQuestion,
-    Review, RoleplayScenario, Segment, SpeakingSession, StudyStats, UnitProgress, UserWordState,
-    WordFamiliarity, Wordbook, build_daily_plan, compare_dictation,
-    compute_study_stats_with_boundary, exam_wordbook_scopes_from_raw_strings, infer_card_type,
-    parse_subtitles,
+    Card, CardType, CefrLevel, CurriculumUnit, DailyPlan, DailyPlanInput, DictationDiff,
+    ExamWordbookScopes, Item, ItemKind, LearnerProfile, LexiconEntry, ListeningCardFront, Material,
+    MaterialSourceType, Mistake, MistakeSource, PlacementQuestion, Review, Segment,
+    SpeakingSession, StudyStats, UnitProgress, UserWordState, WordFamiliarity, Wordbook,
+    build_daily_plan, compare_dictation, compute_study_stats_with_boundary,
+    exam_wordbook_scopes_from_raw_strings, infer_card_type, parse_subtitles,
 };
-use english_storage::{ImportBackupReport, Storage, WordbookProgress, seeds};
+use english_storage::{Storage, WordbookProgress, seeds};
 use rune::{FakeMicrophone, TextEdit, Tx, Waker};
 use uuid::Uuid;
 
+use crate::backup::{BackupDomainState, BackupEvent};
 use crate::events::{AppEvent, AppSnapshot, AsyncStatus, ErrorScope, RecoveredStartup};
 use crate::paths::{AppPaths, wav_duration_ms};
 use crate::review::ReviewDomainState;
+use crate::roleplay::{RoleplayEvent, RoleplayState};
 use crate::state_mistakes::MistakesUiState;
 use crate::state_phonetics::PhoneticsState;
 use crate::state_shadowing::ShadowingState;
 use crate::state_v2::{
-    GradedListeningState, GuidedSessionState, OnboardingState, RoleplayState, SettingsDraft,
-    TtsRuntimeState, WordLookupState,
+    GradedListeningState, GuidedSessionState, OnboardingState, SettingsDraft, TtsRuntimeState,
+    WordLookupState,
 };
 use crate::wordbook_study::WordbookStudyState;
 
@@ -287,7 +288,6 @@ pub struct AppState {
     // v2 bundled read-only seeds & cached snapshots
     pub placement_bank: Vec<PlacementQuestion>,
     pub builtin_lexicon: Vec<LexiconEntry>,
-    pub roleplay_scenarios: Vec<RoleplayScenario>,
     pub wordbooks: Vec<Wordbook>,
     pub exam_wordbook_scopes: ExamWordbookScopes,
     pub(crate) applied_exam_wordbook_scopes: ExamWordbookScopes,
@@ -303,7 +303,6 @@ pub struct AppState {
     pub unit_progress: HashMap<String, UnitProgress>,
     pub word_states: HashMap<String, UserWordState>,
     pub resolved_lemmas: HashMap<String, String>,
-    pub dialogue_sessions: Vec<DialogueSession>,
     pub ecdict_attached: bool,
     pub ecdict_entry_count: Option<usize>,
     pub ecdict_cancel_flag: Option<Arc<AtomicBool>>,
@@ -319,10 +318,8 @@ pub struct AppState {
     pub lexicon_count: usize,
     pub asr_speaking: TranscribeSlot,
     pub asr_guided: TranscribeSlot,
-    pub asr_roleplay: TranscribeSlot,
     pub asr_shadowing: TranscribeSlot,
     pub tts_cache_clearing: bool,
-    pub pending_deletions: usize,
 
     // v2 Learn roadmap & AI custom lesson generator
     pub roadmap_cefr_filter: Option<CefrLevel>,
@@ -405,8 +402,6 @@ pub struct AppState {
     pub wordbook_latest_req_id: Option<String>,
     pub wordbook_apply_watermark: u64,
     pub wordbook_pending_known: HashSet<String>,
-    pub roleplay_session_guard: crate::LatestRequestGuard,
-    pub roleplay_turn_guard: crate::LatestRequestGuard,
     pub wordbook_study: WordbookStudyState,
     pub recording_level: f32,
     pub recorder_starting: bool,
@@ -453,14 +448,8 @@ pub struct AppState {
 
     pub recording_owner: Option<RecordingOwner>,
 
-    // JSON/ZIP export & restore state
-    pub export_status: AsyncStatus<PathBuf>,
-    pub import_status: AsyncStatus<ImportBackupReport>,
-    pub pending_restore_path: Option<PathBuf>,
-    /// Session-only toggle for bundling referenced external audio copies into ZIP backups.
-    /// Defaults to `false` on every launch and is never persisted to config.toml or SQLite.
-    pub include_external_audio_in_zip: bool,
-    pub(crate) backup_cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    // Domain-owned JSON/ZIP backup, restore confirmation & deletion state
+    pub backup: BackupDomainState,
 
     // Foreground active study time runtime
     pub active_study: crate::state_study_time::ActiveStudyRuntime,
@@ -696,7 +685,6 @@ impl AppState {
             onboarding: OnboardingState::default(),
             placement_bank,
             builtin_lexicon,
-            roleplay_scenarios,
             wordbooks: Vec::new(),
             exam_wordbook_scopes: initial_exam_scopes.clone(),
             applied_exam_wordbook_scopes: initial_exam_scopes,
@@ -711,7 +699,6 @@ impl AppState {
             unit_progress: HashMap::new(),
             word_states: HashMap::new(),
             resolved_lemmas: HashMap::new(),
-            dialogue_sessions: Vec::new(),
             ecdict_attached: false,
             ecdict_entry_count: None,
             ecdict_cancel_flag: None,
@@ -727,10 +714,8 @@ impl AppState {
             lexicon_count: 0,
             asr_speaking: TranscribeSlot::default(),
             asr_guided: TranscribeSlot::default(),
-            asr_roleplay: TranscribeSlot::default(),
             asr_shadowing: TranscribeSlot::default(),
             tts_cache_clearing: false,
-            pending_deletions: 0,
             roadmap_cefr_filter: None,
             custom_unit_prompt_edit: TextEdit::default(),
             custom_unit_status: AsyncStatus::Idle,
@@ -741,7 +726,7 @@ impl AppState {
             lookup_return_to: None,
             openai_tts_cooldown_until_ms: 0,
             graded_listening: GradedListeningState::default(),
-            roleplay: RoleplayState::default(),
+            roleplay: RoleplayState::with_scenarios(roleplay_scenarios),
             word_state_filter: None,
             word_state_search_edit: TextEdit::default(),
             word_state_visible_limit: 60,
@@ -797,8 +782,6 @@ impl AppState {
             wordbook_latest_req_id: None,
             wordbook_apply_watermark: 0,
             wordbook_pending_known: HashSet::new(),
-            roleplay_session_guard: crate::LatestRequestGuard::new(),
-            roleplay_turn_guard: crate::LatestRequestGuard::new(),
             vocab_kind_filter: None,
             vocab_tag_edit: TextEdit::default(),
             selected_vocab_item_id: None,
@@ -837,11 +820,7 @@ impl AppState {
             recorder_starting: false,
             audio_input_devices: Vec::new(),
             selected_input_device_id,
-            export_status: AsyncStatus::Idle,
-            import_status: AsyncStatus::Idle,
-            pending_restore_path: None,
-            include_external_audio_in_zip: false,
-            backup_cancel_flag: None,
+            backup: BackupDomainState::default(),
             active_study,
         }
     }
@@ -1509,7 +1488,7 @@ impl AppState {
                 self.curriculum_units = snap.curriculum_units;
                 self.unit_progress = snap.unit_progress;
                 self.word_states = snap.word_states;
-                self.dialogue_sessions = snap.dialogue_sessions;
+                self.roleplay.dialogue_sessions = snap.dialogue_sessions;
                 self.ecdict_attached = snap.ecdict_attached;
                 self.ecdict_entry_count = snap.ecdict_entry_count;
                 self.lexicon_count = snap.lexicon_count;
@@ -1582,15 +1561,8 @@ impl AppState {
                 if self.graded_listening.unit_id.is_none() {
                     self.graded_listening.unit_id = self.recommended_unit().map(|u| u.id.clone());
                 }
-                if self.roleplay.active_scenario_id.is_none()
-                    && let Some(sc) = self
-                        .roleplay_scenarios
-                        .iter()
-                        .find(|sc| sc.cefr == self.profile.cefr_level)
-                        .or_else(|| self.roleplay_scenarios.first())
-                {
-                    self.roleplay.active_scenario_id = Some(sc.id.clone());
-                }
+                self.roleplay
+                    .ensure_default_scenario(self.profile.cefr_level);
 
                 if self.active_material_id.is_none() {
                     self.active_material_id = self
@@ -1973,21 +1945,10 @@ impl AppState {
                 self.refresh_mistakes();
             }
             AppEvent::DataExported(path) => {
-                self.backup_cancel_flag = None;
-                self.logger
-                    .info(&format!("JSON backup exported to {}", path.display()));
-                self.export_status = AsyncStatus::Ready(path.clone());
-                self.messages
-                    .success(format!("数据已导出至 {}", path.display()));
+                self.handle_backup_event(BackupEvent::DataExported(path));
             }
             AppEvent::BackupImported(report) => {
-                self.backup_cancel_flag = None;
-                let summary = report.summary_zh();
-                self.logger
-                    .info(&format!("JSON backup imported: {summary}"));
-                self.import_status = AsyncStatus::Ready(report);
-                self.messages.success(format!("备份恢复完成：{summary}"));
-                self.refresh_all();
+                self.handle_backup_event(BackupEvent::BackupImported(report));
             }
             AppEvent::ZipBackupExported {
                 path,
@@ -1996,34 +1957,13 @@ impl AppState {
                 skipped_external_audio_files,
                 include_external_audio,
             } => {
-                self.backup_cancel_flag = None;
-                self.logger.info(&format!(
-                    "ZIP backup exported (audio={audio_files}, external_audio={external_audio_files}, skipped_external={skipped_external_audio_files}, include_external={include_external_audio}) to {}",
-                    path.display()
-                ));
-                self.export_status = AsyncStatus::Ready(path);
-                let msg = if include_external_audio {
-                    if external_audio_files > 0 && skipped_external_audio_files > 0 {
-                        format!(
-                            "完整 ZIP 备份已导出（含 {audio_files} 个个人音频、{external_audio_files} 个外部音频副本，跳过 {skipped_external_audio_files} 个超预算或不可读外部文件）"
-                        )
-                    } else if external_audio_files > 0 {
-                        format!(
-                            "完整 ZIP 备份已导出（含 {audio_files} 个个人音频、{external_audio_files} 个外部音频副本）"
-                        )
-                    } else if skipped_external_audio_files > 0 {
-                        format!(
-                            "完整 ZIP 备份已导出（含 {audio_files} 个个人音频，0 个外部音频副本被复制，跳过 {skipped_external_audio_files} 个超预算或不可读外部文件）"
-                        )
-                    } else {
-                        format!(
-                            "完整 ZIP 备份已导出（含 {audio_files} 个个人音频，无外部音频副本被复制）"
-                        )
-                    }
-                } else {
-                    format!("完整 ZIP 备份已导出（含 {audio_files} 个个人音频文件）")
-                };
-                self.messages.success(msg);
+                self.handle_backup_event(BackupEvent::ZipBackupExported {
+                    path,
+                    audio_files,
+                    external_audio_files,
+                    skipped_external_audio_files,
+                    include_external_audio,
+                });
             }
             AppEvent::ZipBackupImported {
                 report,
@@ -2032,42 +1972,19 @@ impl AppState {
                 extracted_external_audio,
                 skipped_external_audio,
             } => {
-                self.backup_cancel_flag = None;
-                self.logger.info(&format!(
-                    "ZIP backup imported: extracted_audio={extracted_audio}, skipped_audio={skipped_audio}, extracted_external_audio={extracted_external_audio}, skipped_external_audio={skipped_external_audio}, records={}",
-                    report.summary_zh()
-                ));
-                self.import_status = AsyncStatus::Ready(report);
-                let msg = if extracted_external_audio > 0 || skipped_external_audio > 0 {
-                    format!(
-                        "ZIP 备份恢复完成：个人音频新增 {extracted_audio} 个、跳过已存在 {skipped_audio} 个；外部音频副本恢复 {extracted_external_audio} 个、复用已存在 {skipped_external_audio} 个；本机较新记录已保留"
-                    )
-                } else {
-                    format!(
-                        "ZIP 备份恢复完成：新增 {extracted_audio} 个音频文件、跳过已存在 {skipped_audio} 个；本机较新记录已保留"
-                    )
-                };
-                self.messages.success(msg);
-                self.refresh_all();
+                self.handle_backup_event(BackupEvent::ZipBackupImported {
+                    report,
+                    extracted_audio,
+                    skipped_audio,
+                    extracted_external_audio,
+                    skipped_external_audio,
+                });
             }
             AppEvent::BackupTransferProgress { is_import, message } => {
-                if is_import {
-                    if self.import_status.is_loading() {
-                        self.import_status = AsyncStatus::Loading(message);
-                    }
-                } else if self.export_status.is_loading() {
-                    self.export_status = AsyncStatus::Loading(message);
-                }
+                self.handle_backup_event(BackupEvent::TransferProgress { is_import, message });
             }
             AppEvent::BackupTransferCancelled { is_import } => {
-                self.backup_cancel_flag = None;
-                if is_import {
-                    self.import_status = AsyncStatus::Idle;
-                    self.messages.info("已取消备份恢复");
-                } else {
-                    self.export_status = AsyncStatus::Idle;
-                    self.messages.info("已取消备份导出");
-                }
+                self.handle_backup_event(BackupEvent::TransferCancelled { is_import });
             }
             AppEvent::ProfileSaved {
                 profile,
@@ -2256,47 +2173,35 @@ impl AppState {
                 self.curriculum_units.push(unit);
                 self.messages.success(format!("已生成 AI 定制课：{title}"));
             }
+            AppEvent::Roleplay(ev) => self.handle_roleplay_event(ev),
+            AppEvent::Backup(ev) => self.handle_backup_event(ev),
             AppEvent::RoleplaySessionStarted {
                 session,
                 turns,
                 request_seq,
-            } => {
-                if !self.roleplay_session_guard.is_current(request_seq) {
-                    return;
-                }
-                self.roleplay.session = Some(session.clone());
-                self.roleplay.turns = turns;
-                self.dialogue_sessions.insert(0, session);
-            }
+            } => self.handle_roleplay_event(RoleplayEvent::SessionStarted {
+                session,
+                turns,
+                request_seq,
+            }),
             AppEvent::RoleplayReplyReady {
                 session_id,
                 user_turn,
                 assistant_turn,
                 reply,
                 request_seq,
-            } => {
-                if self.roleplay.session.as_ref().map(|s| s.id) == Some(session_id)
-                    && self.roleplay_turn_guard.is_current(request_seq)
-                    && !self.roleplay.turns.iter().any(|t| t.id == user_turn.id)
-                {
-                    self.roleplay.turns.push(user_turn);
-                    self.roleplay.turns.push(assistant_turn);
-                    self.roleplay.reply_status = AsyncStatus::Ready(reply);
-                }
-            }
+            } => self.handle_roleplay_event(RoleplayEvent::ReplyReady {
+                session_id,
+                user_turn: Box::new(user_turn),
+                assistant_turn: Box::new(assistant_turn),
+                reply: Box::new(reply),
+                request_seq,
+            }),
             AppEvent::RoleplayTranscribed { transcript, seq } => {
-                if !self.asr_roleplay.is_current(seq) {
-                    return;
-                }
-                self.roleplay.reply_status = AsyncStatus::Idle;
-                self.roleplay.input_edit = TextEdit::new(&transcript);
-                self.send_roleplay_turn(transcript);
+                self.handle_roleplay_event(RoleplayEvent::Transcribed { transcript, seq });
             }
             AppEvent::RoleplayIssueSaveFailed { key, message } => {
-                self.roleplay.saved_issue_keys.remove(&key);
-                self.logger
-                    .error(&format!("口语问题保存失败已释放重试占位: {message}"));
-                self.messages.error(message);
+                self.handle_roleplay_event(RoleplayEvent::IssueSaveFailed { key, message });
             }
             AppEvent::EcdictDownloadProgress {
                 downloaded_bytes,
@@ -2615,17 +2520,18 @@ impl AppState {
                 self.apply_shadowing_asr_failed(attempt_id, seq, message);
             }
             AppEvent::UserRecordsDeleted(summary) => {
-                self.apply_user_records_deleted(summary);
+                self.handle_backup_event(BackupEvent::UserRecordsDeleted(summary));
             }
             AppEvent::UserRecordDeleteFailed {
                 scope,
                 message,
                 retryable,
             } => {
-                self.logger.warn(&format!(
-                    "User record deletion failed ({scope:?}, retryable={retryable}): {message}"
-                ));
-                self.apply_user_record_delete_failed(scope, message, retryable);
+                self.handle_backup_event(BackupEvent::UserRecordDeleteFailed {
+                    scope,
+                    message,
+                    retryable,
+                });
             }
             AppEvent::QuickDictReady {
                 request_seq,
@@ -2922,14 +2828,14 @@ impl AppState {
                         retryable,
                     };
                 } else if scope == ErrorScope::Export {
-                    self.backup_cancel_flag = None;
-                    self.export_status = AsyncStatus::Error {
+                    self.backup.cancel_flag = None;
+                    self.backup.export_status = AsyncStatus::Error {
                         message: message.clone(),
                         retryable,
                     };
                 } else if scope == ErrorScope::Import {
-                    self.backup_cancel_flag = None;
-                    self.import_status = AsyncStatus::Error {
+                    self.backup.cancel_flag = None;
+                    self.backup.import_status = AsyncStatus::Error {
                         message: message.clone(),
                         retryable,
                     };
@@ -2947,7 +2853,7 @@ impl AppState {
                         };
                     }
                 } else if scope == ErrorScope::Stats {
-                    self.export_status = AsyncStatus::Error {
+                    self.backup.export_status = AsyncStatus::Error {
                         message: message.clone(),
                         retryable,
                     };
@@ -4680,67 +4586,6 @@ impl AppState {
         self.run_speaking_pipeline(item_id, target, path, None);
     }
 
-    pub fn roleplay_toggle_recording(&mut self) {
-        if self.speaking_is_recording {
-            let stop_res = self
-                .hybrid_audio
-                .lock()
-                .map_err(|e| e.to_string())
-                .and_then(|mut h| h.audio_mut().stop_recording().map_err(|e| e.to_string()));
-            self.recording_owner = None;
-            self.speaking_is_recording = false;
-            self.speaking_recording_elapsed_ms = 0;
-            self.recorder_starting = false;
-            self.recording_level = 0.0;
-            match stop_res {
-                Ok(path) => self.finish_roleplay_recording(path, false),
-                Err(e) => {
-                    self.messages.warning(e);
-                }
-            }
-        } else if let Err(e) = self.paths.ensure_dirs() {
-            self.messages.warning(e.to_string());
-        } else {
-            let out = self.paths.next_recording_path();
-            let start_res = self
-                .hybrid_audio
-                .lock()
-                .map_err(|e| e.to_string())
-                .and_then(|mut h| {
-                    h.audio_mut()
-                        .start_recording(&out)
-                        .map_err(|e| e.to_string())
-                });
-            match start_res {
-                Ok(()) => {
-                    self.recording_owner = Some(RecordingOwner::Roleplay);
-                    self.speaking_is_recording = true;
-                    self.speaking_recording_elapsed_ms = 0;
-                    self.recording_level = 0.0;
-                }
-                Err(e) => {
-                    self.messages.warning(e);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn finish_roleplay_recording(&mut self, path: PathBuf, auto_stopped: bool) {
-        let old_audio = self.roleplay.last_audio_path.replace(path.clone());
-        self.reclaim_unreferenced_owned_recordings(old_audio);
-        if self.ai.has_asr_backend() {
-            self.transcribe_and_send_roleplay_audio(path);
-        } else if !auto_stopped {
-            if self.ai.has_api_key() {
-                self.messages.info(
-                    "录音完成，可回放自查或文字发送（当前接口不支持远端 Whisper，配置本地 whisper.cpp 后可自动转写）",
-                );
-            } else {
-                self.messages.success("离线录音完成，可点击回放自查");
-            }
-        }
-    }
-
     pub(crate) fn handle_recorder_auto_stopped(
         &mut self,
         saved_path: PathBuf,
@@ -5304,54 +5149,6 @@ impl AppState {
     pub fn open_speaking_from_plan(&mut self, item_id: Uuid) {
         self.navigate(NavRoute::Practice(PracticeTab::Speaking));
         self.select_speaking_prompt_item(item_id);
-    }
-
-    pub fn export_all_data_to_path(&mut self, out_path: PathBuf) {
-        if self.export_status.is_loading() || self.import_status.is_loading() {
-            self.messages
-                .warning("当前有导入或导出正在进行，请稍后再导出");
-            return;
-        }
-        self.export_status = AsyncStatus::Loading("正在导出全部数据...".to_owned());
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-
-        self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-                let export = {
-                    let st = storage.lock().map_err(|e| e.to_string())?;
-                    st.export_all(now_utc_ms()).map_err(|e| e.to_string())?
-                };
-                english_storage::write_database_export_json_to_path(&export, &out_path)
-                    .map_err(|e| e.to_string())?;
-                Ok(out_path)
-            })
-            .await;
-
-            match res {
-                Ok(Ok(path)) => {
-                    let _ = tx.send(AppEvent::DataExported(path));
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Export,
-                        message,
-                        retryable: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Export,
-                        message: e.to_string(),
-                        retryable: true,
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
     }
 }
 

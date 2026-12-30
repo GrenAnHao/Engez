@@ -215,7 +215,7 @@ fn app_zip_export_import_roundtrip_and_json_pre_import_snapshot() {
     let json_path = dir_a.path().join("export.json");
     state_a.export_user_data_to_path(json_path.clone());
     common::wait_until(&mut state_a, "JSON export done", |s| {
-        matches!(s.export_status, AsyncStatus::Ready(_))
+        matches!(s.backup.export_status, AsyncStatus::Ready(_))
     });
     assert!(json_path.is_file());
     let json_text = std::fs::read_to_string(&json_path).unwrap();
@@ -225,7 +225,7 @@ fn app_zip_export_import_roundtrip_and_json_pre_import_snapshot() {
     let zip_path = dir_a.path().join("full-backup.zip");
     state_a.export_user_data_zip_to_path(zip_path.clone());
     common::wait_until(&mut state_a, "ZIP export done", |s| {
-        matches!(s.export_status, AsyncStatus::Ready(_))
+        matches!(s.backup.export_status, AsyncStatus::Ready(_))
     });
     assert!(zip_path.is_file());
 
@@ -234,16 +234,19 @@ fn app_zip_export_import_roundtrip_and_json_pre_import_snapshot() {
     let mut state_b = new_state(dir_b.path());
     assert!(state_b.materials.is_empty());
     state_b.import_backup_zip_from_path(zip_path.clone());
-    assert!(matches!(state_b.import_status, AsyncStatus::Loading(_)));
+    assert!(matches!(
+        state_b.backup.import_status,
+        AsyncStatus::Loading(_)
+    ));
     common::wait_until(
         &mut state_b,
         "ZIP import done and snapshot refreshed",
         |s| {
-            matches!(s.import_status, AsyncStatus::Ready(_))
+            matches!(s.backup.import_status, AsyncStatus::Ready(_))
                 && s.materials.iter().any(|m| m.id == mat_id)
         },
     );
-    if let AsyncStatus::Ready(rep) = &state_b.import_status {
+    if let AsyncStatus::Ready(rep) = &state_b.backup.import_status {
         assert!(rep.materials >= 1, "ZIP import report records materials");
     } else {
         panic!("expected Ready import status");
@@ -277,7 +280,7 @@ fn app_zip_export_import_roundtrip_and_json_pre_import_snapshot() {
     // JSON restore on state_a also produces .pre-import.bak and preserves .v5 db open.
     state_a.import_backup_from_path(json_path);
     common::wait_until(&mut state_a, "JSON import done", |s| {
-        matches!(s.import_status, AsyncStatus::Ready(_))
+        matches!(s.backup.import_status, AsyncStatus::Ready(_))
     });
     assert!(
         state_a
@@ -537,7 +540,7 @@ fn backup_settings_card_external_switch_renders_and_toggles_without_persistence(
     let dir = tempdir().unwrap();
     let mut state = new_state(dir.path());
     assert!(
-        !state.include_external_audio_in_zip,
+        !state.backup.include_external_audio_in_zip,
         "external audio switch must default to false"
     );
     state.route = NavRoute::GrowthSettings;
@@ -569,10 +572,10 @@ fn backup_settings_card_external_switch_renders_and_toggles_without_persistence(
     // Click switch -> flips session toggle to true, click again -> back to false.
     rt.click("set-export-include-external-audio");
     rt.frame(0.3);
-    assert!(rt.state.include_external_audio_in_zip);
+    assert!(rt.state.backup.include_external_audio_in_zip);
     rt.click("set-export-include-external-audio");
     rt.frame(0.4);
-    assert!(!rt.state.include_external_audio_in_zip);
+    assert!(!rt.state.backup.include_external_audio_in_zip);
 
     // Must never persist into config.toml or survive a fresh AppState launch.
     if rt.state.paths.config_path.is_file() {
@@ -583,7 +586,7 @@ fn backup_settings_card_external_switch_renders_and_toggles_without_persistence(
 
     let fresh_state = new_state(dir.path());
     assert!(
-        !fresh_state.include_external_audio_in_zip,
+        !fresh_state.backup.include_external_audio_in_zip,
         "relaunching AppState must reset include_external_audio_in_zip to false"
     );
 }
@@ -597,7 +600,7 @@ fn app_export_zip_switch_passes_option_and_reports_external_counts() {
     std::fs::write(&ext_mp3, b"APP-EXT-AUDIO-MP3").unwrap();
 
     let mut state = new_state(&dir.path().join("appA"));
-    assert!(!state.include_external_audio_in_zip);
+    assert!(!state.backup.include_external_audio_in_zip);
 
     let mat_id = Uuid::new_v4();
     {
@@ -620,7 +623,7 @@ fn app_export_zip_switch_passes_option_and_reports_external_counts() {
     let zip_off = dir.path().join("app-off.zip");
     state.export_user_data_zip_to_path(zip_off.clone());
     common::wait_until(&mut state, "ZIP export off finished", |s| {
-        matches!(s.export_status, AsyncStatus::Ready(_))
+        matches!(s.backup.export_status, AsyncStatus::Ready(_))
     });
     {
         let f = std::fs::File::open(&zip_off).unwrap();
@@ -638,12 +641,12 @@ fn app_export_zip_switch_passes_option_and_reports_external_counts() {
     }
 
     // 2. Switch ON: exported ZIP contains external_audio/ entry and manifest, zero machine paths.
-    state.include_external_audio_in_zip = true;
-    state.export_status = AsyncStatus::Idle;
+    state.backup.include_external_audio_in_zip = true;
+    state.backup.export_status = AsyncStatus::Idle;
     let zip_on = dir.path().join("app-on.zip");
     state.export_user_data_zip_to_path(zip_on.clone());
     common::wait_until(&mut state, "ZIP export on finished", |s| {
-        matches!(s.export_status, AsyncStatus::Ready(_))
+        matches!(s.backup.export_status, AsyncStatus::Ready(_))
     });
     {
         let f = std::fs::File::open(&zip_on).unwrap();
@@ -736,17 +739,17 @@ fn restored_external_audio_reclaims_only_when_last_reference_deleted() {
     }
 
     let zip_path = dir.path().join("transfer.zip");
-    state_a.include_external_audio_in_zip = true;
+    state_a.backup.include_external_audio_in_zip = true;
     state_a.export_user_data_zip_to_path(zip_path.clone());
     common::wait_until(&mut state_a, "export with external done", |s| {
-        matches!(s.export_status, AsyncStatus::Ready(_))
+        matches!(s.backup.export_status, AsyncStatus::Ready(_))
     });
 
     // Machine B: restore ZIP into completely fresh AppState.
     let mut state_b = new_state(&dir.path().join("appB"));
     state_b.import_backup_zip_from_path(zip_path);
     common::wait_until(&mut state_b, "import zip on B done", |s| {
-        matches!(s.import_status, AsyncStatus::Ready(_))
+        matches!(s.backup.import_status, AsyncStatus::Ready(_))
     });
 
     let restored_path = {
@@ -785,7 +788,7 @@ fn restored_external_audio_reclaims_only_when_last_reference_deleted() {
     // 1. Delete material on B: listening card still references restored_path -> MUST STAY ON DISK.
     state_b.request_delete_material(mat_id);
     common::wait_until(&mut state_b, "material deletion complete", |s| {
-        s.pending_deletions == 0
+        s.backup.pending_deletions == 0
     });
     assert!(
         state_b
@@ -804,7 +807,7 @@ fn restored_external_audio_reclaims_only_when_last_reference_deleted() {
     // 2. Delete the last referencing listening card -> restored_path MUST BE RECLAIMED.
     state_b.request_delete_card(card_id);
     common::wait_until(&mut state_b, "card deletion complete", |s| {
-        s.pending_deletions == 0
+        s.backup.pending_deletions == 0
     });
     assert!(
         !restored_path.exists(),
@@ -814,7 +817,7 @@ fn restored_external_audio_reclaims_only_when_last_reference_deleted() {
     // 3. Delete direct-external material on B -> original file in extB MUST NEVER be deleted.
     state_b.request_delete_material(mat_b_ext);
     common::wait_until(&mut state_b, "direct external material deleted", |s| {
-        s.pending_deletions == 0
+        s.backup.pending_deletions == 0
     });
     assert!(
         b_ext_file.is_file(),
@@ -823,5 +826,157 @@ fn restored_external_audio_reclaims_only_when_last_reference_deleted() {
     assert!(
         ext_shared.is_file(),
         "source machine external file must remain untouched"
+    );
+}
+
+#[test]
+fn zip_restore_prunes_missing_review_session_cards() {
+    let dir = tempdir().unwrap();
+
+    // Source machine exports a real word card into a ZIP backup.
+    let mut state_a = new_state(&dir.path().join("src"));
+    let restored_item_id = Uuid::new_v4();
+    let restored_card_id = Uuid::new_v4();
+    {
+        let st = state_a.storage.lock().unwrap();
+        st.insert_item(&Item {
+            id: restored_item_id,
+            kind: ItemKind::Word,
+            text: "resilient".to_owned(),
+            translation: Some("有韧性的".to_owned()),
+            note: None,
+            source_material_id: None,
+            source_segment_id: None,
+            tags: None,
+            created_at: 1_000,
+        })
+        .unwrap();
+        st.insert_card(&Card {
+            id: restored_card_id,
+            item_id: restored_item_id,
+            card_type: CardType::Word,
+            front: "resilient".to_owned(),
+            back: "有韧性的".to_owned(),
+            due: 1_000,
+            stability: 1.0,
+            difficulty: 5.0,
+            reps: 1,
+            lapses: 0,
+            last_review: None,
+            created_at: 1_000,
+        })
+        .unwrap();
+    }
+    let zip_path = dir.path().join("prune-check.zip");
+    state_a.export_user_data_zip_to_path(zip_path.clone());
+    common::wait_until(&mut state_a, "ZIP export done", |s| {
+        matches!(s.backup.export_status, AsyncStatus::Ready(_))
+    });
+
+    // Destination machine has one real local card plus an active review session holding a
+    // stale/deleted card reference (`ghost_card`) at the head of both standalone & guided recall.
+    let mut state_b = new_state(&dir.path().join("dst"));
+    let keep_item_id = Uuid::new_v4();
+    let keep_card = Card {
+        id: Uuid::new_v4(),
+        item_id: keep_item_id,
+        card_type: CardType::Word,
+        front: "anchor".to_owned(),
+        back: "锚点".to_owned(),
+        due: 1_000,
+        stability: 1.0,
+        difficulty: 5.0,
+        reps: 1,
+        lapses: 0,
+        last_review: None,
+        created_at: 1_000,
+    };
+    {
+        let st = state_b.storage.lock().unwrap();
+        st.insert_item(&Item {
+            id: keep_item_id,
+            kind: ItemKind::Word,
+            text: "anchor".to_owned(),
+            translation: Some("锚点".to_owned()),
+            note: None,
+            source_material_id: None,
+            source_segment_id: None,
+            tags: None,
+            created_at: 1_000,
+        })
+        .unwrap();
+        st.insert_card(&keep_card).unwrap();
+    }
+    common::refresh_and_wait(&mut state_b);
+
+    let ghost_card = Card {
+        id: Uuid::new_v4(),
+        item_id: Uuid::new_v4(),
+        card_type: CardType::Word,
+        front: "deleted-ghost".to_owned(),
+        back: "已删幽灵卡".to_owned(),
+        due: 1_000,
+        stability: 1.0,
+        difficulty: 5.0,
+        reps: 0,
+        lapses: 0,
+        last_review: None,
+        created_at: 1_000,
+    };
+    state_b.set_standalone_review_queue(vec![ghost_card.clone(), keep_card.clone()]);
+    let unit_id = state_b.curriculum_units[0].id.clone();
+    state_b.start_guided_session(&unit_id);
+    {
+        let gs = state_b.guided.as_mut().expect("guided session active");
+        let epoch = gs.recall.session_epoch + 1;
+        let ctx = english_app::review::RecallContext {
+            items: &state_b.items,
+            cards: &state_b.cards,
+            builtin_lexicon: &state_b.builtin_lexicon,
+            curriculum_units: &state_b.curriculum_units,
+            current_unit_id: Some(unit_id.as_str()),
+            desired_retention: state_b.profile.effective_desired_retention(),
+            now_ms: 2_000,
+        };
+        let _ = gs
+            .recall
+            .start_queue(vec![ghost_card.clone(), keep_card.clone()], epoch, &ctx);
+    }
+
+    let before_seq = state_b.snapshot_seq;
+    state_b.import_backup_zip_from_path(zip_path);
+    common::wait_until(
+        &mut state_b,
+        "ZIP restore finished and SnapshotLoaded applied",
+        |s| {
+            matches!(s.backup.import_status, AsyncStatus::Ready(_))
+                && s.snapshot_seq > before_seq
+                && s.cards.iter().any(|c| c.id == restored_card_id)
+        },
+    );
+
+    assert!(
+        state_b
+            .review
+            .recall
+            .queue
+            .iter()
+            .all(|c| c.id != ghost_card.id),
+        "ZIP restore snapshot refresh must prune missing cards from standalone review queue"
+    );
+    assert_eq!(
+        state_b.review.recall.current.as_ref().map(|c| c.id),
+        Some(keep_card.id),
+        "standalone review current card must advance past pruned ghost card"
+    );
+    let gs = state_b.guided.as_ref().unwrap();
+    assert!(
+        gs.recall.queue.iter().all(|c| c.id != ghost_card.id),
+        "ZIP restore snapshot refresh must prune missing cards from guided warmup queue"
+    );
+    assert_eq!(
+        gs.recall.target_card().map(|c| c.id),
+        Some(keep_card.id),
+        "guided warmup target card must advance past pruned ghost card"
     );
 }

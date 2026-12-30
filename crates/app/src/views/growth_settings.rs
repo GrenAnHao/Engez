@@ -91,7 +91,7 @@ fn render_overview(s: &AppState, ui: &UiCtx) -> El {
         .key("stats-export-btn")
         .primary()
         .icon(&icons::DOWNLOAD)
-        .disabled(s.export_status.is_loading())
+        .disabled(s.backup.export_status.is_loading())
         .on_press_tx(|st: &mut AppState, tx| stats::prompt_export(st, tx))
         .build(ui);
 
@@ -108,7 +108,10 @@ fn render_overview(s: &AppState, ui: &UiCtx) -> El {
         "已练 {} 音素 · 跟读 {} 次",
         practiced_phonemes, shadow_summary.total_attempts
     );
-    let mistake_hint = format!("情景对话 {} 场 · 待回炉巩固", s.dialogue_sessions.len());
+    let mistake_hint = format!(
+        "情景对话 {} 场 · 待回炉巩固",
+        s.roleplay.dialogue_sessions.len()
+    );
 
     let growth_kpis = kpi_row(
         ui,
@@ -1135,7 +1138,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
     );
 
     // 5. v2 JSON Export & Restore
-    let import_feedback = match &s.import_status {
+    let import_feedback = match &s.backup.import_status {
         AsyncStatus::Idle => None,
         AsyncStatus::Loading(msg) => Some(
             Alert::new(msg)
@@ -1159,7 +1162,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                 .build(ui),
         ),
     };
-    let export_feedback = match &s.export_status {
+    let export_feedback = match &s.backup.export_status {
         AsyncStatus::Idle => None,
         AsyncStatus::Loading(msg) => Some(
             Alert::new(msg)
@@ -1183,8 +1186,8 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                 .build(ui),
         ),
     };
-    let backup_busy = s.import_status.is_loading() || s.export_status.is_loading();
-    let restore_confirm_banner = s.pending_restore_path.as_ref().map(|pending| {
+    let backup_busy = s.backup.is_transfer_busy();
+    let restore_confirm_banner = s.backup.pending_restore_path.as_ref().map(|pending| {
         let fname = pending
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1293,12 +1296,12 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                     .child(
                                         Switch::new(
                                             "set-export-include-external-audio",
-                                            s.include_external_audio_in_zip,
+                                            s.backup.include_external_audio_in_zip,
                                         )
                                         .disabled(backup_busy)
                                         .on_change(|st: &mut AppState| {
-                                            st.include_external_audio_in_zip =
-                                                !st.include_external_audio_in_zip;
+                                            st.backup.include_external_audio_in_zip =
+                                                !st.backup.include_external_audio_in_zip;
                                         })
                                         .build(ui),
                                     )

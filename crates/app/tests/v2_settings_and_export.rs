@@ -178,7 +178,7 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
     let export_path = dir.path().join("v2-export.json");
     state.export_all_data_to_path(export_path.clone());
     common::wait_until(&mut state, "v2 export finished", |s| {
-        matches!(&s.export_status, AsyncStatus::Ready(p) if p == &export_path)
+        matches!(&s.backup.export_status, AsyncStatus::Ready(p) if p == &export_path)
             && export_path.is_file()
     });
     let raw = std::fs::read_to_string(&export_path).unwrap();
@@ -583,7 +583,7 @@ fn backup_import_restores_exported_json_into_fresh_app_state() {
     let backup_path = src_dir.path().join("backup-v2.json");
     src.export_all_data_to_path(backup_path.clone());
     common::wait_until(&mut src, "backup-v2.json exported", |s| {
-        matches!(&s.export_status, AsyncStatus::Ready(p) if p == &backup_path)
+        matches!(&s.backup.export_status, AsyncStatus::Ready(p) if p == &backup_path)
             && backup_path.is_file()
     });
     assert!(backup_path.is_file());
@@ -599,9 +599,9 @@ fn backup_import_restores_exported_json_into_fresh_app_state() {
     let before_import = dst.snapshot_seq;
     dst.import_backup_from_path(backup_path);
     common::wait_until(&mut dst, "backup import SnapshotLoaded", |s| {
-        s.snapshot_seq > before_import && matches!(s.import_status, AsyncStatus::Ready(_))
+        s.snapshot_seq > before_import && matches!(s.backup.import_status, AsyncStatus::Ready(_))
     });
-    assert!(matches!(dst.import_status, AsyncStatus::Ready(_)));
+    assert!(matches!(dst.backup.import_status, AsyncStatus::Ready(_)));
     assert_eq!(dst.profile.cefr_level, CefrLevel::B1);
     assert!(
         dst.cards
@@ -691,7 +691,8 @@ fn user_data_paths_are_separated_legacy_migrates_and_tts_cache_clears_safely() {
     let out_path = state.paths.backup_dir.join("personal.json");
     state.export_user_data_to_path(out_path.clone());
     common::wait_until(&mut state, "personal.json exported", |s| {
-        matches!(&s.export_status, AsyncStatus::Ready(p) if p == &out_path) && out_path.is_file()
+        matches!(&s.backup.export_status, AsyncStatus::Ready(p) if p == &out_path)
+            && out_path.is_file()
     });
     let raw = std::fs::read_to_string(&out_path).unwrap();
     assert!(!raw.contains(secret));

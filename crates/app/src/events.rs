@@ -17,7 +17,9 @@ use english_core::{
 use english_storage::{ImportBackupReport, Storage, WordbookProgress};
 use uuid::Uuid;
 
+use crate::backup::BackupEvent;
 use crate::paths::AppPaths;
+use crate::roleplay::RoleplayEvent;
 
 #[derive(Clone)]
 pub struct RecoveredStartup {
@@ -508,6 +510,8 @@ pub enum AppEvent {
         new_totals: Vec<(String, i64, i64)>,
         error: Option<String>,
     },
+    Roleplay(RoleplayEvent),
+    Backup(BackupEvent),
     Error {
         scope: ErrorScope,
         message: String,

@@ -667,7 +667,7 @@ fn delete_material_item_card_and_audio_reclamation_follow_safety_rules() {
             .all(|r| r.card_id != card_del1 && r.card_id != card_del2),
         "cascade delete removed reviews of deleted cards"
     );
-    assert_eq!(state.pending_deletions, 0);
+    assert_eq!(state.backup.pending_deletions, 0);
 }
 
 #[test]

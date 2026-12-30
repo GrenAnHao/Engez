@@ -356,7 +356,7 @@ impl AppState {
                 self.listening_is_playing = false;
             }
         }
-        self.pending_deletions = self.pending_deletions.saturating_add(1);
+        self.backup.pending_deletions = self.backup.pending_deletions.saturating_add(1);
         let storage = Arc::clone(&self.storage);
         let audio_dir = self.paths.audio_dir.clone();
         let tx = self.event_tx.clone();
@@ -371,7 +371,7 @@ impl AppState {
     }
 
     pub fn request_delete_vocab_item(&mut self, item_id: Uuid) {
-        self.pending_deletions = self.pending_deletions.saturating_add(1);
+        self.backup.pending_deletions = self.backup.pending_deletions.saturating_add(1);
         let storage = Arc::clone(&self.storage);
         let audio_dir = self.paths.audio_dir.clone();
         let tx = self.event_tx.clone();
@@ -386,7 +386,7 @@ impl AppState {
     }
 
     pub fn request_delete_card(&mut self, card_id: Uuid) {
-        self.pending_deletions = self.pending_deletions.saturating_add(1);
+        self.backup.pending_deletions = self.backup.pending_deletions.saturating_add(1);
         let storage = Arc::clone(&self.storage);
         let audio_dir = self.paths.audio_dir.clone();
         let tx = self.event_tx.clone();
@@ -408,7 +408,7 @@ impl AppState {
                 self.listening_is_playing = false;
             }
         }
-        self.pending_deletions = self.pending_deletions.saturating_add(1);
+        self.backup.pending_deletions = self.backup.pending_deletions.saturating_add(1);
         let storage = Arc::clone(&self.storage);
         let audio_dir = self.paths.audio_dir.clone();
         let tx = self.event_tx.clone();
@@ -423,7 +423,7 @@ impl AppState {
     }
 
     pub(crate) fn apply_user_records_deleted(&mut self, summary: DeletionSummary) {
-        self.pending_deletions = self.pending_deletions.saturating_sub(1);
+        self.backup.pending_deletions = self.backup.pending_deletions.saturating_sub(1);
 
         let mat_set: HashSet<Uuid> = summary.material_ids.iter().copied().collect();
         let item_set: HashSet<Uuid> = summary.item_ids.iter().copied().collect();
@@ -535,7 +535,7 @@ impl AppState {
         message: String,
         retryable: bool,
     ) {
-        self.pending_deletions = self.pending_deletions.saturating_sub(1);
+        self.backup.pending_deletions = self.backup.pending_deletions.saturating_sub(1);
         self.last_error = Some((scope, message.clone(), retryable));
         self.messages.error(format!("删除失败：{message}"));
     }
@@ -563,7 +563,8 @@ impl AppState {
                 }
             }
             ErrorScope::Roleplay
-                if self.asr_roleplay.is_current(seq) && self.roleplay.reply_status.is_loading() =>
+                if self.roleplay.asr_slot.is_current(seq)
+                    && self.roleplay.reply_status.is_loading() =>
             {
                 self.roleplay.reply_status = AsyncStatus::Idle;
             }
@@ -663,9 +664,9 @@ fn send_delete_event(
                 DeleteOutcomeIds::Card(id) => summary.card_ids.push(id),
                 DeleteOutcomeIds::Shadowing(id) => summary.shadowing_ids.push(id),
             }
-            AppEvent::UserRecordsDeleted(summary)
+            AppEvent::Backup(crate::backup::BackupEvent::UserRecordsDeleted(summary))
         }
-        Ok(Err(message)) => AppEvent::UserRecordDeleteFailed {
+        Ok(Err(message)) => AppEvent::Backup(crate::backup::BackupEvent::UserRecordDeleteFailed {
             scope: match &ids {
                 DeleteOutcomeIds::Material(_) => ErrorScope::Listening,
                 DeleteOutcomeIds::VocabItem(_) | DeleteOutcomeIds::Card(_) => {
@@ -675,12 +676,12 @@ fn send_delete_event(
             },
             message,
             retryable: true,
-        },
-        Err(e) => AppEvent::UserRecordDeleteFailed {
+        }),
+        Err(e) => AppEvent::Backup(crate::backup::BackupEvent::UserRecordDeleteFailed {
             scope: ErrorScope::Global,
             message: format!("后台删除任务异常：{e}"),
             retryable: true,
-        },
+        }),
     };
     let _ = tx.send(ev);
     if let Some(w) = waker {

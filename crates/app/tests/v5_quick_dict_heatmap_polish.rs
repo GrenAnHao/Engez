@@ -396,7 +396,7 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
     let export_path = dir.path().join("backup-user.json");
     state.export_user_data_to_path(export_path.clone());
     common::wait_until(&mut state, "backup-user.json exported", |s| {
-        matches!(&s.export_status, AsyncStatus::Ready(p) if p == &export_path)
+        matches!(&s.backup.export_status, AsyncStatus::Ready(p) if p == &export_path)
             && export_path.is_file()
     });
     let raw_backup = std::fs::read_to_string(&export_path).unwrap();

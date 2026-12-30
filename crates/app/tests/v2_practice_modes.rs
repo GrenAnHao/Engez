@@ -368,7 +368,7 @@ fn roleplay_supports_mocked_ai_multiturn_and_offline_no_key_mode() {
     off_state.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut off_state);
 
-    let sc_id = off_state.roleplay_scenarios[0].id.clone();
+    let sc_id = off_state.roleplay.scenarios[0].id.clone();
     off_state.start_roleplay_scenario(sc_id.clone());
     let off_session_id = off_state.roleplay.session.as_ref().unwrap().id;
     common::wait_until(&mut off_state, "offline roleplay session started", |s| {
@@ -376,7 +376,10 @@ fn roleplay_supports_mocked_ai_multiturn_and_offline_no_key_mode() {
             .session
             .as_ref()
             .is_some_and(|sess| sess.id == off_session_id)
-            && s.dialogue_sessions.iter().any(|d| d.id == off_session_id)
+            && s.roleplay
+                .dialogue_sessions
+                .iter()
+                .any(|d| d.id == off_session_id)
     });
     off_state.send_roleplay_turn("Hello!".to_owned());
     assert!(matches!(
@@ -408,7 +411,10 @@ fn roleplay_supports_mocked_ai_multiturn_and_offline_no_key_mode() {
             .session
             .as_ref()
             .is_some_and(|sess| sess.id == ai_session_id)
-            && s.dialogue_sessions.iter().any(|d| d.id == ai_session_id)
+            && s.roleplay
+                .dialogue_sessions
+                .iter()
+                .any(|d| d.id == ai_session_id)
             && s.roleplay.turns.len() == 1
     });
     ai_state.send_roleplay_turn("I want latte".to_owned());
