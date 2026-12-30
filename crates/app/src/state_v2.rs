@@ -1427,6 +1427,9 @@ impl AppState {
         let seq = self.local_tts.client().stop();
         self.local_tts_intent_seq = self.local_tts_intent_seq.max(seq);
         self.tts_state.local_tts_is_active = false;
+        self.tts_state.active_line_idx = None;
+        self.tts_state.active_word = None;
+        self.tts_state.active_sentence = None;
     }
 
     pub(crate) fn speak_local_with_origin(
@@ -1464,6 +1467,9 @@ impl AppState {
             origin,
         );
         self.local_tts_intent_seq = self.local_tts_intent_seq.max(seq);
+        self.tts_state.local_tts_is_active = true;
+        self.tts_state.active_word = None;
+        self.tts_state.active_sentence = None;
         seq
     }
 
@@ -1473,7 +1479,7 @@ impl AppState {
         rate: f64,
         origin: SpeakOrigin,
     ) -> u64 {
-        if lines.is_empty() {
+        if lines.is_empty() || !lines.iter().any(|l| !l.trim().is_empty()) {
             return 0;
         }
         self.active_tts_playback = None;
@@ -1491,6 +1497,9 @@ impl AppState {
             origin,
         );
         self.local_tts_intent_seq = self.local_tts_intent_seq.max(seq);
+        self.tts_state.local_tts_is_active = true;
+        self.tts_state.active_word = None;
+        self.tts_state.active_sentence = None;
         seq
     }
 
@@ -1558,28 +1567,37 @@ impl AppState {
                     return;
                 }
                 match result {
-                    Ok(()) => match origin {
-                        SpeakOrigin::Lines => {
-                            self.tts_state.notice = None;
+                    Ok(()) => {
+                        if seq < self.local_tts_notice_watermark_seq {
+                            return;
                         }
-                        SpeakOrigin::OnlineFallback { online_reason } => {
-                            if self.tts_state.notice.as_deref() != Some(online_reason.as_str()) {
-                                self.tts_state.notice = Some(online_reason);
+                        match origin {
+                            SpeakOrigin::Lines => {
+                                self.tts_state.notice = None;
                             }
-                        }
-                        SpeakOrigin::BadCacheFallback { base_notice } => {
-                            if self.tts_state.notice.as_deref() != Some(base_notice.as_str()) {
-                                self.tts_state.notice = Some(base_notice);
+                            SpeakOrigin::OnlineFallback { online_reason } => {
+                                if self.tts_state.notice.as_deref() != Some(online_reason.as_str())
+                                {
+                                    self.tts_state.notice = Some(online_reason);
+                                }
                             }
+                            SpeakOrigin::BadCacheFallback { base_notice } => {
+                                if self.tts_state.notice.as_deref() != Some(base_notice.as_str()) {
+                                    self.tts_state.notice = Some(base_notice);
+                                }
+                            }
+                            SpeakOrigin::Single | SpeakOrigin::Drill => {}
                         }
-                        SpeakOrigin::Single | SpeakOrigin::Drill => {}
-                    },
+                    }
                     Err(failure) => {
                         self.tts_state.local_tts_is_active = false;
                         self.tts_state.active_word = None;
                         self.tts_state.active_sentence = None;
                         if !self.listening_is_playing {
                             self.tts_state.active_line_idx = None;
+                        }
+                        if seq < self.local_tts_notice_watermark_seq {
+                            return;
                         }
                         match origin {
                             SpeakOrigin::OnlineFallback { online_reason } => {
@@ -1624,6 +1642,15 @@ impl AppState {
             }
             TtsWorkerEvent::PlaybackFailed { seq, message } => {
                 if seq < self.local_tts_intent_seq {
+                    return;
+                }
+                self.tts_state.local_tts_is_active = false;
+                self.tts_state.active_word = None;
+                self.tts_state.active_sentence = None;
+                if !self.listening_is_playing {
+                    self.tts_state.active_line_idx = None;
+                }
+                if seq < self.local_tts_notice_watermark_seq {
                     return;
                 }
                 let msg = format!("语音播报异常：{message}");
@@ -4332,5 +4359,33 @@ mod local_tts_unit_tests {
                 .is_some_and(|n| n.contains("未检测到系统英文语音包"))
         );
         assert!(!state.tts_state.local_tts_is_active);
+
+        // Notice watermark suppresses stale notices while allowing PlaybackState completion.
+        state.local_tts_intent_seq = 12;
+        state.local_tts_last_applied_seq = 12;
+        state.local_tts_notice_watermark_seq = 15;
+        state.tts_state.local_tts_is_active = true;
+        state.tts_state.active_line_idx = Some(3);
+        state.tts_state.notice = None;
+        state.apply_local_tts_worker_event(TtsWorkerEvent::SpeakOutcome {
+            seq: 12,
+            origin: SpeakOrigin::Single,
+            result: Err(LocalTtsFailure::SpeechUnavailable),
+        });
+        assert_eq!(
+            state.tts_state.notice, None,
+            "stale notice below notice_watermark must be suppressed"
+        );
+        assert!(!state.tts_state.local_tts_is_active);
+
+        state.tts_state.local_tts_is_active = true;
+        state.tts_state.active_line_idx = Some(3);
+        state.tts_state.active_word = Some(0..3);
+        state.tts_state.active_sentence = Some(0..8);
+        state.stop_local_tts();
+        assert!(!state.tts_state.local_tts_is_active);
+        assert_eq!(state.tts_state.active_line_idx, None);
+        assert_eq!(state.tts_state.active_word, None);
+        assert_eq!(state.tts_state.active_sentence, None);
     }
 }

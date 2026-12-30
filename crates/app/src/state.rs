@@ -226,6 +226,7 @@ pub struct AppState {
     pub local_tts: LocalTtsService,
     pub(crate) local_tts_intent_seq: u64,
     pub(crate) local_tts_last_applied_seq: u64,
+    pub(crate) local_tts_notice_watermark_seq: u64,
     pub plan: DailyPlan,
     pub current_review: Option<Card>,
 
@@ -510,9 +511,13 @@ impl AppState {
         self.tts_state.local_tts_voices.clear();
         self.tts_state.local_tts_voices_ready = false;
         self.tts_state.local_tts_is_active = false;
+        self.tts_state.active_line_idx = None;
+        self.tts_state.active_word = None;
+        self.tts_state.active_sentence = None;
         let client = self.local_tts.client();
         let seq = client.replace_engine(tts);
         self.local_tts_intent_seq = self.local_tts_intent_seq.max(seq);
+        self.local_tts_notice_watermark_seq = self.local_tts_notice_watermark_seq.max(seq);
         client.refresh_voices(true);
     }
 
@@ -593,6 +598,7 @@ impl AppState {
             local_tts,
             local_tts_intent_seq: 0,
             local_tts_last_applied_seq: 0,
+            local_tts_notice_watermark_seq: 0,
             plan: DailyPlan {
                 due_cards: Vec::new(),
                 new_cards: Vec::new(),
@@ -2134,7 +2140,7 @@ impl AppState {
                 self.openai_tts_cooldown_until_ms = 0;
                 self.tts_state.notice = None;
                 let seq = self.local_tts.client().allocate_seq();
-                self.local_tts_intent_seq = self.local_tts_intent_seq.max(seq);
+                self.local_tts_notice_watermark_seq = self.local_tts_notice_watermark_seq.max(seq);
                 self.settings_draft
                     .mark_ai_config_saved_sync(&config, &sources);
                 self.ai_config_sources = sources;

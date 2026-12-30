@@ -530,3 +530,214 @@ fn replace_engine_swaps_fake_engine_on_worker_thread() {
     assert_eq!(fake_new.spoken()[0].options.voice_id(), Some("en-new"));
     assert!(svc.shutdown_and_wait_timeout(Duration::from_secs(3)));
 }
+
+#[test]
+fn non_speaking_and_failing_commands_stop_prior_active_speech_and_emit_consistent_state() {
+    let fake = FakeSpeech::new();
+    fake.set_voices(vec![
+        SpeechVoice::new("en-us-aria", "Aria", "en-US").quality(SpeechVoiceQuality::Enhanced),
+    ]);
+    let cfg = LocalTtsServiceConfig {
+        active_poll_interval: Duration::from_millis(5),
+        idle_poll_interval: Duration::from_millis(10),
+        unavailable_cache_ttl: Duration::from_secs(30),
+        probe_delay_before_dispatch: Duration::from_millis(25),
+    };
+    let (svc, events) = spawn_fake_service(cfg, &fake);
+    let client = svc.client();
+
+    // 1. Start an active utterance and wait until worker reports is_active: true.
+    let seq1 = client.speak(
+        "First active sentence.",
+        Some(1),
+        1.0,
+        None,
+        SpeakOrigin::Single,
+    );
+    wait_for(Duration::from_secs(3), "first utterance active", || {
+        fake.spoken().len() == 1
+            && events.lock().unwrap().iter().any(|ev| {
+                matches!(
+                    ev,
+                    TtsWorkerEvent::PlaybackState {
+                        seq,
+                        is_active: true,
+                        ..
+                    } if *seq == seq1
+                )
+            })
+    });
+
+    // 2. Coalesce [Stop, Speak("   ")] while active: prior speech MUST stop and no bogus active state may follow.
+    let stops_before_empty = fake.stop_count();
+    let _stop_seq = client.stop();
+    let empty_speak_seq = client.speak("   ", Some(2), 1.0, None, SpeakOrigin::Single);
+    wait_for(Duration::from_secs(3), "empty speak stops active", || {
+        fake.stop_count() > stops_before_empty
+            && events.lock().unwrap().iter().any(|ev| {
+                matches!(
+                    ev,
+                    TtsWorkerEvent::PlaybackState {
+                        seq,
+                        is_active: false,
+                        active_line_idx: None,
+                        ..
+                    } if *seq == empty_speak_seq
+                )
+            })
+    });
+    assert!(
+        !fake.finish_active(),
+        "no active utterance should remain after empty speak"
+    );
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        !events.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            TtsWorkerEvent::PlaybackState {
+                seq,
+                is_active: true,
+                ..
+            } if *seq == empty_speak_seq
+        )),
+        "empty speak must never emit is_active: true"
+    );
+
+    // 3. Start another active utterance, then force SpeechUnavailable failure on next Speak while engine is active.
+    let seq2 = client.speak(
+        "Second active sentence.",
+        Some(3),
+        1.0,
+        None,
+        SpeakOrigin::Single,
+    );
+    wait_for(Duration::from_secs(3), "second utterance active", || {
+        fake.spoken().len() == 2
+            && events.lock().unwrap().iter().any(|ev| {
+                matches!(
+                    ev,
+                    TtsWorkerEvent::PlaybackState {
+                        seq,
+                        is_active: true,
+                        ..
+                    } if *seq == seq2
+                )
+            })
+    });
+
+    // Mark backend unavailable and refresh catalog into negative cooldown, then send Speak.
+    fake.set_available(false);
+    client.refresh_voices(true);
+    wait_for(Duration::from_secs(3), "unavailable catalog cached", || {
+        events.lock().unwrap().iter().any(|ev| {
+            matches!(
+                ev,
+                TtsWorkerEvent::CatalogUpdated {
+                    available: false,
+                    ..
+                }
+            )
+        })
+    });
+
+    let stops_before_fail = fake.stop_count();
+    let fail_speak_seq = client.speak("Should fail.", Some(4), 1.0, None, SpeakOrigin::Single);
+    wait_for(
+        Duration::from_secs(3),
+        "failed speak stops prior speech",
+        || {
+            fake.stop_count() > stops_before_fail
+                && events.lock().unwrap().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        TtsWorkerEvent::PlaybackState {
+                            seq,
+                            is_active: false,
+                            active_line_idx: None,
+                            ..
+                        } if *seq == fail_speak_seq
+                    )
+                })
+        },
+    );
+    assert!(
+        !fake.finish_active(),
+        "prior active speech must be stopped on failing speak"
+    );
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        !events.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            TtsWorkerEvent::PlaybackState {
+                seq,
+                is_active: true,
+                ..
+            } if *seq == fail_speak_seq
+        )),
+        "failing speak must never emit bogus is_active: true"
+    );
+
+    // 4. Recover backend, start active speech, then coalesce [Stop, EnqueueLines([])] -> stops prior speech cleanly.
+    fake.set_available(true);
+    client.refresh_voices(true);
+    wait_for(Duration::from_secs(3), "catalog recovered", || {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    TtsWorkerEvent::CatalogUpdated {
+                        available: true,
+                        ..
+                    }
+                )
+            })
+            .count()
+            >= 2
+    });
+    let seq3 = client.speak(
+        "Third active sentence.",
+        Some(5),
+        1.0,
+        None,
+        SpeakOrigin::Single,
+    );
+    wait_for(Duration::from_secs(3), "third utterance active", || {
+        fake.spoken().len() == 3
+            && events.lock().unwrap().iter().any(|ev| {
+                matches!(
+                    ev,
+                    TtsWorkerEvent::PlaybackState {
+                        seq,
+                        is_active: true,
+                        ..
+                    } if *seq == seq3
+                )
+            })
+    });
+    let stops_before_empty_lines = fake.stop_count();
+    let _stop_seq2 = client.stop();
+    let empty_lines_seq = client.enqueue_lines(Vec::new(), 1.0, None, SpeakOrigin::Lines);
+    wait_for(
+        Duration::from_secs(3),
+        "empty enqueue_lines stops active",
+        || {
+            fake.stop_count() > stops_before_empty_lines
+                && events.lock().unwrap().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        TtsWorkerEvent::PlaybackState {
+                            seq,
+                            is_active: false,
+                            active_line_idx: None,
+                            ..
+                        } if *seq == empty_lines_seq
+                    )
+                })
+        },
+    );
+    assert!(!fake.finish_active());
+    assert!(svc.shutdown_and_wait_timeout(Duration::from_secs(3)));
+}

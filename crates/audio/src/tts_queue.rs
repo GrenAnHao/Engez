@@ -668,6 +668,10 @@ fn run_worker_loop(
                 } => {
                     let trimmed = text.trim();
                     if trimmed.is_empty() {
+                        engine.stop();
+                        active_playback_seq = seq;
+                        was_active = false;
+                        last_emitted_state = Some((seq, None, None, None, false));
                         emit_event(
                             &event_sink,
                             &waker_slot,
@@ -679,7 +683,19 @@ fn run_worker_loop(
                                 )),
                             },
                         );
+                        emit_event(
+                            &event_sink,
+                            &waker_slot,
+                            TtsWorkerEvent::PlaybackState {
+                                seq,
+                                active_line_idx: None,
+                                active_word: None,
+                                active_sentence: None,
+                                is_active: false,
+                            },
+                        );
                     } else if cache.in_negative_cooldown(config.unavailable_cache_ttl) {
+                        engine.stop();
                         active_playback_seq = seq;
                         was_active = false;
                         last_emitted_state = Some((seq, None, None, None, false));
@@ -764,6 +780,7 @@ fn run_worker_loop(
                                 );
                             }
                             Err(err) => {
+                                engine.stop();
                                 if matches!(err, AudioError::SpeechUnavailable) {
                                     cache.available = Some(false);
                                     cache.unavailable_at = Some(Instant::now());
@@ -802,7 +819,11 @@ fn run_worker_loop(
                     voice,
                     origin,
                 } => {
-                    if lines.is_empty() {
+                    if lines.is_empty() || !lines.iter().any(|l| !l.trim().is_empty()) {
+                        engine.stop();
+                        active_playback_seq = seq;
+                        was_active = false;
+                        last_emitted_state = Some((seq, None, None, None, false));
                         emit_event(
                             &event_sink,
                             &waker_slot,
@@ -812,7 +833,19 @@ fn run_worker_loop(
                                 result: Ok(()),
                             },
                         );
+                        emit_event(
+                            &event_sink,
+                            &waker_slot,
+                            TtsWorkerEvent::PlaybackState {
+                                seq,
+                                active_line_idx: None,
+                                active_word: None,
+                                active_sentence: None,
+                                is_active: false,
+                            },
+                        );
                     } else if cache.in_negative_cooldown(config.unavailable_cache_ttl) {
+                        engine.stop();
                         active_playback_seq = seq;
                         was_active = false;
                         last_emitted_state = Some((seq, None, None, None, false));
@@ -897,6 +930,7 @@ fn run_worker_loop(
                                 );
                             }
                             Err(err) => {
+                                engine.stop();
                                 if matches!(err, AudioError::SpeechUnavailable) {
                                     cache.available = Some(false);
                                     cache.unavailable_at = Some(Instant::now());

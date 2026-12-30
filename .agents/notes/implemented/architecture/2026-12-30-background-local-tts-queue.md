@@ -20,9 +20,9 @@ Status: implemented
 
 2. **单调序号、替换式合并、发声前二次检查与快照隔离**：
    - `LocalTtsClient`（`Clone + Send + Sync`）为每条命令分配单调递增 `seq: u64`（`AtomicU64`），携带 `SpeakOrigin`（`Single`、`Lines`、`Drill`、`OnlineFallback { online_reason }`、`BadCacheFallback { base_notice }`）以及该次请求独立的 `(rate, voice)` 快照。
-   - 后台循环采用 `recv_timeout` + `try_recv` 抽干合并：丢弃 `seq <= last_consumed_seq` 的过期包；同一批次的 `Speak`/`EnqueueLines`/`Stop` 仅保留 `seq` 最大的胜出动作（`Stop` 最新则只停不播；`Stop` 后再点新句则只播新句）。
+   - 后台循环采用 `recv_timeout` + `try_recv` 抽干合并：丢弃 `seq <= last_consumed_seq` 的过期包；同一批次的 `Speak`/`EnqueueLines`/`Stop` 仅保留 `seq` 最大的胜出动作（`Stop` 最新则只停不播；`Stop` 后再点新句则只播新句；所有空文本/空队列/负缓存冷却/准备失败分支均先执行 `engine.stop()` 并同步发出 `PlaybackState { is_active: false }`，防止被合并的 `Stop` 或在播旧句残留在引擎中）。
    - `TtsEngine` 拆出 `prepare_speech_options`、`speak_prepared`、`enqueue_lines_prepared`（保留原有 `speak_with_line`/`enqueue_lines` 签名不变）。后台在阻塞准备完成后、真正发声前再次非阻塞抽干检查 `cmd_rx` 与 `shutdown` 标志（测试可配 `probe_delay_before_dispatch` 确定性覆盖窗口），若已被 `Shutdown`、更高 `seq` 的 `Stop`/`Speak`/`EnqueueLines`/`ReplaceEngine` 取代则直接放弃旧发声。
-   - UI 侧维护 `local_tts_intent_seq` 与 `local_tts_last_applied_seq` 水位线：`apply_local_tts_worker_event` 丢弃 `seq < local_tts_intent_seq` 的陈旧 `PlaybackState`/`SpeakOutcome`/`PlaybackFailed`，并与既有的在线 TTS 守卫（`tts_play_guard`、`tts_fallback_allowed`）分层衔接。文件/缓存 MP3/录音/音素音频启动前先发非阻塞 `stop_local_tts()`，本地发声前先锁 `hybrid_audio` 执行 `pause_for_tts()` 并立即放锁再投递命令，保证绝不叠播且绝不跨锁等待。
+   - UI 侧维护 `local_tts_intent_seq`、`local_tts_last_applied_seq` 与独立的 `local_tts_notice_watermark_seq` 水位线：`speak_local_with_origin`/`speak_lines_with_origin` 派发时乐观置 `local_tts_is_active = true` 并清旧词/句高亮（确保跟读 A/B 对比与 `AfterRef` 状态机不会在工作线程回包前误判朗读结束）；`stop_local_tts()` 推进 `local_tts_intent_seq` 并立即清 `local_tts_is_active` 与行/词/句高亮；`AppEvent::AiConfigSaved` 清空横幅提示时仅推进 `local_tts_notice_watermark_seq`，既阻止配置保存前的旧失败提示迟到覆写，又不阻断仍在播报的本地语音正常收到结束 `PlaybackState { is_active: false }`；`apply_local_tts_worker_event` 丢弃 `seq < local_tts_intent_seq` 的陈旧事件，并与既有的在线 TTS 守卫（`tts_play_guard`、`tts_fallback_allowed`）分层衔接。文件/缓存 MP3/录音/音素音频启动前先发非阻塞 `stop_local_tts()`，本地发声前先锁 `hybrid_audio` 执行 `pause_for_tts()` 并立即放锁再投递命令，保证绝不叠播且绝不跨锁等待。
 
 3. **异步音色目录缓存、30 秒负向可用性冷却与非阻塞退出**：
    - `AppState` 构造时即在后台触发一次非阻塞 `refresh_voices(false)` 预热；`TtsRuntimeState` 缓存 `local_tts_is_active`、`local_tts_available`、`local_tts_voices`、`local_tts_voices_ready`。`CatalogUpdated` 绝不主动写入 `tts_state.notice`，避免无语音包环境启动即弹常驻黄横幅。
@@ -44,6 +44,6 @@ Status: implemented
 
 ## Verification
 
-- `cargo test -p english-audio --locked`：`crates/audio/tests/tts_queue_tests.rs` 8 项测试（快速连点合并、停止优先与发声前二次检查拦截、30 秒负缓存防风暴与 `force=true` 绕过、高亮事件转发、`Speak`/`EnqueueLines` 快照隔离、`Shutdown` 与非阻塞 `Drop` 无迟到发声、`ReplaceEngine` 线程内热切换）与 `tts_hybrid_tests.rs` 全绿。
-- `cargo test -p english-app --locked`：`crates/app/tests/local_tts_background.rs` 5 项端到端测试（后台朗读与词边界高亮、连点与 `stop_all_audio` 序号水位线防覆写、设置页加载占位与缓存音色渲染、音素 `drill_rate` 与 `tts_rate` 隔离、在线回退本地不可用异步合并提示）、`state_v2::local_tts_unit_tests` 以及既有 `v2_practice_modes`、`v6_tts_and_deletion`、`v8_rate_and_day_preferences`、`v14_ui_polish_and_example_lookup`、`v21_async_race_guards`、`v23_stale_temp_cleanup_and_tts_cooldown` 全绿。
+- `cargo test -p english-audio --locked`：`crates/audio/tests/tts_queue_tests.rs` 9 项测试（快速连点合并、停止优先与发声前二次检查拦截、空文本/空队列/失败路径停播与状态一致性、30 秒负缓存防风暴与 `force=true` 绕过、高亮事件转发、`Speak`/`EnqueueLines` 快照隔离、`Shutdown` 与非阻塞 `Drop` 无迟到发声、`ReplaceEngine` 线程内热切换）与 `tts_hybrid_tests.rs` 全绿。
+- `cargo test -p english-app --locked`：`crates/app/tests/local_tts_background.rs` 7 项端到端测试（后台朗读与词边界高亮、连点与 `stop_all_audio` 序号水位线防覆写、设置页加载占位与缓存音色渲染、音素 `drill_rate` 与 `tts_rate` 隔离、在线回退本地不可用异步合并提示、跟读 A/B 与 `AfterRef` 跨 `poll()` 等待本地 TTS 播完、`AiConfigSaved` 抑制旧提示且不阻断在播收尾）、`state_v2::local_tts_unit_tests` 以及既有 `v2_practice_modes`、`v6_tts_and_deletion`、`v8_rate_and_day_preferences`、`v14_ui_polish_and_example_lookup`、`v21_async_race_guards`、`v23_stale_temp_cleanup_and_tts_cooldown` 全绿。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`python3 scripts/verify-workspace-boundaries.py` 与 Agent Notes 三线门禁脚本全部通过。

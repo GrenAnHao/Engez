@@ -3,14 +3,15 @@ use super::common;
 use std::rc::Rc;
 
 use antd_rune::prelude::*;
-use english_ai::AiConfig;
+use english_ai::{AiConfig, AiConfigSources};
 use english_app::events::AppEvent;
 use english_app::paths::AppPaths;
+use english_app::state_shadowing::{ShadowingPhase, ShadowingTriggerMode};
 use english_app::views::build_shell;
 use english_app::{AppState, GrowthTab, NavRoute};
 use english_audio::{LocalTtsFailure, SpeakOrigin, TtsEngine, TtsWorkerEvent};
 use english_core::TtsMode;
-use rune::{FakeSpeech, Speech, SpeechVoice, SpeechVoiceQuality};
+use rune::{FakeSpeech, Speech, SpeechVoice, SpeechVoiceQuality, Tx};
 use tempfile::tempdir;
 
 fn new_state_with_fake(root: &std::path::Path, fake: &FakeSpeech) -> AppState {
@@ -262,4 +263,146 @@ fn online_fallback_combines_local_unavailability_notice_asynchronously() {
     );
     assert!(state.openai_tts_cooldown_until_ms > 1_700_000_000_000_i64);
     assert_eq!(state.tts_state.active_line_idx, None);
+}
+
+#[test]
+fn shadowing_ab_compare_and_after_ref_wait_for_local_tts_completion_across_poll() {
+    let dir = tempdir().unwrap();
+    let fake = FakeSpeech::new();
+    fake.set_voices(vec![
+        SpeechVoice::new("en-us-aria", "Aria", "en-US").quality(SpeechVoiceQuality::Enhanced),
+    ]);
+    let mut state = new_state_with_fake(dir.path(), &fake);
+    common::wait_until(&mut state, "catalog ready", |s| {
+        s.tts_state.local_tts_voices_ready && s.tts_state.local_tts_available == Some(true)
+    });
+
+    // Prepare shadowing target + dummy user recording path for A/B compare in local TTS mode.
+    let fake_rec = dir.path().join("user_rec.wav");
+    std::fs::write(&fake_rec, b"RIFF0000WAVE").unwrap();
+    state.profile.tts_mode = TtsMode::Local;
+    state.shadowing.target_text = "Practice makes progress every single day.".to_owned();
+    state.shadowing.ref_audio_path = None;
+    state.shadowing.last_user_audio_path = Some(fake_rec);
+
+    // 1. A/B compare: immediately after dispatch (before worker thread replies), poll() must keep
+    // ShadowingPhase::PlayingRefForAb instead of prematurely jumping to AbGap.
+    state.shadowing_start_ab_compare();
+    assert_eq!(state.shadowing.phase, ShadowingPhase::PlayingRefForAb);
+    assert!(
+        state.tts_state.local_tts_is_active,
+        "speak_local_with_origin must optimistically mark local_tts_is_active = true"
+    );
+    let mut tx = Tx::default();
+    state.poll(0.1, &mut tx);
+    assert_eq!(
+        state.shadowing.phase,
+        ShadowingPhase::PlayingRefForAb,
+        "poll() before worker reply must not abort A/B reference playback"
+    );
+
+    // Once worker actually starts FakeSpeech, polling must still wait until utterance finishes.
+    common::wait_until(&mut state, "A/B ref spoken", |_| {
+        fake.spoken()
+            .iter()
+            .any(|u| u.text == "Practice makes progress every single day.")
+    });
+    state.poll(0.2, &mut tx);
+    assert_eq!(state.shadowing.phase, ShadowingPhase::PlayingRefForAb);
+
+    // Completing FakeSpeech transitions to AbGap on next poll().
+    assert!(fake.finish_active());
+    common::wait_until(&mut state, "A/B ref finished", |s| {
+        !s.tts_state.local_tts_is_active
+    });
+    state.poll(0.3, &mut tx);
+    assert!(
+        matches!(state.shadowing.phase, ShadowingPhase::AbGap { .. }),
+        "expected AbGap after reference finishes, got {:?}",
+        state.shadowing.phase
+    );
+
+    // 2. AfterRef shadowing mode: immediately after shadowing_play_reference(), poll() must stay
+    // in WaitingRefEndForShadow until local TTS completes.
+    state.shadowing.phase = ShadowingPhase::Idle;
+    state.shadowing.shadow_mode_enabled = true;
+    state.shadowing.shadow_trigger_mode = ShadowingTriggerMode::AfterRef;
+    state.shadowing_play_reference();
+    assert_eq!(
+        state.shadowing.phase,
+        ShadowingPhase::WaitingRefEndForShadow
+    );
+    assert!(state.tts_state.local_tts_is_active);
+    state.poll(0.4, &mut tx);
+    assert_eq!(
+        state.shadowing.phase,
+        ShadowingPhase::WaitingRefEndForShadow,
+        "poll() before worker reply must not prematurely jump to WaitingShadowDelay"
+    );
+
+    common::wait_until(&mut state, "AfterRef utterance dispatched", |s| {
+        fake.spoken().len() >= 2 && s.tts_state.local_tts_is_active
+    });
+    state.poll(0.5, &mut tx);
+    assert_eq!(
+        state.shadowing.phase,
+        ShadowingPhase::WaitingRefEndForShadow
+    );
+
+    assert!(fake.finish_active());
+    common::wait_until(&mut state, "AfterRef utterance finished", |s| {
+        !s.tts_state.local_tts_is_active
+    });
+    state.poll(0.6, &mut tx);
+    assert!(
+        matches!(
+            state.shadowing.phase,
+            ShadowingPhase::WaitingShadowDelay {
+                mode: ShadowingTriggerMode::AfterRef,
+                ..
+            }
+        ),
+        "expected WaitingShadowDelay(AfterRef) after ref completes, got {:?}",
+        state.shadowing.phase
+    );
+}
+
+#[test]
+fn ai_config_saved_suppresses_stale_notice_without_blocking_active_playback_cleanup() {
+    let dir = tempdir().unwrap();
+    let fake = FakeSpeech::new();
+    fake.set_voices(vec![
+        SpeechVoice::new("en-us-aria", "Aria", "en-US").quality(SpeechVoiceQuality::Enhanced),
+    ]);
+    let mut state = new_state_with_fake(dir.path(), &fake);
+    common::wait_until(&mut state, "catalog ready", |s| {
+        s.tts_state.local_tts_voices_ready && s.tts_state.local_tts_available == Some(true)
+    });
+
+    // Start preview utterance on Settings page.
+    state.speak_local_now("Preview voice sample.", 1.0, Some(2));
+    common::wait_until(&mut state, "preview voice active", |s| {
+        !fake.spoken().is_empty() && s.tts_state.local_tts_is_active
+    });
+    assert_eq!(state.tts_state.active_line_idx, Some(2));
+
+    // User saves AI config while preview utterance is still playing.
+    state.tts_state.notice = Some("旧在线提示".to_owned());
+    state
+        .event_tx
+        .send(AppEvent::AiConfigSaved {
+            config: AiConfig::default(),
+            sources: AiConfigSources::default(),
+        })
+        .unwrap();
+    state.drain_events();
+    assert_eq!(state.tts_state.notice, None);
+
+    // When the active preview finishes, its PlaybackState { is_active: false } MUST still apply.
+    assert!(fake.finish_active());
+    common::wait_until(&mut state, "active preview cleanup applied", |s| {
+        !s.tts_state.local_tts_is_active && s.tts_state.active_line_idx.is_none()
+    });
+    assert_eq!(state.tts_state.active_word, None);
+    assert_eq!(state.tts_state.active_sentence, None);
 }
