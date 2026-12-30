@@ -7,6 +7,7 @@ pub mod logging;
 pub mod paths;
 pub mod refresh;
 pub mod request_guard;
+pub mod review;
 pub mod review_engine;
 pub mod shortcuts;
 pub mod state;
