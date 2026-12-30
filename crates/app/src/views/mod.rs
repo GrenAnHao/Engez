@@ -19,6 +19,7 @@ pub mod right_panel;
 pub mod roleplay;
 pub mod shadowing_charts;
 pub mod speaking;
+pub mod startup_error;
 pub mod stats;
 pub mod today;
 pub mod vocabulary;
@@ -65,6 +66,12 @@ pub fn build_shell(s: &AppState, ui: &UiCtx) -> El {
 
 pub fn build_shell_with_width(s: &AppState, ui: &UiCtx, window_width: f32) -> El {
     let theme = ui.theme();
+    if let Some(fatal_error) = s.fatal_startup_error.as_deref() {
+        let body = startup_error::view(s, ui, fatal_error, window_width);
+        let hint = s.startup_retrying.then_some("正在重新初始化数据库...");
+        return build_window_frame(ui, body, hint);
+    }
+
     let canvas_bg = hex(0xF6F7FA);
     let distraction_free = matches!(s.route, NavRoute::Onboarding | NavRoute::GuidedSession);
 
@@ -311,6 +318,12 @@ pub fn build_shell_with_width(s: &AppState, ui: &UiCtx, window_width: f32) -> El
             .build(ui)
     };
 
+    let _ = quick_dict::render_drawer(s, ui);
+    build_window_frame(ui, body, s.loading_hint.as_deref())
+}
+
+fn build_window_frame(ui: &UiCtx, body: El, loading_hint: Option<&str>) -> El {
+    let theme = ui.theme();
     let brand_badge = el()
         .w(24.0)
         .h(24.0)
@@ -333,7 +346,7 @@ pub fn build_shell_with_width(s: &AppState, ui: &UiCtx, window_width: f32) -> El
     let mut title_bar = TitleBar::new("main-titlebar")
         .title(brand)
         .height(TITLEBAR_H);
-    if let Some(hint) = s.loading_hint.as_deref() {
+    if let Some(hint) = loading_hint {
         title_bar = title_bar.trailing(
             row()
                 .key("titlebar-loading-indicator")
@@ -352,8 +365,6 @@ pub fn build_shell_with_width(s: &AppState, ui: &UiCtx, window_width: f32) -> El
                 ),
         );
     }
-
-    let _ = quick_dict::render_drawer(s, ui);
 
     WindowFrame::new("main-window")
         .title_bar(title_bar)

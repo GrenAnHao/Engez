@@ -51,10 +51,10 @@ impl From<AiError> for AttemptError {
 }
 
 pub struct AiClient {
-    http: reqwest::Client,
+    http: Option<reqwest::Client>,
     /// Dedicated client for remote transcription: connect timeout only; the whole header+body
     /// wait is governed by the per-request `.timeout(remaining)` whisper budget.
-    whisper_http: reqwest::Client,
+    whisper_http: Option<reqwest::Client>,
     base_url: String,
     chat_path: String,
     api_key: String,
@@ -140,8 +140,8 @@ impl AiClient {
             .map_err(|e| AiError::Network(e.to_string()))?;
 
         Ok(Self {
-            http,
-            whisper_http,
+            http: Some(http),
+            whisper_http: Some(whisper_http),
             base_url: config.base_url.trim_end_matches('/').to_owned(),
             chat_path: config.chat_path.trim().to_owned(),
             api_key: config.api_key,
@@ -152,6 +152,36 @@ impl AiClient {
             timeout_secs,
             whisper_timeout_secs: config.whisper_timeout_secs.max(1),
         })
+    }
+
+    /// Constructs an infallible disabled placeholder client (no HTTP pools initialized).
+    /// Used when startup initialization fails before normal network requests can run.
+    pub fn disabled(config: AiConfig) -> Self {
+        Self {
+            http: None,
+            whisper_http: None,
+            base_url: config.base_url.trim_end_matches('/').to_owned(),
+            chat_path: config.chat_path.trim().to_owned(),
+            api_key: config.api_key,
+            model: config.model,
+            whisper_model: config.whisper_model,
+            whisper_cpp_bin: config.whisper_cpp_bin,
+            whisper_cpp_model: config.whisper_cpp_model,
+            timeout_secs: config.timeout_secs.max(1),
+            whisper_timeout_secs: config.whisper_timeout_secs.max(1),
+        }
+    }
+
+    fn http_client(&self) -> Result<&reqwest::Client> {
+        self.http
+            .as_ref()
+            .ok_or_else(|| AiError::Network("AI HTTP 客户端尚未初始化".to_owned()))
+    }
+
+    fn whisper_http_client(&self) -> Result<&reqwest::Client> {
+        self.whisper_http
+            .as_ref()
+            .ok_or_else(|| AiError::Network("AI 语音转写 HTTP 客户端尚未初始化".to_owned()))
     }
 
     pub fn from_env_or_file(config_path: Option<&Path>) -> Result<Self> {
@@ -285,10 +315,10 @@ impl AiClient {
             speed: norm_speed,
         };
 
+        let http = self.http_client()?;
         let url = format!("{}/audio/speech", resolve_api_root(&self.base_url));
         with_retry(MAX_TRANSPORT_RETRIES, || async {
-            let resp = self
-                .http
+            let resp = http
                 .post(&url)
                 .bearer_auth(&self.api_key)
                 .json(&payload)
@@ -534,8 +564,8 @@ impl AiClient {
                 let form = Form::new()
                     .text("model", self.whisper_model.clone())
                     .part("file", file_part);
-                let resp = self
-                    .whisper_http
+                let whisper_http = self.whisper_http_client().map_err(AttemptError::from)?;
+                let resp = whisper_http
                     .post(&url)
                     .bearer_auth(&self.api_key)
                     .multipart(form)
@@ -697,9 +727,9 @@ impl AiClient {
             temperature: 0.2,
         };
 
+        let http = self.http_client()?;
         with_retry(MAX_TRANSPORT_RETRIES, || async {
-            let resp = self
-                .http
+            let resp = http
                 .post(url)
                 .bearer_auth(&self.api_key)
                 .json(&payload)
@@ -1336,5 +1366,22 @@ mod tests {
                 reqwest::StatusCode::from_u16(code).unwrap()
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn disabled_client_is_infallible_and_fails_cleanly_on_request() {
+        let cfg = AiConfig {
+            api_key: "sk-test12345678".to_owned(),
+            ..AiConfig::default()
+        };
+        let client = AiClient::disabled(cfg);
+        let err = client
+            .test_connection()
+            .await
+            .expect_err("disabled client must fail cleanly without panicking");
+        assert!(
+            matches!(err, AiError::Network(_)),
+            "expected Network error from disabled client, got {err:?}"
+        );
     }
 }

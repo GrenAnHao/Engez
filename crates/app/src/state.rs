@@ -24,7 +24,7 @@ use english_storage::{ImportBackupReport, Storage, WordbookProgress, seeds};
 use rune::{FakeMicrophone, TextEdit, Tx, Waker};
 use uuid::Uuid;
 
-use crate::events::{AppEvent, AppSnapshot, AsyncStatus, ErrorScope};
+use crate::events::{AppEvent, AppSnapshot, AsyncStatus, ErrorScope, RecoveredStartup};
 use crate::paths::{AppPaths, wav_duration_ms};
 use crate::review_engine::ActiveRecallState;
 use crate::state_mistakes::MistakesUiState;
@@ -254,6 +254,13 @@ pub struct AppState {
     pub speaking_seed_attempted: bool,
     pub last_error: Option<(ErrorScope, String, bool)>,
     pub loading_hint: Option<String>,
+    // Startup initialization failure guard (BUG-7): when `Some`, the shell stays on the
+    // full-screen fatal startup error view and never uses placeholder storage or runs normal tasks.
+    pub fatal_startup_error: Option<String>,
+    pub startup_retrying: bool,
+    pub startup_recovery_notice: Option<(bool, String)>,
+    startup_init_seq: u64,
+    runtime_ready: bool,
 
     // v2 profile & onboarding
     pub profile: LearnerProfile,
@@ -507,18 +514,43 @@ impl AppState {
         host: Rc<dyn DesktopHost>,
         native_host: Option<Rc<RuneNativeHost<AppState>>>,
     ) -> Self {
-        let _ = paths.migrate_legacy_layout_if_needed();
-        let storage = Storage::open_with_user_dir(&paths.db_path, &paths.user_dir)
-            .expect("failed to open sqlite database");
-        storage.migrate().expect("failed to migrate sqlite schema");
-        let ai = AiClient::from_config(ai_config.clone()).expect("failed to initialize AI client");
+        let logger_handle = crate::logging::AppLogger::open_default(paths.data_dir.join("logs"));
+        logger_handle.info(&format!(
+            "English Studio starting (version {}, schema v{})",
+            env!("CARGO_PKG_VERSION"),
+            english_storage::SCHEMA_VERSION
+        ));
+
+        let (storage, ai, runtime, runtime_ready, fatal_startup_error) =
+            match initialize_startup_resources(&paths, &ai_config, true) {
+                Ok((storage, ai, maybe_runtime)) => {
+                    let rt = maybe_runtime.unwrap_or_else(|| {
+                        tokio::runtime::Builder::new_current_thread()
+                            .build()
+                            .expect("fallback current-thread runtime allocation failed")
+                    });
+                    (storage, ai, rt, true, None)
+                }
+                Err(err_msg) => {
+                    logger_handle.error(&format!("fatal startup error: {err_msg}"));
+                    let placeholder_storage = Storage::open_in_memory_placeholder(&paths.user_dir)
+                        .expect("in-memory sqlite placeholder allocation failed");
+                    let disabled_ai = AiClient::disabled(ai_config.clone());
+                    let fallback_runtime = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .expect("fallback current-thread runtime allocation failed");
+                    (
+                        placeholder_storage,
+                        disabled_ai,
+                        fallback_runtime,
+                        false,
+                        Some(err_msg),
+                    )
+                }
+            };
+
         let mut settings_draft = SettingsDraft::from_config(&ai_config);
         settings_draft.apply_api_key_source(&ai_config_sources);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("failed to create tokio runtime");
         let (event_tx, event_rx) = mpsc::channel();
         let now_ms = now_utc_ms();
         let placement_bank = seeds::load_builtin_placement_bank().unwrap_or_default();
@@ -531,12 +563,6 @@ impl AppState {
             .audio_mut()
             .set_input_device(selected_input_device_id.clone());
 
-        let logger_handle = crate::logging::AppLogger::open_default(paths.data_dir.join("logs"));
-        logger_handle.info(&format!(
-            "English Studio starting (version {}, schema v{})",
-            env!("CARGO_PKG_VERSION"),
-            english_storage::SCHEMA_VERSION
-        ));
         Self {
             storage: Arc::new(Mutex::new(storage)),
             logger: logger_handle,
@@ -579,6 +605,11 @@ impl AppState {
             speaking_seed_attempted: false,
             last_error: None,
             loading_hint: None,
+            fatal_startup_error,
+            startup_retrying: false,
+            startup_recovery_notice: None,
+            startup_init_seq: 0,
+            runtime_ready,
             profile: default_profile,
             onboarding_completed: false,
             v1_upgrade_banner: false,
@@ -765,6 +796,13 @@ impl AppState {
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             hybrid.audio_mut().set_waker(waker);
         }
+        if self.fatal_startup_error.is_some() {
+            return;
+        }
+        self.start_normal_background_tasks();
+    }
+
+    fn start_normal_background_tasks(&mut self) {
         self.refresh_all();
         self.refresh_audio_input_devices();
         self.cleanup_stale_temp_files_in_background();
@@ -774,10 +812,125 @@ impl AppState {
         );
     }
 
+    pub fn retry_startup(&mut self) {
+        self.retry_startup_with_user_dir(None);
+    }
+
+    pub fn choose_startup_user_dir(&mut self) {
+        if self.fatal_startup_error.is_none() || self.startup_retrying {
+            return;
+        }
+        let host = Rc::clone(&self.host);
+        let opts = FileDialogOptions::new().title("选择其他用户数据目录");
+        if let Some(dir) = host.pick_folder(&opts) {
+            self.retry_startup_with_user_dir(Some(dir));
+        }
+    }
+
+    /// Re-attempts database opening/migration, AI client setup, and runtime initialization off
+    /// the UI thread (optionally switching `user_dir` for this session). Uses a dedicated OS
+    /// thread so recovery works even if the Tokio multi-thread runtime failed on initial startup.
+    pub fn retry_startup_with_user_dir(&mut self, new_user_dir: Option<PathBuf>) {
+        if self.fatal_startup_error.is_none() || self.startup_retrying {
+            return;
+        }
+        let switched_user_dir = new_user_dir.is_some();
+        let target_paths = match new_user_dir {
+            Some(dir) => AppPaths::from_roots(self.paths.data_dir.clone(), dir),
+            None => self.paths.clone(),
+        };
+        self.startup_retrying = true;
+        self.startup_recovery_notice = None;
+        self.startup_init_seq = self.startup_init_seq.saturating_add(1);
+        let seq = self.startup_init_seq;
+        let need_runtime = !self.runtime_ready;
+        let fallback_ai_config = self.ai_config.clone();
+        let fallback_ai_sources = self.ai_config_sources.clone();
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        let spawn_res = std::thread::Builder::new()
+            .name("startup-recovery".to_owned())
+            .spawn(move || {
+                let (ai_config, ai_config_sources) = if target_paths.config_path.is_file() {
+                    AiConfig::load_with_sources(Some(&target_paths.config_path))
+                } else {
+                    (fallback_ai_config, fallback_ai_sources)
+                };
+                let result = initialize_startup_resources(&target_paths, &ai_config, need_runtime)
+                    .map(|(storage, ai, rt)| {
+                        Box::new(RecoveredStartup {
+                            storage: Arc::new(Mutex::new(storage)),
+                            ai: Arc::new(ai),
+                            ai_config,
+                            ai_config_sources,
+                            runtime: rt.map(Arc::new),
+                        })
+                    });
+                let _ = tx.send(AppEvent::StartupRecoveryFinished {
+                    seq,
+                    target_paths,
+                    switched_user_dir,
+                    result,
+                });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+
+        if let Err(err) = spawn_res {
+            self.startup_retrying = false;
+            self.startup_recovery_notice = Some((false, format!("无法启动后台恢复线程：{err}")));
+        }
+    }
+
+    /// Requests the OS file manager to reveal the local diagnostic logs directory without
+    /// blocking the UI thread.
+    pub fn open_startup_log_dir(&mut self) {
+        let log_dir = self.logger.log_dir().to_path_buf();
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name("open-log-dir".to_owned())
+            .spawn(move || {
+                let _ = std::fs::create_dir_all(&log_dir);
+                let (program, arg) = format_log_dir_open_command(&log_dir);
+                let (ok, message) = match std::process::Command::new(program).arg(&arg).spawn() {
+                    Ok(_) => (
+                        true,
+                        format!("已请求系统打开日志目录：{}", log_dir.display()),
+                    ),
+                    Err(err) => (
+                        false,
+                        format!(
+                            "无法自动打开日志目录（{err}），请手动访问：{}",
+                            log_dir.display()
+                        ),
+                    ),
+                };
+                let _ = tx.send(AppEvent::StartupActionNotice { ok, message });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+        if let Err(err) = spawn_res {
+            self.startup_recovery_notice = Some((
+                false,
+                format!(
+                    "无法启动打开日志目录任务（{err}），请手动访问：{}",
+                    self.logger.log_dir().display()
+                ),
+            ));
+        }
+    }
+
     /// Removes abandoned app-owned `.tmp` files and `.asr-staging-*` dirs older than 24h in the
     /// background, and enforces the soft TTS cache size budget so interrupted jobs or long-term
     /// TTS cache growth never leak disk space forever. Best-effort; never blocks the UI thread.
     pub fn cleanup_stale_temp_files_in_background(&self) {
+        if self.fatal_startup_error.is_some() {
+            return;
+        }
         let paths = self.paths.clone();
         let logger = self.logger.clone();
         self.runtime.spawn(async move {
@@ -814,6 +967,9 @@ impl AppState {
     }
 
     pub fn refresh_audio_input_devices(&mut self) {
+        if self.fatal_startup_error.is_some() {
+            return;
+        }
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
         self.runtime.spawn(async move {
@@ -894,6 +1050,11 @@ impl AppState {
         while let Ok(ev) = self.event_rx.try_recv() {
             self.apply_event(ev);
             dirty = true;
+        }
+        if self.fatal_startup_error.is_some() {
+            dirty |= self.messages.tick(now, tx);
+            dirty |= self.notifications.tick(now, tx);
+            return dirty;
         }
 
         let mut media_snapshot: Option<(bool, bool, bool, u64)> = None;
@@ -2287,6 +2448,61 @@ impl AppState {
                     self.messages.error(message.clone());
                 }
             }
+            AppEvent::StartupRecoveryFinished {
+                seq,
+                target_paths,
+                switched_user_dir,
+                result,
+            } => {
+                if seq != self.startup_init_seq || self.fatal_startup_error.is_none() {
+                    return;
+                }
+                self.startup_retrying = false;
+                match result {
+                    Ok(recovered) => {
+                        let recovered = *recovered;
+                        let user_dir_display = target_paths.user_dir.display().to_string();
+                        self.paths = target_paths;
+                        self.storage = recovered.storage;
+                        self.ai = recovered.ai;
+                        self.ai_config = recovered.ai_config;
+                        self.ai_config_sources = recovered.ai_config_sources;
+                        self.settings_draft = SettingsDraft::from_config(&self.ai_config);
+                        self.settings_draft
+                            .apply_api_key_source(&self.ai_config_sources);
+                        if let Some(rt) = recovered.runtime {
+                            self.runtime = rt;
+                            self.runtime_ready = true;
+                        }
+                        self.seeded_once = Arc::new(AtomicBool::new(false));
+                        self.initial_route_resolved = false;
+                        self.fatal_startup_error = None;
+                        self.startup_recovery_notice = None;
+                        self.logger.info(&format!(
+                            "startup recovery succeeded (user_dir={user_dir_display}, switched={switched_user_dir})"
+                        ));
+                        self.messages.success(if switched_user_dir {
+                            "已切换到新数据目录（本次会话生效），正在加载学习数据"
+                        } else {
+                            "本地数据库已恢复，正在加载学习数据"
+                        });
+                        self.start_normal_background_tasks();
+                    }
+                    Err(err_msg) => {
+                        self.paths = target_paths;
+                        self.logger
+                            .error(&format!("startup recovery failed: {err_msg}"));
+                        self.fatal_startup_error = Some(err_msg);
+                        self.startup_recovery_notice = Some((
+                            false,
+                            "重新初始化失败，请查看上方错误原因或选择其他数据目录。".to_owned(),
+                        ));
+                    }
+                }
+            }
+            AppEvent::StartupActionNotice { ok, message } => {
+                self.startup_recovery_notice = Some((ok, message));
+            }
             AppEvent::Error {
                 scope,
                 message,
@@ -2385,6 +2601,9 @@ impl AppState {
     }
 
     pub fn refresh_all(&mut self) {
+        if self.fatal_startup_error.is_some() {
+            return;
+        }
         let storage = Arc::clone(&self.storage);
         let seeded_once = Arc::clone(&self.seeded_once);
         let legacy_ecdict_path = self.paths.legacy_ecdict_path();
@@ -4892,4 +5111,62 @@ pub fn format_mm_ss(ms: u64) -> String {
     let mins = total_secs / 60;
     let secs = total_secs % 60;
     format!("{mins:02}:{secs:02}")
+}
+
+/// Returns the platform file-manager command and argument used to open the logs directory.
+pub fn format_log_dir_open_command(log_dir: &Path) -> (&'static str, std::ffi::OsString) {
+    #[cfg(target_os = "windows")]
+    {
+        ("explorer", log_dir.as_os_str().to_os_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ("open", log_dir.as_os_str().to_os_string())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        ("xdg-open", log_dir.as_os_str().to_os_string())
+    }
+}
+
+fn initialize_startup_resources(
+    paths: &AppPaths,
+    ai_config: &AiConfig,
+    build_runtime: bool,
+) -> Result<(Storage, AiClient, Option<tokio::runtime::Runtime>), String> {
+    if let Err(err) = paths.migrate_legacy_layout_if_needed() {
+        return Err(format!(
+            "无法准备数据目录或迁移旧版布局（user_dir={}，data_dir={}）：{err}。请检查目录读写权限与磁盘剩余空间。",
+            paths.user_dir.display(),
+            paths.data_dir.display()
+        ));
+    }
+    let storage = Storage::open_with_user_dir(&paths.db_path, &paths.user_dir).map_err(|err| {
+        format!(
+            "无法打开本地数据库（{}）：{err}。请确认目录可写、磁盘空间充足且数据库文件未损坏。",
+            paths.db_path.display()
+        )
+    })?;
+    if let Err(err) = storage.migrate() {
+        // Drop immediately so half-migrated or incompatible state is never retained.
+        drop(storage);
+        return Err(format!(
+            "本地数据库结构迁移失败（{}）：{err}。为防止数据损坏，应用已停止继续运行。",
+            paths.db_path.display()
+        ));
+    }
+    let ai = AiClient::from_config(ai_config.clone())
+        .map_err(|err| format!("初始化 AI 与网络客户端失败：{err}"))?;
+    let runtime = if build_runtime {
+        Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|err| format!("初始化后台异步运行时失败：{err}"))?,
+        )
+    } else {
+        None
+    };
+    Ok((storage, ai, runtime))
 }

@@ -37,4 +37,7 @@ pub enum StorageError {
 
     #[error("离线 ASR 安装包无效：{0}")]
     InvalidAsrBundle(String),
+
+    #[error("本地数据库不可用：{0}")]
+    InvalidDatabase(String),
 }

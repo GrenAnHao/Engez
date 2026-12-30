@@ -321,6 +321,9 @@ impl AppState {
         delay: Duration,
         min_age: Duration,
     ) {
+        if self.fatal_startup_error.is_some() {
+            return;
+        }
         let storage = Arc::clone(&self.storage);
         let audio_dir = self.paths.audio_dir.clone();
         let logger = self.logger.clone();

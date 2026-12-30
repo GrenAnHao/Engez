@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use english_ai::{
-    AiConfig, AiConfigSources, ConnectionTestResult, RoleplayReply, SentenceAnalysis,
+    AiClient, AiConfig, AiConfigSources, ConnectionTestResult, RoleplayReply, SentenceAnalysis,
     SpeakingFeedback, WordExplanation,
 };
 use english_audio::{AudioAnalysis, ContourComparison};
@@ -12,8 +13,27 @@ use english_core::{
     PhoneticsDiagnosticRecord, Review, Segment, ShadowingAttempt, SpeakingSession, StudyStats,
     UnitProgress, UserWordState, Wordbook,
 };
-use english_storage::{ImportBackupReport, WordbookProgress};
+use english_storage::{ImportBackupReport, Storage, WordbookProgress};
 use uuid::Uuid;
+
+use crate::paths::AppPaths;
+
+#[derive(Clone)]
+pub struct RecoveredStartup {
+    pub storage: Arc<Mutex<Storage>>,
+    pub ai: Arc<AiClient>,
+    pub ai_config: AiConfig,
+    pub ai_config_sources: AiConfigSources,
+    pub runtime: Option<Arc<tokio::runtime::Runtime>>,
+}
+
+impl std::fmt::Debug for RecoveredStartup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoveredStartup")
+            .field("has_runtime", &self.runtime.is_some())
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum AsyncStatus<T> {
@@ -409,6 +429,16 @@ pub enum AppEvent {
         message: String,
         bin_path: Option<PathBuf>,
         model_path: Option<PathBuf>,
+    },
+    StartupRecoveryFinished {
+        seq: u64,
+        target_paths: AppPaths,
+        switched_user_dir: bool,
+        result: Result<Box<RecoveredStartup>, String>,
+    },
+    StartupActionNotice {
+        ok: bool,
+        message: String,
     },
     Error {
         scope: ErrorScope,

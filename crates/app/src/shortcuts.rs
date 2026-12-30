@@ -12,6 +12,9 @@ impl AppState {
     /// Handles `Ctrl+K` / `Cmd+K` to toggle the quick dictionary drawer, `Esc` to close it,
     /// and otherwise ignores chords holding modifier keys or focused text inputs.
     pub fn handle_global_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.fatal_startup_error.is_some() {
+            return false;
+        }
         if is_quick_dict_shortcut(ev) {
             self.toggle_quick_dict(tx);
             return true;

@@ -52,3 +52,4 @@ Status: implemented
 - 与 [本地学习日切日、TTS/材料语速解耦、可调保持率与 Schema v6 契约](../architecture/2026-12-28-local-day-boundary-rate-split-and-profile-v6.md) 部分重叠（在其 10 个二级索引与 `DayBoundary` 基础上，将 `migrate()` 升级为只读快路径、`VACUUM INTO` 迁移快照与 `.v*.bak` 保留 2 份）。
 - 与 [画像与快照异步乱序守卫](2026-12-28-profile-and-snapshot-async-ordering-guards.md) 部分重叠（`refresh_cards_and_stats` 不再在 UI 线程克隆 `self.mistakes`，仍保持 `CardsAndStatsRefreshed` 保留 `unresolved_mistakes_by_error_type` 的归属契约）。
 - 与 [错题与卡片快照字段归属契约](2026-12-29-mistakes-and-cards-snapshot-field-ownership.md) 部分重叠（`Again` 评分改为单任务落库并走单次 `refresh_cards_and_stats_with_mistakes()`）。
+- 与 [启动初始化失败全屏保护页、高版本库拒降级与异步恢复（BUG-7）](2026-12-30-startup-fatal-error-screen-and-safe-recovery.md) 协同（在 `Storage::migrate()` 入口补充高版本 `current_ver > SCHEMA_VERSION` 拒迁守卫，防止旧版二进制静默降级高版本库）。
