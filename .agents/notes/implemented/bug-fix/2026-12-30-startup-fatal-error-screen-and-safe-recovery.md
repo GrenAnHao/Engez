@@ -17,8 +17,8 @@ Status: implemented
    - `Storage::open_with_user_dir()` 在打开连接后检查 `conn.is_readonly(rusqlite::MAIN_DB)`，拒绝 SQLite 对只读文件静默回退只读连接而把错误拖延到运行中写入才爆发的问题。
 3. **非阻塞全屏恢复页与会话内目录切换**：
    - `crates/app/src/views/startup_error.rs` 在原生 `WindowFrame` + `TitleBar` 内居中展示错误详情、`user_dir` / `user-data.db` / `logs/` 三条真实路径与操作按钮：「重试启动」「选择其他数据目录」「打开日志目录」。
-   - 「重试启动」与「选择其他数据目录」（经 `DesktopHost::pick_folder` 选目录后）统一走 `retry_startup_with_user_dir`，在独立短生命周期 OS 线程（`startup-recovery`）执行初始化并经 `AppEvent::StartupRecoveryFinished`（带单调 `startup_init_seq` 守卫）与 `waker()` 回传 UI 线程——既严格遵守 UI 线程非阻塞约束，又在初次 Tokio 运行时失败时依然可恢复。恢复成功后替换 `paths`/`storage`/`ai`/`runtime`、清空 `fatal_startup_error` 并启动常规后台刷新与清扫任务；切换目录明确提示仅对本次会话生效，不擅自篡改系统环境变量或 `config.toml`。
-   - 「打开日志目录」在独立后台线程（`open-log-dir`）调用平台文件管理器命令（Windows `explorer`、macOS `open`、其他 Unix `xdg-open`），成败通过 `AppEvent::StartupActionNotice` 反馈，绝不阻塞 UI 线程。
+   - 「重试启动」与「选择其他数据目录」（经 `on_press_tx` + `DesktopHost::request_folder` 异步调用原生目录选择器后）统一走 `retry_startup_with_user_dir`，在独立短生命周期 OS 线程（`startup-recovery`）执行初始化并经 `AppEvent::StartupRecoveryFinished`（带单调 `startup_init_seq` 守卫）与 `waker()` 回传 UI 线程——既严格遵守 UI 线程非阻塞约束，又在初次 Tokio 运行时失败时依然可恢复。恢复成功后替换 `paths`/`storage`/`ai`/`runtime`、清空 `fatal_startup_error` 并启动常规后台刷新与清扫任务；切换目录明确提示仅对本次会话生效，不擅自篡改系统环境变量或 `config.toml`。
+   - 「打开日志目录」在独立后台线程（`open-log-dir`）先检查 `create_dir_all(&log_dir)` 结果，目录不可创建时直接回报 `ok: false` 与手动路径，确认目录就绪后再调用平台文件管理器命令（Windows `explorer`、macOS `open`、其他 Unix `xdg-open`），成败通过 `AppEvent::StartupActionNotice` 反馈，绝不阻塞 UI 线程。
 
 ## Alternatives considered
 

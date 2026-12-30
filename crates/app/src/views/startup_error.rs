@@ -121,7 +121,7 @@ pub fn view(s: &AppState, ui: &UiCtx, fatal_error: &str, window_width: f32) -> E
             Button::new("选择其他数据目录")
                 .key("startup-pick-user-dir-btn")
                 .disabled(s.startup_retrying)
-                .on_press(|st: &mut AppState| st.choose_startup_user_dir())
+                .on_press_tx(|st: &mut AppState, tx| st.choose_startup_user_dir(tx))
                 .build(ui),
         )
         .child(

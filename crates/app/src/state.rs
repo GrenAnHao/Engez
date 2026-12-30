@@ -816,15 +816,24 @@ impl AppState {
         self.retry_startup_with_user_dir(None);
     }
 
-    pub fn choose_startup_user_dir(&mut self) {
+    pub fn choose_startup_user_dir(&mut self, tx: &mut Tx) {
         if self.fatal_startup_error.is_none() || self.startup_retrying {
             return;
         }
         let host = Rc::clone(&self.host);
         let opts = FileDialogOptions::new().title("选择其他用户数据目录");
-        if let Some(dir) = host.pick_folder(&opts) {
-            self.retry_startup_with_user_dir(Some(dir));
-        }
+        host.request_folder(
+            HostState::Any(self),
+            &opts,
+            tx,
+            Box::new(|state, picked, _| {
+                if let Some(st) = state.cast::<AppState>()
+                    && let Some(dir) = picked
+                {
+                    st.retry_startup_with_user_dir(Some(dir));
+                }
+            }),
+        );
     }
 
     /// Re-attempts database opening/migration, AI client setup, and runtime initialization off
@@ -893,20 +902,29 @@ impl AppState {
         let spawn_res = std::thread::Builder::new()
             .name("open-log-dir".to_owned())
             .spawn(move || {
-                let _ = std::fs::create_dir_all(&log_dir);
-                let (program, arg) = format_log_dir_open_command(&log_dir);
-                let (ok, message) = match std::process::Command::new(program).arg(&arg).spawn() {
-                    Ok(_) => (
-                        true,
-                        format!("已请求系统打开日志目录：{}", log_dir.display()),
-                    ),
-                    Err(err) => (
+                let (ok, message) = if let Err(err) = std::fs::create_dir_all(&log_dir) {
+                    (
                         false,
                         format!(
-                            "无法自动打开日志目录（{err}），请手动访问：{}",
+                            "无法创建或访问日志目录（{err}），请手动访问：{}",
                             log_dir.display()
                         ),
-                    ),
+                    )
+                } else {
+                    let (program, arg) = format_log_dir_open_command(&log_dir);
+                    match std::process::Command::new(program).arg(&arg).spawn() {
+                        Ok(_) => (
+                            true,
+                            format!("已请求系统打开日志目录：{}", log_dir.display()),
+                        ),
+                        Err(err) => (
+                            false,
+                            format!(
+                                "无法自动打开日志目录（{err}），请手动访问：{}",
+                                log_dir.display()
+                            ),
+                        ),
+                    }
                 };
                 let _ = tx.send(AppEvent::StartupActionNotice { ok, message });
                 if let Some(w) = waker {

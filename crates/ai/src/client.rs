@@ -532,6 +532,7 @@ impl AiClient {
         audio_path: &Path,
         cancel: &Option<Arc<AtomicBool>>,
     ) -> Result<String> {
+        let whisper_http = self.whisper_http_client()?;
         let bytes = tokio::fs::read(audio_path)
             .await
             .map_err(|e| AiError::Io(format!("failed to read {}: {e}", audio_path.display())))?;
@@ -564,7 +565,6 @@ impl AiClient {
                 let form = Form::new()
                     .text("model", self.whisper_model.clone())
                     .part("file", file_part);
-                let whisper_http = self.whisper_http_client().map_err(AttemptError::from)?;
                 let resp = whisper_http
                     .post(&url)
                     .bearer_auth(&self.api_key)
@@ -1371,6 +1371,7 @@ mod tests {
     #[tokio::test]
     async fn disabled_client_is_infallible_and_fails_cleanly_on_request() {
         let cfg = AiConfig {
+            base_url: "https://api.openai.com/v1".to_owned(),
             api_key: "sk-test12345678".to_owned(),
             ..AiConfig::default()
         };
@@ -1382,6 +1383,21 @@ mod tests {
         assert!(
             matches!(err, AiError::Network(_)),
             "expected Network error from disabled client, got {err:?}"
+        );
+
+        // Remote Whisper must fail fast before touching disk or entering retry backoff.
+        let started = Instant::now();
+        let whisper_err = client
+            .transcribe_remote_whisper(Path::new("/nonexistent/audio.wav"), &None)
+            .await
+            .expect_err("disabled client whisper must fail fast");
+        assert!(
+            matches!(whisper_err, AiError::Network(_)),
+            "expected fast-fail Network error before reading audio file, got {whisper_err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "disabled client whisper must not retry with backoff"
         );
     }
 }

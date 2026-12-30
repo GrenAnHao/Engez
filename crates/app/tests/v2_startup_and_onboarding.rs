@@ -252,10 +252,11 @@ fn future_schema_db_blocks_half_migrated_run_and_recovers_by_switching_user_dir(
         .unwrap();
     assert_eq!(ver_after, 999);
 
-    // Choose a fresh writable user_dir via DesktopHost::pick_folder and recover seamlessly.
+    // Choose a fresh writable user_dir via DesktopHost::request_folder and recover seamlessly.
     let alternate_user_dir = dir.path().join("alternate-user-data");
     headless.push_folder(&alternate_user_dir);
-    state.choose_startup_user_dir();
+    let mut tx = rune::Tx::default();
+    state.choose_startup_user_dir(&mut tx);
     common::wait_until(
         &mut state,
         "switching user_dir recovers into normal app flow",
@@ -287,4 +288,27 @@ fn unwritable_user_dir_file_blocker_enters_fatal_startup_error_without_panic() {
     let (program, arg) = english_app::state::format_log_dir_open_command(&log_dir);
     assert!(!program.is_empty());
     assert_eq!(arg, log_dir.as_os_str());
+
+    // When data_dir itself is blocked by a regular file, open_startup_log_dir must report ok: false
+    // instead of spawning the OS file manager on a non-existent directory.
+    let blocked_data_dir = dir.path().join("blocked-data-dir");
+    std::fs::write(&blocked_data_dir, b"regular file blocking data_dir").unwrap();
+    let blocked_paths = AppPaths::from_roots(blocked_data_dir, blocked_user_dir);
+    let mut blocked_state = AppState::new_with_paths(
+        blocked_paths,
+        AiConfig::default(),
+        Rc::new(antd_rune::NoopHost),
+    );
+    blocked_state.open_startup_log_dir();
+    common::wait_until(
+        &mut blocked_state,
+        "blocked log dir reports failure notice",
+        |s| s.startup_recovery_notice.is_some(),
+    );
+    let (ok, msg) = blocked_state.startup_recovery_notice.as_ref().unwrap();
+    assert!(!ok, "uncreatable log_dir must report ok=false, got: {msg}");
+    assert!(
+        msg.contains("无法创建或访问日志目录"),
+        "expected create_dir_all error message, got: {msg}"
+    );
 }
