@@ -10,7 +10,7 @@ use crate::state::AppState;
 use crate::views::common::{card_type_label, elevated_card, empty_block, subtle_tag_pill};
 
 pub fn render_export_feedback(s: &AppState, ui: &UiCtx) -> Option<El> {
-    match &s.export_status {
+    match &s.backup.export_status {
         AsyncStatus::Idle => None,
         AsyncStatus::Loading(tip) => Some(Spin::new().spinning(true).tip(tip).build(ui)),
         AsyncStatus::Ready(path) => Some(
@@ -47,7 +47,7 @@ pub fn render_error_banner(s: &AppState, ui: &UiCtx) -> Option<El> {
     s.last_error
         .as_ref()
         .filter(|(sc, _, _)| {
-            *sc == ErrorScope::Stats && !matches!(s.export_status, AsyncStatus::Error { .. })
+            *sc == ErrorScope::Stats && !matches!(s.backup.export_status, AsyncStatus::Error { .. })
         })
         .map(|(_, msg, _)| {
             Alert::new(msg)

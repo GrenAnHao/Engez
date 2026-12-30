@@ -284,7 +284,10 @@ fn asr_install_success_writes_config_only_reloads_client_and_excludes_paths_from
     let json_out = root.join("export.json");
     state.export_user_data_to_path(json_out.clone());
     common::wait_until(&mut state, "json export done", |s| {
-        matches!(s.export_status, english_app::events::AsyncStatus::Ready(_))
+        matches!(
+            s.backup.export_status,
+            english_app::events::AsyncStatus::Ready(_)
+        )
     });
     let j = std::fs::read_to_string(&json_out).unwrap();
     assert!(!text_contains_path(&j, &asr_root));
@@ -293,7 +296,10 @@ fn asr_install_success_writes_config_only_reloads_client_and_excludes_paths_from
     let zip_out = root.join("export.zip");
     state.export_user_data_zip_to_path(zip_out.clone());
     common::wait_until(&mut state, "zip export done", |s| {
-        matches!(s.export_status, english_app::events::AsyncStatus::Ready(_))
+        matches!(
+            s.backup.export_status,
+            english_app::events::AsyncStatus::Ready(_)
+        )
     });
     let zf = std::fs::File::open(&zip_out).unwrap();
     let mut za = zip::ZipArchive::new(zf).unwrap();

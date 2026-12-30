@@ -374,7 +374,7 @@ fn ai_draft_guard_filters_stale_success_and_stale_failure_and_close_invalidate()
 fn roleplay_turn_and_session_guards_block_reentry_and_stale_replies() {
     let dir = tempdir().unwrap();
     let mut state = new_state(dir.path());
-    let sc_id = state.roleplay_scenarios[0].id.clone();
+    let sc_id = state.roleplay.scenarios[0].id.clone();
     state.start_roleplay_scenario(sc_id);
 
     // Reentry while reply_status Loading must preserve draft text and return immediately.
@@ -404,7 +404,7 @@ fn roleplay_turn_and_session_guards_block_reentry_and_stale_replies() {
     let wrong_session = Uuid::new_v4();
     state.roleplay.reply_status = AsyncStatus::Loading("current session busy".to_owned());
     let turns_before = state.roleplay.turns.len();
-    let cur_turn_seq = state.roleplay_turn_guard.current();
+    let cur_turn_seq = state.roleplay.turn_guard.current();
     send_ev(
         &mut state,
         AppEvent::RoleplayReplyReady {
@@ -422,8 +422,8 @@ fn roleplay_turn_and_session_guards_block_reentry_and_stale_replies() {
     );
 
     // Old request_seq even with same session_id must also be ignored (turn already invalidated on switch).
-    let old_turn_seq = state.roleplay_turn_guard.current();
-    state.roleplay_turn_guard.invalidate();
+    let old_turn_seq = state.roleplay.turn_guard.current();
+    state.roleplay.turn_guard.invalidate();
     send_ev(
         &mut state,
         AppEvent::RoleplayReplyReady {
@@ -442,15 +442,15 @@ fn roleplay_turn_and_session_guards_block_reentry_and_stale_replies() {
 fn roleplay_transcribe_stale_seq_ignored_and_fresh_transcribe_releases_loading_to_send() {
     let dir = tempdir().unwrap();
     let mut state = new_state(dir.path());
-    let sc_id = state.roleplay_scenarios[0].id.clone();
+    let sc_id = state.roleplay.scenarios[0].id.clone();
 
-    // Start scenario (bumps asr_roleplay seq, invalidating prior transcriptions).
+    // Start scenario (bumps asr_slot seq, invalidating prior transcriptions).
     state.start_roleplay_scenario(sc_id);
-    let stale_asr_seq = state.asr_roleplay.seq;
+    let stale_asr_seq = state.roleplay.asr_slot.seq;
     // Simulate scenario switch after a recording started:
-    let sc2_id = state.roleplay_scenarios[1].id.clone();
+    let sc2_id = state.roleplay.scenarios[1].id.clone();
     state.start_roleplay_scenario(sc2_id);
-    assert!(!state.asr_roleplay.is_current(stale_asr_seq));
+    assert!(!state.roleplay.asr_slot.is_current(stale_asr_seq));
 
     state.roleplay.input_edit = rune::TextEdit::new("keep existing");
     send_ev(
@@ -465,7 +465,7 @@ fn roleplay_transcribe_stale_seq_ignored_and_fresh_transcribe_releases_loading_t
     // Fresh transcription seq: handler clears transcription Loading and enters send_roleplay_turn
     // (no API key in headless state -> send_roleplay_turn immediately produces Error status, proving
     // the auto-send was NOT swallowed by the reply_status.is_loading reentry guard).
-    let (fresh_seq, _flag) = state.asr_roleplay.begin();
+    let (fresh_seq, _flag) = state.roleplay.asr_slot.begin();
     state.roleplay.reply_status = AsyncStatus::Loading("正在转写口语录音...".to_owned());
     send_ev(
         &mut state,
@@ -484,7 +484,7 @@ fn roleplay_transcribe_stale_seq_ignored_and_fresh_transcribe_releases_loading_t
 fn roleplay_issue_save_failure_rolls_back_and_releases_key_for_retry() {
     let dir = tempdir().unwrap();
     let mut state = new_state(dir.path());
-    state.start_roleplay_scenario(state.roleplay_scenarios[0].id.clone());
+    state.start_roleplay_scenario(state.roleplay.scenarios[0].id.clone());
 
     let issue = SpeakingIssue {
         original: "I goed there".to_owned(),

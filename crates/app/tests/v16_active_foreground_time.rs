@@ -411,7 +411,8 @@ fn export_feedback_reports_v7_and_21_tables_and_json_contains_study_active_days(
     let out_path = dir.path().join("export-v7-check.json");
     state.export_all_data_to_path(out_path.clone());
     common::wait_until(&mut state, "export finished", |s| {
-        matches!(&s.export_status, AsyncStatus::Ready(p) if p == &out_path) && out_path.is_file()
+        matches!(&s.backup.export_status, AsyncStatus::Ready(p) if p == &out_path)
+            && out_path.is_file()
     });
 
     let raw_json = std::fs::read_to_string(&out_path).unwrap();

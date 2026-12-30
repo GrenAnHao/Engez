@@ -1853,7 +1853,7 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
             }
         }
     }
-    for sc in s.roleplay_scenarios.iter().take(4) {
+    for sc in s.roleplay.scenarios.iter().take(4) {
         source_opts.push(SelectOption::new(
             format!("rp|{}", sc.id),
             format!("[口语] {}", short_label(&sc.starter_line, 44)),
@@ -1938,7 +1938,8 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                                             }
                                             ["rp", sc_id] => {
                                                 if let Some(sc) = st
-                                                    .roleplay_scenarios
+                                                    .roleplay
+                                                    .scenarios
                                                     .iter()
                                                     .find(|x| x.id == *sc_id)
                                                 {
@@ -2527,7 +2528,7 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                                             .ok_text("删除")
                                             .cancel_text("取消")
                                             .ok_danger(true)
-                                            .disabled(s.pending_deletions > 0)
+                                            .disabled(s.backup.pending_deletions > 0)
                                             .on_confirm(move |st: &mut AppState, _tx| {
                                                 st.request_delete_shadowing_attempt(aid_copy);
                                             })

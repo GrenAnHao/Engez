@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod asr_manager;
+pub mod backup;
 pub mod ecdict_manager;
 pub mod events;
 pub mod logging;
@@ -9,6 +10,7 @@ pub mod refresh;
 pub mod request_guard;
 pub mod review;
 pub mod review_engine;
+pub mod roleplay;
 pub mod shortcuts;
 pub mod state;
 pub mod state_deletion;

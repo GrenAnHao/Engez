@@ -33,7 +33,7 @@ fn app_startup_and_async_errors_write_redacted_rolling_log_file() {
     let missing_zip = root.join("missing-backup.zip");
     state.import_backup_zip_from_path(missing_zip);
     common::wait_until(&mut state, "import failed with error status", |s| {
-        matches!(s.import_status, AsyncStatus::Error { .. })
+        matches!(s.backup.import_status, AsyncStatus::Error { .. })
     });
     state.drain_events();
 

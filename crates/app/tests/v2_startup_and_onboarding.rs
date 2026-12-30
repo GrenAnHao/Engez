@@ -28,7 +28,7 @@ fn clean_startup_seeds_assets_and_routes_to_onboarding() {
     assert!(state.lexicon_count >= 350);
     assert_eq!(state.wordbooks.len(), 9);
     assert!(state.curriculum_units.len() >= 15);
-    assert!(state.roleplay_scenarios.len() >= 30);
+    assert!(state.roleplay.scenarios.len() >= 30);
     assert!(state.paths.tts_cache_dir.is_dir());
 
     // Self-select onboarding flow (B1, Career + Daily, 20 min).

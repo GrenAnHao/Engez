@@ -377,13 +377,13 @@ fn startup_cleanup_removes_stale_zip_import_staging_dir_and_app_zip_round_trip_w
     src_state.export_user_data_zip_to_path(zip_out.clone());
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     while !matches!(
-        src_state.export_status,
+        src_state.backup.export_status,
         english_app::events::AsyncStatus::Ready(_)
     ) {
         assert!(
             std::time::Instant::now() < deadline,
             "ZIP export timed out: {:?}",
-            src_state.export_status
+            src_state.backup.export_status
         );
         src_state.drain_events();
         std::thread::sleep(Duration::from_millis(10));
@@ -395,13 +395,13 @@ fn startup_cleanup_removes_stale_zip_import_staging_dir_and_app_zip_round_trip_w
     dst_state.import_backup_zip_from_path(zip_out);
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     while !matches!(
-        dst_state.import_status,
+        dst_state.backup.import_status,
         english_app::events::AsyncStatus::Ready(_)
     ) {
         assert!(
             std::time::Instant::now() < deadline,
             "ZIP import timed out: {:?}",
-            dst_state.import_status
+            dst_state.backup.import_status
         );
         dst_state.drain_events();
         std::thread::sleep(Duration::from_millis(10));
@@ -409,15 +409,16 @@ fn startup_cleanup_removes_stale_zip_import_staging_dir_and_app_zip_round_trip_w
     assert!(dst_state.paths.audio_dir.join(&src_audio_name).is_file());
 
     // Calling `import_backup_from_path` while an export is Loading must be rejected so it cannot
-    // race with or clear an active export's `backup_cancel_flag`.
-    dst_state.export_status = english_app::events::AsyncStatus::Loading("导出中...".to_owned());
-    dst_state.import_status = english_app::events::AsyncStatus::Idle;
+    // race with or clear an active export's `cancel_flag`.
+    dst_state.backup.export_status =
+        english_app::events::AsyncStatus::Loading("导出中...".to_owned());
+    dst_state.backup.import_status = english_app::events::AsyncStatus::Idle;
     let fake_json = dst_dir.path().join("ignored.json");
     std::fs::write(&fake_json, b"{}").unwrap();
     dst_state.import_backup_from_path(fake_json);
     assert!(
         matches!(
-            dst_state.import_status,
+            dst_state.backup.import_status,
             english_app::events::AsyncStatus::Idle
         ),
         "import_backup_from_path must refuse when export_status is Loading"

@@ -57,7 +57,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 .ok_text("删除")
                 .cancel_text("取消")
                 .ok_danger(true)
-                .disabled(s.pending_deletions > 0)
+                .disabled(s.backup.pending_deletions > 0)
                 .on_confirm(move |st: &mut AppState, _tx| st.request_delete_material(mid))
                 .build(ui)
             }))

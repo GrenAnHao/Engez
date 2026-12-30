@@ -257,9 +257,9 @@ fn phase4_today_plan_streak_export_and_error_states() {
     common::wait_until(
         &mut state,
         "all data exported to target path",
-        |s| matches!(&s.export_status, AsyncStatus::Ready(p) if p == &export_path),
+        |s| matches!(&s.backup.export_status, AsyncStatus::Ready(p) if p == &export_path),
     );
-    assert!(matches!(&state.export_status, AsyncStatus::Ready(p) if p == &export_path));
+    assert!(matches!(&state.backup.export_status, AsyncStatus::Ready(p) if p == &export_path));
 
     let raw_json = std::fs::read_to_string(&export_path).unwrap();
     assert!(!raw_json.contains(secret_key));

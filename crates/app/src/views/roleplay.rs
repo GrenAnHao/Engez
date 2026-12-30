@@ -15,7 +15,8 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let has_ai = s.ai.has_api_key();
 
     let filtered_scenarios: Vec<_> = s
-        .roleplay_scenarios
+        .roleplay
+        .scenarios
         .iter()
         .filter(|sc| s.roleplay.cefr_filter.is_none_or(|c| sc.cefr == c))
         .filter(|sc| s.roleplay.goal_filter.is_none_or(|g| sc.goal_tag == g))
@@ -126,7 +127,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             .key("rp-browser-card")
             .title(format!(
                 "情景剧本库（共 {} 个）",
-                s.roleplay_scenarios.len()
+                s.roleplay.scenarios.len()
             ))
             .child(
                 col()
