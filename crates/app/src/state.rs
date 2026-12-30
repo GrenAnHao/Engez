@@ -590,7 +590,12 @@ impl AppState {
         let placement_bank = seeds::load_builtin_placement_bank().unwrap_or_default();
         let builtin_lexicon = seeds::load_builtin_lexicon().unwrap_or_default();
         let roleplay_scenarios = seeds::load_builtin_scenarios().unwrap_or_default();
-        let default_profile = LearnerProfile::default();
+        let mut default_profile = LearnerProfile::default();
+        if fatal_startup_error.is_none()
+            && let Ok(Some(saved_profile)) = storage.get_learner_profile()
+        {
+            default_profile.day_rollover_hour = saved_profile.effective_day_rollover_hour() as i32;
+        }
         let initial_boundary = english_core::DayBoundary::new(
             chrono::Local::now().offset().local_minus_utc(),
             default_profile.effective_day_rollover_hour(),
@@ -1450,10 +1455,11 @@ impl AppState {
                 self.shadowing_attempts = snap.shadowing_attempts.clone();
                 self.shadowing.recent_attempts =
                     snap.shadowing_attempts.into_iter().take(12).collect();
-                for day in snap.study_active_days {
-                    self.active_study
-                        .merge_persisted_max(day.study_day, day.active_ms);
-                }
+                self.active_study.merge_snapshot_days(
+                    snap.study_active_days
+                        .into_iter()
+                        .map(|day| (day.study_day, day.active_ms)),
+                );
                 if let Some(note) = snap.ecdict_notice {
                     self.settings_draft.ecdict_notice = Some((false, note));
                 }

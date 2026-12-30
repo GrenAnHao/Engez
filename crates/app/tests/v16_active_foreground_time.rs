@@ -449,3 +449,256 @@ fn export_feedback_reports_v7_and_21_tables_and_json_contains_study_active_days(
         "expected export feedback mentioning {expected_ver} and 21 张表, got {texts:?}"
     );
 }
+
+#[test]
+fn snapshot_loaded_during_inflight_flush_defers_without_double_count_or_regression() {
+    let dir = tempdir().unwrap();
+    let mut state = new_state(dir.path());
+    let t0 = now_utc_ms();
+    let today_key = current_day_key(&state, t0);
+    let other_day = "2026-12-20".to_owned();
+
+    // Case 1: Normal flush of Δ = 30_000ms on top of persisted = 60_000ms.
+    // While flush is in flight, SQLite already has 90_000ms and a concurrent SnapshotLoaded arrives.
+    state.active_study =
+        english_app::state_study_time::ActiveStudyRuntime::new(t0, today_key.clone(), 60_000);
+    state
+        .active_study
+        .inflight_deltas
+        .insert(today_key.clone(), 30_000);
+    state.active_study.flush_in_flight = true;
+    assert_eq!(state.today_active_study_ms(t0), 90_000);
+
+    // Non-inflight day merges immediately, while inflight day is buffered (no transient 120_000ms spike!).
+    state
+        .active_study
+        .merge_snapshot_days([(today_key.clone(), 90_000), (other_day.clone(), 45_000)]);
+    assert_eq!(
+        state.today_active_study_ms(t0),
+        90_000,
+        "SnapshotLoaded during in-flight flush must not double-count inflight delta"
+    );
+    assert_eq!(
+        state.active_study.persisted_by_day.get(&other_day).copied(),
+        Some(45_000)
+    );
+    assert_eq!(
+        state
+            .active_study
+            .deferred_snapshot_persisted
+            .get(&today_key)
+            .copied(),
+        Some(90_000)
+    );
+
+    // Suppose a concurrent backup import raised the DB total even higher (150_000ms) and a real
+    // background SnapshotLoaded arrives via refresh_all() before StudyActiveTimeFlushed settles.
+    state
+        .storage
+        .lock()
+        .unwrap()
+        .add_study_active_batch(&[(today_key.clone(), 150_000)], t0)
+        .unwrap();
+    let seq_before = state.snapshot_seq;
+    state.refresh_all();
+    common::wait_until(
+        &mut state,
+        "concurrent snapshot loaded during inflight flush",
+        |s| s.snapshot_seq > seq_before,
+    );
+    assert_eq!(
+        state.today_active_study_ms(t0),
+        90_000,
+        "real SnapshotLoaded during inflight flush must stay buffered without double-count"
+    );
+    assert_eq!(
+        state
+            .active_study
+            .deferred_snapshot_persisted
+            .get(&today_key)
+            .copied(),
+        Some(150_000)
+    );
+
+    // Now the in-flight flush settles with its own DB total 90_000ms -> inflight deducted,
+    // deferred 150_000ms drained via MAX -> display jumps monotonically to 150_000ms (never regresses!).
+    state
+        .event_tx
+        .send(english_app::events::AppEvent::StudyActiveTimeFlushed {
+            flushed_deltas: vec![(today_key.clone(), 30_000)],
+            new_totals: vec![(today_key.clone(), 90_000, t0)],
+            error: None,
+        })
+        .unwrap();
+    state.drain_events();
+    assert!(state.active_study.inflight_deltas.is_empty());
+    assert!(state.active_study.deferred_snapshot_persisted.is_empty());
+    assert_eq!(state.today_active_study_ms(t0), 150_000);
+    assert_eq!(
+        state.active_study.persisted_by_day.get(&today_key).copied(),
+        Some(150_000)
+    );
+
+    // Case 2: Flush fails while a concurrent backup SnapshotLoaded buffered a higher persisted value.
+    // On error settlement, failed delta returns to pending_deltas AND deferred snapshot still merges.
+    state
+        .active_study
+        .inflight_deltas
+        .insert(today_key.clone(), 20_000);
+    state.active_study.flush_in_flight = true;
+    state
+        .active_study
+        .merge_snapshot_days([(today_key.clone(), 210_000)]);
+    assert_eq!(state.today_active_study_ms(t0), 170_000);
+
+    state
+        .event_tx
+        .send(english_app::events::AppEvent::StudyActiveTimeFlushed {
+            flushed_deltas: vec![(today_key.clone(), 20_000)],
+            new_totals: Vec::new(),
+            error: Some("simulated sqlite busy".to_owned()),
+        })
+        .unwrap();
+    state.drain_events();
+    assert!(state.active_study.inflight_deltas.is_empty());
+    assert!(state.active_study.deferred_snapshot_persisted.is_empty());
+    assert_eq!(
+        state.active_study.persisted_by_day.get(&today_key).copied(),
+        Some(210_000)
+    );
+    assert_eq!(
+        state.active_study.pending_deltas.get(&today_key).copied(),
+        Some(20_000)
+    );
+    assert_eq!(state.today_active_study_ms(t0), 230_000);
+}
+
+#[test]
+fn quit_cleanup_waits_for_inflight_flush_with_empty_and_nonempty_tail_batch() {
+    // Path 1: Blur/force-flush empties pending_deltas into inflight_deltas, then immediate quit
+    // arrives while the Tokio spawn_blocking write is still blocked on storage.lock().
+    {
+        let dir = tempdir().unwrap();
+        let mut state = new_state(dir.path());
+        let t0 = now_utc_ms();
+        let today_key = current_day_key(&state, t0);
+        state.active_study =
+            english_app::state_study_time::ActiveStudyRuntime::new(t0, today_key.clone(), 0);
+        state
+            .active_study
+            .pending_deltas
+            .insert(today_key.clone(), 40_000);
+
+        let storage_arc = Arc::clone(&state.storage);
+        let storage_lock = storage_arc.lock().unwrap();
+        state.dispatch_active_study_flush_at(true, t0);
+        assert!(state.active_study.flush_in_flight);
+        assert!(state.active_study.pending_deltas.is_empty());
+
+        // Quit immediately with empty tail batch: must STILL spawn and wait for in-flight flush.
+        let handle = state
+            .flush_active_study_on_quit_joinable(t0)
+            .expect("in-flight flush must keep quit cleanup waiting even when tail batch is empty");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(
+            !handle.is_finished(),
+            "quit thread must wait on inflight barrier until in-flight flush completes"
+        );
+
+        drop(storage_lock);
+        handle.join().unwrap();
+
+        let db_ms = state
+            .storage
+            .lock()
+            .unwrap()
+            .get_study_active_ms(&today_key)
+            .unwrap();
+        assert_eq!(
+            db_ms, 40_000,
+            "in-flight blur flush must finish before quit returns"
+        );
+    }
+
+    // Path 2: In-flight periodic flush AND additional pending tail delta accrued before quit.
+    {
+        let dir = tempdir().unwrap();
+        let mut state = new_state(dir.path());
+        let t0 = now_utc_ms();
+        let today_key = current_day_key(&state, t0);
+        state.active_study =
+            english_app::state_study_time::ActiveStudyRuntime::new(t0, today_key.clone(), 0);
+        state
+            .active_study
+            .pending_deltas
+            .insert(today_key.clone(), 30_000);
+
+        let storage_arc = Arc::clone(&state.storage);
+        let storage_lock = storage_arc.lock().unwrap();
+        state.dispatch_active_study_flush_at(false, t0);
+        state
+            .active_study
+            .pending_deltas
+            .insert(today_key.clone(), 15_000);
+
+        let handle = state
+            .flush_active_study_on_quit_joinable(t0)
+            .expect("must wait for in-flight flush and persist tail batch");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(!handle.is_finished());
+
+        drop(storage_lock);
+        handle.join().unwrap();
+
+        let db_ms = state
+            .storage
+            .lock()
+            .unwrap()
+            .get_study_active_ms(&today_key)
+            .unwrap();
+        assert_eq!(
+            db_ms, 45_000,
+            "quit must persist both the in-flight batch (30s) and the final tail batch (15s)"
+        );
+    }
+}
+
+#[test]
+fn startup_uses_persisted_rollover_hour_for_initial_active_study_baseline() {
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    std::fs::create_dir_all(&paths.user_dir).unwrap();
+    let now_ms = now_utc_ms();
+
+    // Persist a custom rollover hour (e.g., 23) and a study_active_days entry matching that boundary.
+    let custom_rollover: i32 = 23;
+    let custom_boundary = english_core::DayBoundary::new(
+        chrono::Local::now().offset().local_minus_utc(),
+        custom_rollover as u32,
+    );
+    let custom_today_key = custom_boundary.date_key_from_ms(now_ms).unwrap_or_else(|| {
+        custom_boundary
+            .date_or_epoch_from_ms(now_ms)
+            .format("%Y-%m-%d")
+            .to_string()
+    });
+    {
+        let st = Storage::open_with_user_dir(&paths.db_path, &paths.user_dir).unwrap();
+        st.migrate().unwrap();
+        let prof = english_core::LearnerProfile {
+            day_rollover_hour: custom_rollover,
+            updated_at: now_ms,
+            ..Default::default()
+        };
+        st.upsert_learner_profile(&prof).unwrap();
+        st.add_study_active_batch(&[(custom_today_key.clone(), 240_000)], now_ms)
+            .unwrap();
+    }
+
+    // Even BEFORE SnapshotLoaded runs, initial startup baseline must use persisted day_rollover_hour.
+    let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
+    let state = AppState::new_with_paths(paths, AiConfig::default(), host);
+    assert_eq!(state.profile.day_rollover_hour, custom_rollover);
+    assert_eq!(state.active_study.last_day_key, custom_today_key);
+    assert_eq!(state.today_active_study_ms(now_ms), 240_000);
+}

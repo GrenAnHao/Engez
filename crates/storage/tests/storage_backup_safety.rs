@@ -762,6 +762,8 @@ struct LegacyDatabaseExportMirror {
     phonetics_diagnostics: Vec<serde_json::Value>,
     #[serde(default)]
     shadowing_attempts: Vec<serde_json::Value>,
+    #[serde(default)]
+    study_active_days: Vec<serde_json::Value>,
 }
 
 fn read_zip_entries_and_json(path: &std::path::Path) -> (Vec<String>, String) {

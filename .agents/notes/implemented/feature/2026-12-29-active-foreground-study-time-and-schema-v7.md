@@ -28,9 +28,9 @@ Status: implemented
 
 ### 关键不变量
 
-- **三桶恒等式与单调基线**：任意时刻内存展示值等于 `persisted_by_day + pending_deltas + inflight_deltas`，且 `SnapshotLoaded` 与 `StudyActiveTimeFlushed` 仅以 `MAX` 更新 `persisted_by_day`，旧快照绝不回退已有活跃基线，落盘期间新产生的 `pending_deltas` 绝不被清空。
-- **渲染零写库与后台零唤醒**：`views/learn.rs` 仅读取 `today_active_study_ms(now_ms)`；窗口失焦或隐藏后立即取消 `ACTIVE_STUDY_WAKE_KEY`，禁止后台每秒唤醒渲染循环。
-- **全量与备份语义隔离**：运行期写入使用增量加法（`active_ms + excluded.active_ms`），跨机备份导入使用 `MAX` 幂等覆盖（`MAX(active_ms, excluded.active_ms)`），保证多次导入同一备份绝不翻倍时长。
+- **三桶恒等式、在途快照缓冲与单调基线**：任意时刻内存展示值等于 `persisted_by_day + pending_deltas + inflight_deltas`。`SnapshotLoaded` 对不在 `inflight_deltas` 中的学习日立即 `MAX` 合并，对正处于 `inflight_deltas` 的学习日暂存至 `deferred_snapshot_persisted`（同样按 `MAX` 聚合），待 `StudyActiveTimeFlushed` 扣减 `inflight_deltas` 后（成功与失败分支均执行）统一合入 `persisted_by_day`，消除并发写库提交与快照到达窗口内的瞬时双算和展示倒退，同时保留并发备份导入写入的更高时长；旧快照绝不回退已有活跃基线，落盘期间新产生的 `pending_deltas` 绝不被清空。
+- **渲染零写库、后台零唤醒与退出等待在途批次**：`views/learn.rs` 仅读取 `today_active_study_ms(now_ms)`；`on_window_focus` 直接用 `tx` 在失焦时立即 `cancel_wake(ACTIVE_STUDY_WAKE_KEY)`、复焦可见时立即恢复 1 秒键控唤醒，禁止后台每秒唤醒渲染循环；`flush_active_study_on_quit` 通过 `ActiveStudyRuntime::inflight_done`（`Arc<(Mutex<bool>, Condvar)>` + RAII 守卫）在独立 `std::thread` 中对已在途的 `spawn_blocking` 批次做有界等待（≤ 1.5s），再落库尾批并 `cleanup.finish()`，确保失焦后或周期落库后立即退出不丢时长。
+- **全量与备份语义隔离**：运行期写入使用增量加法（`active_ms + excluded.active_ms`），跨机备份导入使用 `MAX` 幂等覆盖（`MAX(active_ms, excluded.active_ms)`），保证多次导入同一备份绝不翻倍时长；`export_user_data_with_external_refs` 在同一读事务内同时输出 `study_active_days` 与可选外部音频清单。
 
 ## Alternatives considered
 

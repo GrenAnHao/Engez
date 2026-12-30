@@ -4229,6 +4229,9 @@ impl AppState {
         if self.profile.day_rollover_hour == h {
             return;
         }
+        // Settle foreground time accumulated so far under the previous rollover boundary before
+        // switching `day_rollover_hour`.
+        self.accrue_active_study_now(now_utc_ms());
         self.profile.day_rollover_hour = h;
         let mut updated = self.profile.clone();
         updated.day_rollover_hour = h;

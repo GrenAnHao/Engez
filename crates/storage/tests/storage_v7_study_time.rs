@@ -318,6 +318,13 @@ fn user_data_json_and_zip_roundtrip_study_active_days_and_merge_by_max() {
     assert_eq!(rep2.records.study_active_days, 2);
     assert_eq!(st_b.get_study_active_ms("2026-12-28").unwrap(), 3_600_000);
     assert_eq!(st_b.get_study_active_ms("2026-12-29").unwrap(), 600_000);
+
+    // Enabling external audio packaging must still include study_active_days in the same snapshot.
+    let (export_with_ext, _refs) = st_a
+        .export_user_data_with_external_refs(25_000, true)
+        .unwrap();
+    assert_eq!(export_with_ext.study_active_days.len(), 2);
+    assert_eq!(export_with_ext.schema_version, SCHEMA_VERSION);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use english_core::{DayBoundary, ForegroundStudyTracker, STUDY_FLUSH_INTERVAL_MS, StudyInputKind};
 use rune::{QuitCleanup, Tx, WakeKey, WindowEvent};
@@ -11,20 +11,66 @@ use crate::state::{AppState, now_utc_ms};
 /// Keyed 1-second foreground wake timer (deduplicated/cancelled by Rune per surface).
 pub const ACTIVE_STUDY_WAKE_KEY: WakeKey = WakeKey::new(0xA57E_2026_0001);
 
+/// Bounded wait budget inside the 2-second quit-cleanup window for an already in-flight flush
+/// batch to finish its SQLite commit before quitting or writing the final tail batch.
+const QUIT_WAIT_INFLIGHT_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+pub(crate) type InflightFlushGate = Arc<(Mutex<bool>, Condvar)>;
+
+struct InflightGateGuard(InflightFlushGate);
+
+impl Drop for InflightGateGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+fn wait_inflight_gate(gate: &InflightFlushGate, timeout: Duration) {
+    let (lock, cvar) = &**gate;
+    let deadline = Instant::now() + timeout;
+    let Ok(mut done) = lock.lock() else {
+        return;
+    };
+    while !*done {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok((guard, wait_res)) = cvar.wait_timeout(done, remaining) else {
+            break;
+        };
+        done = guard;
+        if wait_res.timed_out() {
+            break;
+        }
+    }
+}
+
 /// In-memory runtime state for foreground active study accounting and throttled SQLite flushing.
 ///
 /// Display invariant:
 /// `today_active_study_ms = persisted_by_day[k] + pending_deltas[k] + inflight_deltas[k]`.
 /// Moving `pending_deltas` into `inflight_deltas` on flush dispatch keeps this sum invariant.
+/// Concurrent `SnapshotLoaded` totals for days currently present in `inflight_deltas` are buffered
+/// in `deferred_snapshot_persisted` until the in-flight batch settles, avoiding transient double
+/// counting and subsequent display regression while preserving higher imported totals.
 #[derive(Debug, Clone)]
 pub struct ActiveStudyRuntime {
     pub tracker: ForegroundStudyTracker,
     pub pending_deltas: BTreeMap<String, i64>,
     pub inflight_deltas: BTreeMap<String, i64>,
     pub persisted_by_day: HashMap<String, i64>,
+    pub deferred_snapshot_persisted: HashMap<String, i64>,
     pub last_flush_attempt_ms: i64,
     pub flush_in_flight: bool,
     pub pending_force_flush: bool,
+    pub(crate) inflight_done: Option<InflightFlushGate>,
     pub last_rendered_bucket: i64,
     pub last_day_key: String,
 }
@@ -41,9 +87,11 @@ impl ActiveStudyRuntime {
             pending_deltas: BTreeMap::new(),
             inflight_deltas: BTreeMap::new(),
             persisted_by_day,
+            deferred_snapshot_persisted: HashMap::new(),
             last_flush_attempt_ms: now_ms,
             flush_in_flight: false,
             pending_force_flush: false,
+            inflight_done: None,
             last_rendered_bucket: persisted / 6_000,
             last_day_key: initial_today_key,
         }
@@ -80,6 +128,44 @@ impl ActiveStudyRuntime {
             .entry(day_key)
             .and_modify(|cur| *cur = (*cur).max(clamped))
             .or_insert(clamped);
+    }
+
+    /// Merges `study_active_days` from a background `SnapshotLoaded` event.
+    ///
+    /// Days not currently in `inflight_deltas` merge immediately via `MAX`. Days that DO have an
+    /// in-flight flush delta are buffered in `deferred_snapshot_persisted` (also via `MAX`) until
+    /// `StudyActiveTimeFlushed` settles and deducts `inflight_deltas`, preventing transient
+    /// double-counting (`persisted + 2Δ`) and a subsequent regression back to `persisted + Δ`.
+    pub fn merge_snapshot_days(&mut self, days: impl IntoIterator<Item = (String, i64)>) {
+        for (day_key, active_ms) in days {
+            let clamped = active_ms.max(0);
+            if clamped == 0 {
+                continue;
+            }
+            if self.inflight_deltas.contains_key(&day_key) {
+                self.deferred_snapshot_persisted
+                    .entry(day_key)
+                    .and_modify(|cur| *cur = (*cur).max(clamped))
+                    .or_insert(clamped);
+            } else {
+                self.merge_persisted_max(day_key, clamped);
+            }
+        }
+    }
+
+    /// Applies any buffered snapshot totals whose day keys are no longer in `inflight_deltas`.
+    pub fn drain_non_inflight_deferred_snapshots(&mut self) {
+        if self.deferred_snapshot_persisted.is_empty() {
+            return;
+        }
+        let deferred = std::mem::take(&mut self.deferred_snapshot_persisted);
+        for (day_key, active_ms) in deferred {
+            if self.inflight_deltas.contains_key(&day_key) {
+                self.deferred_snapshot_persisted.insert(day_key, active_ms);
+            } else {
+                self.merge_persisted_max(day_key, active_ms);
+            }
+        }
     }
 }
 
@@ -129,6 +215,17 @@ impl AppState {
         }
     }
 
+    /// Settles elapsed foreground active time up to `now_ms` under the current day boundary.
+    pub fn accrue_active_study_now(&mut self, now_ms: i64) {
+        if self.fatal_startup_error.is_some() {
+            return;
+        }
+        let boundary = self.current_day_boundary();
+        self.active_study
+            .tracker
+            .accrue(now_ms, boundary, &mut self.active_study.pending_deltas);
+    }
+
     /// Updates focus state and immediately dispatches a background flush when losing focus with
     /// pending deltas (single in-flight batch protocol, zero UI blocking).
     pub fn set_active_study_focus(&mut self, focused: bool, now_ms: i64) {
@@ -145,6 +242,26 @@ impl AppState {
         );
         if prev && !focused && !self.active_study.pending_deltas.is_empty() {
             self.dispatch_active_study_flush_at(true, now_ms);
+        }
+    }
+
+    /// Updates focus state from Rune's `on_window_focus` callback and immediately syncs
+    /// `ACTIVE_STUDY_WAKE_KEY` via `tx` (cancelling immediately on blur, scheduling immediately on
+    /// focus while visible) so background wakeups never wait for an extra `poll` tick.
+    pub fn set_active_study_focus_with_tx(&mut self, focused: bool, now_ms: i64, tx: &mut Tx) {
+        if self.fatal_startup_error.is_some() {
+            tx.cancel_wake(ACTIVE_STUDY_WAKE_KEY);
+            return;
+        }
+        let visible = tx.window_visible();
+        if visible != self.active_study.tracker.visible {
+            self.set_active_study_visible(visible, now_ms);
+        }
+        self.set_active_study_focus(focused, now_ms);
+        if self.active_study.tracker.focused && self.active_study.tracker.visible {
+            tx.wake_after_key(ACTIVE_STUDY_WAKE_KEY, Duration::from_millis(1_000));
+        } else {
+            tx.cancel_wake(ACTIVE_STUDY_WAKE_KEY);
         }
     }
 
@@ -209,8 +326,10 @@ impl AppState {
                 .and_modify(|v| *v = v.saturating_add(*ms))
                 .or_insert(*ms);
         }
+        let inflight_gate: InflightFlushGate = Arc::new((Mutex::new(false), Condvar::new()));
         self.active_study.flush_in_flight = true;
         self.active_study.pending_force_flush = false;
+        self.active_study.inflight_done = Some(Arc::clone(&inflight_gate));
         self.active_study.last_flush_attempt_ms = now_ms;
 
         let storage = Arc::clone(&self.storage);
@@ -219,8 +338,12 @@ impl AppState {
         let db_batch = flushed_deltas.clone();
 
         self.runtime.spawn(async move {
+            let gate_guard = InflightGateGuard(inflight_gate);
             let res =
                 tokio::task::spawn_blocking(move || -> Result<Vec<(String, i64, i64)>, String> {
+                    // Declared before acquiring `storage.lock()` so `st` drops before `_gate_guard`
+                    // signals completion (and panic/early-return still wakes quit waiters).
+                    let _gate_guard = gate_guard;
                     let st = storage
                         .lock()
                         .map_err(|e| format!("storage lock poisoned: {e}"))?;
@@ -273,6 +396,7 @@ impl AppState {
             }
         }
         self.active_study.flush_in_flight = false;
+        self.active_study.inflight_done = None;
 
         if let Some(err_msg) = error {
             for (day, ms) in flushed_deltas {
@@ -284,6 +408,7 @@ impl AppState {
                         .or_insert(ms);
                 }
             }
+            self.active_study.drain_non_inflight_deferred_snapshots();
             self.active_study.pending_force_flush = false;
             self.logger.error(&format!(
                 "foreground active study time flush failed: {err_msg}"
@@ -292,6 +417,7 @@ impl AppState {
             for (day, total, _updated_at) in new_totals {
                 self.active_study.merge_persisted_max(day, total);
             }
+            self.active_study.drain_non_inflight_deferred_snapshots();
             if self.active_study.pending_force_flush && !self.active_study.pending_deltas.is_empty()
             {
                 self.active_study.pending_force_flush = false;
@@ -346,12 +472,14 @@ impl AppState {
         dirty
     }
 
-    /// Spawns a plain OS thread (independent of Tokio runtime shutdown) to persist any final
-    /// pending active study deltas before process exit. Always signals `cleanup.finish()`.
+    /// Spawns a plain OS thread (independent of Tokio runtime shutdown) to wait (bounded) for any
+    /// already in-flight flush batch and then persist any final pending active study deltas before
+    /// process exit. Always signals `cleanup.finish()`.
     pub fn flush_active_study_on_quit(&mut self, cleanup: QuitCleanup) {
         let now_ms = now_utc_ms();
         let batch = self.take_final_active_study_batch_at(now_ms);
-        if batch.is_empty() {
+        let inflight_done = self.active_study.inflight_done.take();
+        if batch.is_empty() && inflight_done.is_none() {
             cleanup.finish();
             return;
         }
@@ -359,7 +487,12 @@ impl AppState {
         let _ = std::thread::Builder::new()
             .name("study-time-quit-flush".to_owned())
             .spawn(move || {
-                if let Ok(st) = storage.lock() {
+                if let Some(gate) = inflight_done {
+                    wait_inflight_gate(&gate, QUIT_WAIT_INFLIGHT_TIMEOUT);
+                }
+                if !batch.is_empty()
+                    && let Ok(st) = storage.lock()
+                {
                     let _ = st.add_study_active_batch(&batch, now_ms);
                 }
                 cleanup.finish();
@@ -372,14 +505,20 @@ impl AppState {
         now_ms: i64,
     ) -> Option<std::thread::JoinHandle<()>> {
         let batch = self.take_final_active_study_batch_at(now_ms);
-        if batch.is_empty() {
+        let inflight_done = self.active_study.inflight_done.take();
+        if batch.is_empty() && inflight_done.is_none() {
             return None;
         }
         let storage = Arc::clone(&self.storage);
         std::thread::Builder::new()
             .name("study-time-quit-flush-test".to_owned())
             .spawn(move || {
-                if let Ok(st) = storage.lock() {
+                if let Some(gate) = inflight_done {
+                    wait_inflight_gate(&gate, QUIT_WAIT_INFLIGHT_TIMEOUT);
+                }
+                if !batch.is_empty()
+                    && let Ok(st) = storage.lock()
+                {
                     let _ = st.add_study_active_batch(&batch, now_ms);
                 }
             })
