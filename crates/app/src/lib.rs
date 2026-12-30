@@ -15,6 +15,7 @@ pub mod state_mistakes;
 pub mod state_phonetics;
 pub mod state_quick_dict;
 pub mod state_shadowing;
+pub mod state_study_time;
 pub mod state_v2;
 pub mod state_wordbook;
 pub mod views;
@@ -46,6 +47,13 @@ pub fn build_app() -> rune::App<AppState> {
         )
     })
     .titlebar(rune::Titlebar::new(TITLEBAR_H))
+    .on_window_event(|st, ev, _tx| {
+        st.handle_active_study_window_event(ev, crate::state::now_utc_ms());
+        false
+    })
+    .on_quit_cleanup(std::time::Duration::from_secs(2), |st, cleanup, _tx| {
+        st.flush_active_study_on_quit(cleanup);
+    })
     .font_smoothing(default_font_smoothing())
     .script_fallback(*b"Hani", "Microsoft YaHei, PingFang SC, Noto Sans CJK SC")
 }

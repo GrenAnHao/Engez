@@ -11,7 +11,8 @@ use english_core::{
     Card, CurriculumUnit, DailyPlan, DialogueSession, DialogueTurn, DictationDiff,
     ExamWordbookScope, ExamWordbookScopes, Item, LearnerProfile, LexiconEntry, Material, Mistake,
     PhonemeConfusionStat, PhonemeProgress, PhoneticsDiagnosticRecord, Review, Segment,
-    ShadowingAttempt, SpeakingSession, StudyStats, UnitProgress, UserWordState, Wordbook,
+    ShadowingAttempt, SpeakingSession, StudyActiveDay, StudyStats, UnitProgress, UserWordState,
+    Wordbook,
 };
 use english_storage::{ImportBackupReport, Storage, WordbookProgress};
 use uuid::Uuid;
@@ -93,6 +94,8 @@ pub struct AppSnapshot {
     pub phonetics_diagnostics: Vec<PhoneticsDiagnosticRecord>,
     // v4 shadowing table
     pub shadowing_attempts: Vec<ShadowingAttempt>,
+    // v7 foreground active study time table
+    pub study_active_days: Vec<StudyActiveDay>,
 }
 
 #[derive(Debug, Clone)]
@@ -469,6 +472,11 @@ pub enum AppEvent {
         req_seq: u64,
         slug: String,
         result: Result<ExamWordbookScopeAppliedPayload, String>,
+    },
+    StudyActiveTimeFlushed {
+        flushed_deltas: Vec<(String, i64)>,
+        new_totals: Vec<(String, i64, i64)>,
+        error: Option<String>,
     },
     Error {
         scope: ErrorScope,

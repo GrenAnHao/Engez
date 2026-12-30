@@ -14,6 +14,7 @@ pub mod profile;
 pub mod scheduler;
 pub mod session;
 pub mod stats;
+pub mod study_time;
 pub mod subtitle;
 pub mod warmup;
 
@@ -90,6 +91,10 @@ pub use stats::{
     compute_shadowing_summary_with_boundary, compute_study_stats,
     compute_study_stats_from_aggregates, compute_study_stats_with_boundary,
     count_unresolved_mistakes_by_error_type, percent_ratio, utc_date_from_ms, utc_day_start_ms,
+};
+pub use study_time::{
+    ForegroundStudyTracker, STUDY_FLUSH_INTERVAL_MS, STUDY_IDLE_TIMEOUT_MS, StudyActiveDay,
+    StudyInputKind, is_valid_study_day_key,
 };
 pub use subtitle::parse_subtitles;
 pub use warmup::{

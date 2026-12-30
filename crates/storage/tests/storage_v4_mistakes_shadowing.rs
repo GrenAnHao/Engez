@@ -43,12 +43,12 @@ fn mk_mistake(source: MistakeSource, orig: &str, corr: &str, created_at: i64) ->
 }
 
 #[test]
-fn fresh_v4_has_20_tables_and_idempotent_migrate() {
+fn fresh_v7_has_21_tables_and_idempotent_migrate() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("user-data.db");
     let st = Storage::open(&db_path).unwrap();
     st.migrate().unwrap();
-    assert_eq!(SCHEMA_VERSION, 6);
+    assert_eq!(SCHEMA_VERSION, 7);
     assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
     st.migrate().unwrap();
     assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
@@ -62,8 +62,9 @@ fn fresh_v4_has_20_tables_and_idempotent_migrate() {
         .unwrap()
         .collect::<std::result::Result<_, _>>()
         .unwrap();
-    assert_eq!(tables.len(), 20, "tables={tables:?}");
+    assert_eq!(tables.len(), 21, "tables={tables:?}");
     assert!(tables.contains("shadowing_attempts"));
+    assert!(tables.contains("study_active_days"));
 }
 
 #[test]

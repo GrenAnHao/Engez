@@ -8,6 +8,7 @@ pub mod mistakes_v4;
 pub mod phonetics;
 pub mod schema;
 pub mod seeds;
+pub mod study_time;
 pub mod v2;
 
 use std::collections::{BTreeMap, HashSet};
@@ -20,7 +21,7 @@ use english_core::{
     LearnerProfile, LexiconEntry, ListeningCardFront, Material, MaterialSourceType, Mistake,
     MistakeSource, PhonemeConfusionStat, PhonemeProgress, PhoneticsDiagnosticRecord, Rating,
     Review, ReviewOutcome, ReviewStatsAggregate, Segment, ShadowingAttempt, SpeakingSession,
-    UnitProgress, UserWordState, Wordbook,
+    StudyActiveDay, UnitProgress, UserWordState, Wordbook,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -288,6 +289,8 @@ pub struct DatabaseExport {
     pub shadowing_attempts: Vec<ShadowingAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_audio: Option<ExternalAudioManifest>,
+    #[serde(default)]
+    pub study_active_days: Vec<StudyActiveDay>,
 }
 
 /// Synchronous SQLite repository. Callers on async UI runtimes wrap calls in `spawn_blocking`.
@@ -423,6 +426,14 @@ impl Storage {
         if current_ver != SCHEMA_VERSION {
             return Ok(false);
         }
+        let has_study_active_days: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'study_active_days')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_study_active_days {
+            return Ok(false);
+        }
         let index_count: i64 = self
             .conn
             .query_row(SECONDARY_INDEX_COUNT_SQL, [], |r| r.get(0))?;
@@ -510,6 +521,13 @@ impl Storage {
         {
             self.create_migration_backup_if_missing(&backup_v5_path(db_path))?;
         }
+        if current_ver == 6
+            && has_v2_profile
+            && let Some(ref db_path) = self.db_path
+            && db_path.is_file()
+        {
+            self.create_migration_backup_if_missing(&backup_v6_path(db_path))?;
+        }
 
         let tx = self.conn.unchecked_transaction()?;
         tx.execute_batch(schema::MIGRATION_SQL_V1)?;
@@ -588,6 +606,7 @@ impl Storage {
             [],
         )?;
         crate::backup::normalize_paths_in_tx(&tx, &self.user_dir)?;
+        tx.execute_batch(schema::MIGRATION_SQL_V7)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
         if let Some(ref db_path) = self.db_path {
@@ -1445,6 +1464,7 @@ impl Storage {
         let phoneme_confusion_stats = phonetics::query_all_phoneme_confusions(&tx)?;
         let phonetics_diagnostics = phonetics::query_all_phonetics_diagnostics(&tx)?;
         let shadowing_attempts = mistakes_v4::query_all_shadowing_attempts(&tx)?;
+        let study_active_days = study_time::query_all_study_active_days(&tx)?;
         tx.commit()?;
 
         Ok(DatabaseExport {
@@ -1472,6 +1492,7 @@ impl Storage {
             phonetics_diagnostics,
             shadowing_attempts,
             external_audio: None,
+            study_active_days,
         })
     }
 
@@ -1517,6 +1538,7 @@ impl Storage {
         let phoneme_confusion_stats = phonetics::query_all_phoneme_confusions(&tx)?;
         let phonetics_diagnostics = phonetics::query_all_phonetics_diagnostics(&tx)?;
         let shadowing_attempts = mistakes_v4::query_all_shadowing_attempts(&tx)?;
+        let study_active_days = study_time::query_all_study_active_days(&tx)?;
         tx.commit()?;
 
         let raw_export = DatabaseExport {
@@ -1544,6 +1566,7 @@ impl Storage {
             phonetics_diagnostics,
             shadowing_attempts,
             external_audio: None,
+            study_active_days,
         };
         let external_refs = if include_external_audio {
             crate::backup::extract_raw_external_audio_refs_from_export(&self.user_dir, &raw_export)
@@ -1645,6 +1668,15 @@ fn backup_v5_path(db_path: &Path) -> PathBuf {
         .map(|n| n.to_os_string())
         .unwrap_or_default();
     name.push(".v5.bak");
+    db_path.with_file_name(name)
+}
+
+fn backup_v6_path(db_path: &Path) -> PathBuf {
+    let mut name = db_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".v6.bak");
     db_path.with_file_name(name)
 }
 

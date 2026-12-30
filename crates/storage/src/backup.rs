@@ -2356,6 +2356,7 @@ pub(crate) fn import_rows_in_tx(
         report,
     )?;
     mistakes_v4::upsert_shadowing_backup_rows(tx, user_dir, &export.shadowing_attempts, report)?;
+    crate::study_time::upsert_study_active_backup_rows(tx, &export.study_active_days, report)?;
 
     Ok(())
 }

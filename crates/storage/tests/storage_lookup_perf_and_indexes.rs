@@ -166,7 +166,7 @@ fn assert_table_and_index_counts(conn: &Connection) {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(table_count, 20, "business table count must stay 20");
+    assert_eq!(table_count, 21, "business table count must be 21 in v7");
 
     for (index_name, _, _) in SECONDARY_INDEXES {
         let count: i64 = conn
@@ -463,14 +463,14 @@ fn broken_external_ecdict_never_blocks_builtin_core_extended_or_lemma_fallbacks(
 }
 
 #[test]
-fn secondary_indexes_created_by_migrate_are_idempotent_non_unique_and_keep_v6() {
-    assert_eq!(SCHEMA_VERSION, 6);
-    assert_eq!(schema::SCHEMA_VERSION, 6);
+fn secondary_indexes_created_by_migrate_are_idempotent_non_unique_and_keep_v7() {
+    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(schema::SCHEMA_VERSION, 7);
 
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("user-data.db");
     let storage = open_migrated_storage(dir.path());
-    assert_eq!(storage.schema_version().unwrap(), 6);
+    assert_eq!(storage.schema_version().unwrap(), SCHEMA_VERSION);
 
     let conn = Connection::open(&db_path).unwrap();
     assert_secondary_indexes_present(&conn);
@@ -479,7 +479,7 @@ fn secondary_indexes_created_by_migrate_are_idempotent_non_unique_and_keep_v6() 
 
     storage.migrate().unwrap();
     storage.migrate().unwrap();
-    assert_eq!(storage.schema_version().unwrap(), 6);
+    assert_eq!(storage.schema_version().unwrap(), SCHEMA_VERSION);
 
     let conn = Connection::open(&db_path).unwrap();
     assert_secondary_indexes_present(&conn);
@@ -497,8 +497,8 @@ fn secondary_indexes_created_by_migrate_are_idempotent_non_unique_and_keep_v6() 
 }
 
 #[test]
-fn missing_indexes_are_backfilled_for_existing_v6_and_legacy_v5_databases() {
-    // Existing v6 file whose user_version is already 6 and which lacks the new indexes.
+fn missing_indexes_are_backfilled_for_existing_v7_and_legacy_v5_databases() {
+    // Existing v7 file whose user_version is already SCHEMA_VERSION and which lacks the new indexes.
     {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("user-data.db");
@@ -509,10 +509,11 @@ fn missing_indexes_are_backfilled_for_existing_v6_and_legacy_v5_databases() {
                 raw.execute(&format!("DROP INDEX IF EXISTS {index_name}"), [])
                     .unwrap();
             }
-            raw.execute_batch("PRAGMA user_version = 6;").unwrap();
+            raw.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+                .unwrap();
         }
         storage.migrate().unwrap();
-        assert_eq!(storage.schema_version().unwrap(), 6);
+        assert_eq!(storage.schema_version().unwrap(), SCHEMA_VERSION);
 
         let raw = Connection::open(&db_path).unwrap();
         assert_secondary_indexes_present(&raw);
@@ -543,7 +544,6 @@ fn missing_indexes_are_backfilled_for_existing_v6_and_legacy_v5_databases() {
 
         let storage = Storage::open(&db_path).unwrap();
         storage.migrate().unwrap();
-        assert_eq!(storage.schema_version().unwrap(), 6);
         assert_eq!(storage.schema_version().unwrap(), SCHEMA_VERSION);
         let item = storage
             .find_item_by_text(ItemKind::Word, "legacy_resilient")

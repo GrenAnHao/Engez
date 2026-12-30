@@ -20,14 +20,16 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let unresolved_count = s.mistakes.iter().filter(|m| !m.resolved).count();
     let unit_progress_vec: Vec<_> = s.unit_progress.values().cloned().collect();
     let word_states_vec: Vec<_> = s.word_states.values().cloned().collect();
+    let now_ms = now_utc_ms();
     let goal = compute_daily_goal_progress_with_boundary(
-        now_utc_ms(),
+        now_ms,
         &s.profile,
         &s.reviews,
         &s.speaking_sessions,
         &s.shadowing_attempts,
         &unit_progress_vec,
         &word_states_vec,
+        s.today_active_study_ms(now_ms),
         s.current_day_boundary(),
     );
 
@@ -300,7 +302,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                                     .child(
                                                         Text::new(format!(
                                                             "{:.1} / {} 分钟",
-                                                            goal.estimated_minutes_today,
+                                                            goal.active_minutes_today,
                                                             goal.target_minutes
                                                         ))
                                                         .secondary()
@@ -320,6 +322,14 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                                 ))
                                                 .font(theme.font_sm())
                                                 .color(theme.color_text_tertiary),
+                                            )
+                                            .child(
+                                                el().key("learn-active-time-hint").w_full().child(
+                                                    text("前台活跃计时：切后台或超 3 分钟无输入/点击不计时")
+                                                        .font(theme.font_sm())
+                                                        .color(theme.color_text_tertiary)
+                                                        .wrap(),
+                                                ),
                                             ),
                                     ),
                                     Col::new(

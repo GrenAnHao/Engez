@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square&logo=rust" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/SRS-FSRS_v6-3B5BDB?style=flat-square" alt="FSRS v6" />
   <img src="https://img.shields.io/badge/CEFR-A1%E2%80%93C1-08979C?style=flat-square" alt="CEFR A1-C1" />
-  <img src="https://img.shields.io/badge/Storage-SQLite_v6-003B57?style=flat-square&logo=sqlite" alt="SQLite v6" />
+  <img src="https://img.shields.io/badge/Storage-SQLite_v7-003B57?style=flat-square&logo=sqlite" alt="SQLite v7" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License" />
 </p>
 
@@ -74,7 +74,7 @@ Engez/
 │   └── seed/              # 示例阅读、字幕与口语话题素材
 ├── crates/
 │   ├── core/              # english-core：FSRS v6 调度、CEFR 画像、分词还原、热身题型、音标/错因/热力图纯逻辑
-│   ├── storage/           # english-storage：SQLite v6 20 表持久化、v1–v5 无损迁移、种子导入、安全备份与 ECDICT 原子挂载
+│   ├── storage/           # english-storage：SQLite v7 21 表持久化、v1–v6 无损迁移、种子导入、安全备份与 ECDICT 原子挂载
 │   ├── audio/             # english-audio：rune::Speech 离线 TTS、真人音素解压、纯 Rust 波形/YIN 分析、录音与麦克风管理
 │   ├── ai/                # english-ai：OpenAI 兼容 API、定制微课、角色扮演、TTS 与 Whisper 转写
 │   └── app/               # english-app：Rune + antd-rune 桌面壳与全页面交互（二进制：english-studio）
@@ -162,10 +162,10 @@ whisper_timeout_secs = 180
 
 ## 数据安全、备份恢复与自动发布
 
-- 全部学习记录、词态、课程进度、错题本、音标/辨音记录、跟读对比记录与对话历史保存在独立的 `user/user-data.db`（SQLite v6，20 张表，`learner_profile` 18 列含 `desired_retention`/`day_rollover_hour`/`listening_material_rate`），并兼容 v1/v2/v3/v4/v5 数据库与旧版目录的增量无损迁移（升级前按源版本自动生成对应的 `.v1.bak` / `.v2.bak` / `.v3.bak` / `.v4.bak` / `.v5.bak` 备份）。本地 `whisper.cpp` 转写具备独立超时强杀与用户取消能力；跟读转写超时或取消会平静回落到离线波形自评。
+- 全部学习记录、词态、课程进度、错题本、音标/辨音记录、跟读对比记录、前台活跃日时长与对话历史保存在独立的 `user/user-data.db`（SQLite v7，21 张表，`learner_profile` 18 列含 `desired_retention`/`day_rollover_hour`/`listening_material_rate`，并新增独立 `study_active_days` 表记录按本地学习日分桶的真实前台活跃毫秒数），并兼容 v1/v2/v3/v4/v5/v6 数据库与旧版目录的增量无损迁移（升级前按源版本自动生成对应的 `.v1.bak` / `.v2.bak` / `.v3.bak` / `.v4.bak` / `.v5.bak` / `.v6.bak` 备份）。本地 `whisper.cpp` 转写具备独立超时强杀与用户取消能力；跟读转写超时或取消会平静回落到离线波形自评。
 - **可移植路径存储**：`<user_dir>/audio/` 内的个人音频文件路径在 SQLite 各音频列与听力卡 `front` JSON 中一律以相对路径 `"audio/<文件名>"` 存储，读取时解析回当前机器 `user_dir` 下的绝对路径（旧库迁移自动原地规范化，把 `user/` 目录整体迁移或放同步盘到其他机器也能正确定位音频）。
 - **双模式备份导出**：在「成长与设置」可导出**个人数据备份 JSON**（不含音频二进制文件，轻量文本）或**完整 ZIP 备份（含 `user/audio/` 下全部个人音频文件）**（默认布局为 `backup.json` + 扁平 `audio/<文件名>`，与旧版完全双向兼容）。两者均为 `BackupScope::UserData`：**自动剥离内置静态词典/词书/课程、本机外部词典路径、外部原文件绝对路径、`source_uri` 本机文件路径、TTS 缓存路径及所有 AI API Key**，用户音频引用只保留 `"audio/..."` 相对路径。备份卡片另提供**会话内开关「包含引用的外部音频副本」**（默认关闭、每次启动重置为关闭，不写入配置或数据库）：开启后会以只读方式将引用的外部普通音频复制进 `external_audio/<序号-安全名>`（不移动/修改原文件，超预算或不可读自动跳过并在结果报告跳过数，清单同样零绝对路径泄漏）；恢复时落盘为 `<user_dir>/audio/<内容哈希UUID>.<扩展名>` 受管文件并在单事务内映射引用（含外部副本的 ZIP 仅新版可完整恢复，旧版会因非预期条目在快照与写库前拒绝导入）。
-- **安全合并恢复**：统一的恢复选择器同时接受 `.json` 与 `.zip` 并按扩展名自动分流（兼容旧版 v1–v5 备份 JSON）。每次恢复在写库前先用 `VACUUM INTO` 自动生成独立的 **`<db>.pre-import.bak` 导入前快照**（快照失败则中止导入不动数据，可随时用该文件回滚最近一次导入）。恢复在单事务内合并：按最后复习/更新时间戳裁决冲突（**旧备份绝不回滚本机较新的复习进度、词态熟悉度状态、单元进度、错题与画像**，词态出现/查询计数取最大值合并）；本机已挂载的外部词典路径保留；本机现存有效的音频文件不会被备份里的失效路径覆盖；ZIP 中的同名本地音频文件跳过不覆盖，并严格拒绝 zip-slip、符号链接与超大小预算的条目。
+- **安全合并恢复**：统一的恢复选择器同时接受 `.json` 与 `.zip` 并按扩展名自动分流（兼容旧版 v1–v6 备份 JSON）。每次恢复在写库前先用 `VACUUM INTO` 自动生成独立的 **`<db>.pre-import.bak` 导入前快照**（快照失败则中止导入不动数据，可随时用该文件回滚最近一次导入）。恢复在单事务内合并：按最后复习/更新时间戳裁决冲突（**旧备份绝不回滚本机较新的复习进度、词态熟悉度状态、单元进度、错题与画像**，词态出现/查询计数与每日活跃时长均取最大值合并）；本机已挂载的外部词典路径保留；本机现存有效的音频文件不会被备份里的失效路径覆盖；ZIP 中的同名本地音频文件跳过不覆盖，并严格拒绝 zip-slip、符号链接与超大小预算的条目。
 - **本地诊断与崩溃日志**：在 `<data_dir>/logs/` 下自动写入 UTF-8 滚动日志 `english-studio.log`（单文件默认 5 MiB、最多保留 3 个滚动备份即 `english-studio.log.1`–`.3`、总文件数不超过 4 个，相同消息 2 秒内去重，写入前自动脱敏 `sk-...` API Key 与 `Bearer` 令牌；目录不可写时静默降级绝不影响应用）。二进制启动时安装 panic hook，崩溃时另写独立的 `logs/panic-<时间戳>.log` 并保留默认 panic 输出；设置页路径卡片可直接查看日志目录。
 - **CI 质量与边界门禁**：[`.github/workflows/ci.yml`](.github/workflows/ci.yml) 包含 `fmt`（`cargo fmt --all -- --check`）、`clippy`（Windows 全目标 `cargo clippy --workspace --all-targets --locked -- -D warnings`）、`boundaries`（先跑 [`scripts/verify-workspace-boundaries.py`](scripts/verify-workspace-boundaries.py) 的自测 fixture，再按依赖种类与 `cargo tree --target all` 断言 `core`/`storage` 不依赖 `rune`/`antd-rune`、`app` 普通/build 依赖不含 `rusqlite`/`reqwest`/`zip` 且 dev 依赖不含 `reqwest`、`app` 的 `src` 与 `build.rs` 无相关调用（含 `use zip as` 别名/空白路径，剥注释与字符串后再扫描）、`english-audio` 无 C 绑定依赖、五个工作区 crate 均带真实 `#![forbid(unsafe_code)]` 属性）、`test-cross`（Ubuntu + macOS 矩阵测试 `core`/`storage`/`ai` 三个纯 crate）、`audit`（RustSec `cargo audit` 阻断漏洞），以及通过前置门禁后在 `windows-latest` 执行的 `cargo test --workspace --locked`。另有 `verify-notes.yml` 自动执行 Agent Notes 三线门禁；[`.github/workflows/audit-scheduled.yml`](.github/workflows/audit-scheduled.yml) 每日 UTC 02:17 定时跑 `cargo audit`，失败自动建/更新带 `security-audit` 标签的 Issue，恢复通过后自动关闭。本地可运行同一套检查（含 `python3 scripts/verify-workspace-boundaries.py --self-test`）。
 - **需要仓库所有者手动完成的分支保护**：GitHub 仓库设置（Settings → Branches → `main`）需由仓库所有者手动开启保护，并把 `fmt`、`verify`、`clippy`、`boundaries`、`audit`、`test-cross`、`test` 设为必需检查（若希望保留直推习惯，至少将 `test` 与 `audit` 设为 required checks）；CI 与定时审计工作流不会通过 API 自动修改仓库治理设置。

@@ -475,6 +475,9 @@ pub struct AppState {
     /// Defaults to `false` on every launch and is never persisted to config.toml or SQLite.
     pub include_external_audio_in_zip: bool,
     pub(crate) backup_cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+
+    // Foreground active study time runtime
+    pub active_study: crate::state_study_time::ActiveStudyRuntime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -588,6 +591,28 @@ impl AppState {
         let builtin_lexicon = seeds::load_builtin_lexicon().unwrap_or_default();
         let roleplay_scenarios = seeds::load_builtin_scenarios().unwrap_or_default();
         let default_profile = LearnerProfile::default();
+        let initial_boundary = english_core::DayBoundary::new(
+            chrono::Local::now().offset().local_minus_utc(),
+            default_profile.effective_day_rollover_hour(),
+        );
+        let initial_today_key = initial_boundary
+            .date_key_from_ms(now_ms)
+            .unwrap_or_else(|| {
+                initial_boundary
+                    .date_or_epoch_from_ms(now_ms)
+                    .format("%Y-%m-%d")
+                    .to_string()
+            });
+        let initial_active_ms = if fatal_startup_error.is_none() {
+            storage.get_study_active_ms(&initial_today_key).unwrap_or(0)
+        } else {
+            0
+        };
+        let active_study = crate::state_study_time::ActiveStudyRuntime::new(
+            now_ms,
+            initial_today_key,
+            initial_active_ms,
+        );
         let selected_input_device_id = crate::paths::load_input_device_id(&paths.config_path);
         let initial_exam_scopes =
             exam_wordbook_scopes_from_raw_strings(&english_ai::read_config_string_subtable(
@@ -840,6 +865,7 @@ impl AppState {
             pending_restore_path: None,
             include_external_audio_in_zip: false,
             backup_cancel_flag: None,
+            active_study,
         }
     }
 
@@ -1301,6 +1327,9 @@ impl AppState {
         if self.tick_quick_dict_debounce(now_utc_ms(), tx) {
             dirty = true;
         }
+        if self.tick_active_study(now_utc_ms(), tx.window_visible(), tx) {
+            dirty = true;
+        }
         dirty |= self.messages.tick(now, tx);
         dirty |= self.notifications.tick(now, tx);
         dirty
@@ -1421,6 +1450,10 @@ impl AppState {
                 self.shadowing_attempts = snap.shadowing_attempts.clone();
                 self.shadowing.recent_attempts =
                     snap.shadowing_attempts.into_iter().take(12).collect();
+                for day in snap.study_active_days {
+                    self.active_study
+                        .merge_persisted_max(day.study_day, day.active_ms);
+                }
                 if let Some(note) = snap.ecdict_notice {
                     self.settings_draft.ecdict_notice = Some((false, note));
                 }
@@ -2691,6 +2724,16 @@ impl AppState {
                         self.initial_route_resolved = false;
                         self.fatal_startup_error = None;
                         self.startup_recovery_notice = None;
+                        let rec_now = now_utc_ms();
+                        let rec_boundary = self.current_day_boundary();
+                        let rec_key = rec_boundary.date_key_from_ms(rec_now).unwrap_or_else(|| {
+                            rec_boundary
+                                .date_or_epoch_from_ms(rec_now)
+                                .format("%Y-%m-%d")
+                                .to_string()
+                        });
+                        self.active_study =
+                            crate::state_study_time::ActiveStudyRuntime::new(rec_now, rec_key, 0);
                         self.logger.info(&format!(
                             "startup recovery succeeded (user_dir={user_dir_display}, switched={switched_user_dir})"
                         ));
@@ -2722,6 +2765,13 @@ impl AppState {
                 result,
             } => {
                 self.apply_exam_wordbook_scope_applied(req_seq, slug, result);
+            }
+            AppEvent::StudyActiveTimeFlushed {
+                flushed_deltas,
+                new_totals,
+                error,
+            } => {
+                self.apply_study_active_time_flushed(flushed_deltas, new_totals, error);
             }
             AppEvent::Error {
                 scope,
@@ -2950,6 +3000,7 @@ impl AppState {
                 let shadowing_attempts = st
                     .list_all_shadowing_attempts()
                     .map_err(|e| e.to_string())?;
+                let study_active_days = st.list_study_active_days().map_err(|e| e.to_string())?;
                 let all_segments = st.list_all_segments().map_err(|e| e.to_string())?;
                 let due_cards = st.due_cards(now_ms, 50).map_err(|e| e.to_string())?;
                 let new_cards = st.new_cards(20).map_err(|e| e.to_string())?;
@@ -3061,6 +3112,7 @@ impl AppState {
                     phoneme_confusions,
                     phonetics_diagnostics,
                     shadowing_attempts,
+                    study_active_days,
                 })
             })
             .await;
