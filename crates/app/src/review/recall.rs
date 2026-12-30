@@ -116,6 +116,7 @@ pub struct PromptSnapshot {
     pub dictation_edit: TextEdit,
     pub dictation_diff: Option<DictationDiff>,
     pub voice_audio_path: Option<PathBuf>,
+    pub last_recording_path: Option<PathBuf>,
     pub voice_status: AsyncStatus<String>,
     pub card_started_at_ms: i64,
 }
@@ -135,6 +136,10 @@ pub struct PendingRating {
     pub is_again: bool,
     pub applied_optimistically: bool,
     pub triggered_step_advance: bool,
+    /// Recording paths detached during optimistic queue advance and held until persistence
+    /// settles (`Ok` or non-restoring `Err`) or the session resets, so rollback never restores a
+    /// path whose file was already reclaimed.
+    pub deferred_reclaim_paths: Vec<PathBuf>,
 }
 
 /// Asynchronous SQLite persistence payload emitted by [`RecallSession::request_rate`].
@@ -178,7 +183,6 @@ pub enum RecallEffect {
         cancel: Arc<AtomicBool>,
     },
     PersistRating(Box<RatingPersistJob>),
-    CaptureMistake(Box<Mistake>),
     AdvanceGuidedStep,
     RollbackGuidedStep,
     RefreshCardsAndStats,
@@ -230,6 +234,10 @@ pub struct RecallSession {
     pub voice_slot: TranscribeSlot,
     pub pending_ratings: HashMap<Uuid, PendingRating>,
     pub next_attempt_id: u64,
+    /// Tracks whether this session has already emitted `AdvanceGuidedStep` on emptying the warm-up
+    /// queue, so a late optimistic rollback of ANY earlier card in a multi-card warm-up emits
+    /// `RollbackGuidedStep` once (and never twice) while the learner has not progressed further.
+    pub guided_step_advanced: bool,
     /// Set by the guided host once the learner interacts with a post-warmup step after an
     /// optimistic step advance; prevents late rollback from yanking them away from active work.
     pub guided_post_warmup_progressed: bool,
@@ -264,6 +272,7 @@ impl Clone for RecallSession {
             },
             pending_ratings: self.pending_ratings.clone(),
             next_attempt_id: self.next_attempt_id,
+            guided_step_advanced: self.guided_step_advanced,
             guided_post_warmup_progressed: self.guided_post_warmup_progressed,
         }
     }
@@ -295,6 +304,7 @@ impl RecallSession {
             voice_slot: TranscribeSlot::default(),
             pending_ratings: HashMap::new(),
             next_attempt_id: 0,
+            guided_step_advanced: false,
             guided_post_warmup_progressed: false,
         }
     }
@@ -315,6 +325,11 @@ impl RecallSession {
     pub fn is_current_rating_pending(&self) -> bool {
         self.target_card()
             .is_some_and(|c| self.pending_ratings.contains_key(&c.id))
+    }
+
+    pub fn can_rate_current(&self) -> bool {
+        self.target_card()
+            .is_some_and(|c| !self.pending_ratings.contains_key(&c.id))
     }
 
     pub fn mark_guided_post_warmup_progressed(&mut self) {
@@ -342,8 +357,14 @@ impl RecallSession {
         if let Some(old) = self.voice_audio_path.take() {
             reclaimed.push(old);
         }
-        if !reclaimed.is_empty() {
-            effects.push(RecallEffect::ReclaimRecordings(reclaimed));
+        for (_, pending) in self.pending_ratings.drain() {
+            reclaimed.extend(pending.deferred_reclaim_paths);
+            if let Some(old) = pending.snapshot.voice_audio_path {
+                reclaimed.push(old);
+            }
+            if let Some(old) = pending.snapshot.last_recording_path {
+                reclaimed.push(old);
+            }
         }
 
         self.session_epoch = session_epoch;
@@ -351,12 +372,13 @@ impl RecallSession {
         self.answer_shown = false;
         self.dictation_edit = TextEdit::default();
         self.dictation_diff = None;
-        self.pending_ratings.clear();
+        self.guided_step_advanced = false;
         self.guided_post_warmup_progressed = false;
         self.queue = queue;
         self.current = self.queue.first().cloned();
 
-        effects.extend(self.refresh_challenge(ctx));
+        reclaimed.extend(self.refresh_challenge_collecting_paths(ctx));
+        effects.extend(self.reclaim_effects(reclaimed));
         effects
     }
 
@@ -385,7 +407,9 @@ impl RecallSession {
         }
         self.answer_shown = false;
         self.dictation_diff = None;
-        effects.extend(self.refresh_challenge(ctx));
+        let mut reclaimed: Vec<PathBuf> = self.last_recording_path.take().into_iter().collect();
+        reclaimed.extend(self.refresh_challenge_collecting_paths(ctx));
+        effects.extend(self.reclaim_effects(reclaimed));
         effects
     }
 
@@ -434,7 +458,11 @@ impl RecallSession {
 
     /// Resets per-card interaction fields and rebuilds the active challenge for `target_card()`.
     pub fn refresh_challenge(&mut self, ctx: &RecallContext<'_>) -> Vec<RecallEffect> {
-        let mut effects = Vec::new();
+        let candidates = self.refresh_challenge_collecting_paths(ctx);
+        self.reclaim_effects(candidates)
+    }
+
+    fn refresh_challenge_collecting_paths(&mut self, ctx: &RecallContext<'_>) -> Vec<PathBuf> {
         self.input_edit = TextEdit::default();
         self.selected_choice = None;
         self.hint_level = 0;
@@ -445,16 +473,13 @@ impl RecallSession {
         self.voice_slot.cancel();
         self.voice_status = AsyncStatus::Idle;
         self.card_started_at_ms = ctx.now_ms;
-        if let Some(old) = old_voice {
-            effects.push(RecallEffect::ReclaimRecordings(vec![old]));
-        }
 
         if self.policy.sync_current_from_queue_head {
             self.current = self.queue.first().cloned();
         }
         let Some(card) = self.target_card().cloned() else {
             self.challenge = None;
-            return effects;
+            return old_voice.into_iter().collect();
         };
 
         let item = ctx.items.iter().find(|it| it.id == card.item_id);
@@ -470,7 +495,7 @@ impl RecallSession {
         );
         enrich_warmup_challenge_lexicon(&mut challenge);
         self.challenge = Some(challenge);
-        effects
+        old_voice.into_iter().collect()
     }
 
     /// Switches recall drill mode preference, stopping active recording and rebuilding challenge
@@ -590,9 +615,12 @@ impl RecallSession {
         self.hint_level = self.hint_level.saturating_add(1).min(2);
     }
 
-    /// Reveals the answer (`WarmupEvalOutcome::GaveUp`) and stops active voice recording.
+    /// Reveals the answer (`WarmupEvalOutcome::GaveUp`), cancels any in-flight voice ASR, and
+    /// stops active voice recording.
     pub fn reveal_answer(&mut self) -> Vec<RecallEffect> {
         let mut effects = Vec::new();
+        self.voice_slot.cancel();
+        self.voice_status = AsyncStatus::Idle;
         if self.is_recording {
             self.is_recording = false;
             self.recording_elapsed_ms = 0;
@@ -629,11 +657,16 @@ impl RecallSession {
         self.recording_elapsed_ms = 0;
         self.voice_status = AsyncStatus::Idle;
         self.attempt = None;
-        let old = self.voice_audio_path.replace(output_path);
-        match old {
-            Some(p) => vec![RecallEffect::ReclaimRecordings(vec![p])],
-            None => Vec::new(),
+        let mut candidates = Vec::new();
+        if let Some(old) = self.voice_audio_path.replace(output_path.clone()) {
+            candidates.push(old);
         }
+        if self.policy.replay_falls_back_to_last_recording
+            && let Some(old_last) = self.last_recording_path.replace(output_path)
+        {
+            candidates.push(old_last);
+        }
+        self.reclaim_effects(candidates)
     }
 
     /// Transitions session state when voice recording finishes (manually or auto-stopped),
@@ -647,12 +680,16 @@ impl RecallSession {
         let mut effects = Vec::new();
         self.is_recording = false;
         self.recording_elapsed_ms = 0;
-        let prev = self.voice_audio_path.replace(path.clone());
-        if let Some(old) = prev
-            && old != path
-        {
-            effects.push(RecallEffect::ReclaimRecordings(vec![old]));
+        let mut candidates = Vec::new();
+        if let Some(old) = self.voice_audio_path.replace(path.clone()) {
+            candidates.push(old);
         }
+        if self.policy.replay_falls_back_to_last_recording
+            && let Some(old_last) = self.last_recording_path.replace(path.clone())
+        {
+            candidates.push(old_last);
+        }
+        effects.extend(self.reclaim_effects(candidates));
         if asr_available && let Some(card_id) = self.target_card().map(|c| c.id) {
             let (seq, cancel) = self.voice_slot.begin();
             self.voice_status = AsyncStatus::Loading("正在识别你的英文发音...".to_owned());
@@ -713,7 +750,7 @@ impl RecallSession {
             || self.target_card().map(|c| c.id) != Some(card_id)
             || !self.voice_status.is_loading()
         {
-            return vec![RecallEffect::ReclaimRecordings(vec![audio_path])];
+            return self.reclaim_effects(vec![audio_path]);
         }
         let expected = self
             .challenge
@@ -721,18 +758,23 @@ impl RecallSession {
             .map(|c| c.meta.english_target.clone())
             .unwrap_or_default();
         let outcome = check_warmup_voice(&expected, &transcript);
-        let old = self.voice_audio_path.replace(audio_path.clone());
+        let mut candidates = Vec::new();
+        if let Some(old) = self.voice_audio_path.replace(audio_path.clone()) {
+            candidates.push(old);
+        }
+        if self.policy.replay_falls_back_to_last_recording
+            && let Some(old_last) = self.last_recording_path.replace(audio_path)
+        {
+            candidates.push(old_last);
+        }
         self.voice_status = AsyncStatus::Ready(transcript);
         self.attempt = Some(outcome);
         self.answer_shown = true;
-        match old {
-            Some(p) if p != audio_path => vec![RecallEffect::ReclaimRecordings(vec![p])],
-            _ => Vec::new(),
-        }
+        self.reclaim_effects(candidates)
     }
 
-    /// Applies an asynchronous ASR error only when all four guards hold (stale errors never
-    /// clobber newer cards or active loading states).
+    /// Applies an asynchronous ASR error only when all four guards hold (stale or cancelled
+    /// errors never clobber newer cards or active loading states).
     pub fn apply_voice_failed(
         &mut self,
         session_epoch: u64,
@@ -742,7 +784,7 @@ impl RecallSession {
         retryable: bool,
     ) -> Vec<RecallEffect> {
         if session_epoch != self.session_epoch
-            || !self.voice_slot.is_current(seq)
+            || !self.voice_slot.is_active(seq)
             || self.target_card().map(|c| c.id) != Some(card_id)
             || !self.voice_status.is_loading()
         {
@@ -770,14 +812,16 @@ impl RecallSession {
     }
 
     /// Removes cards that no longer exist in `ctx.cards` from `queue` and `current`, refreshing
-    /// the active challenge if the current card was deleted.
+    /// the active challenge if the current card was deleted or replaced at the queue head.
     pub fn prune_to_existing_cards(&mut self, ctx: &RecallContext<'_>) -> Vec<RecallEffect> {
         let mut effects = Vec::new();
         let existing = |id: Uuid| ctx.cards.iter().any(|c| c.id == id);
         self.queue.retain(|c| existing(c.id));
 
         let current_missing = self.current.as_ref().is_some_and(|c| !existing(c.id));
-        if current_missing {
+        let head_changed = self.policy.sync_current_from_queue_head
+            && self.current.as_ref().map(|c| c.id) != self.queue.first().map(|c| c.id);
+        if current_missing || head_changed {
             self.current = self.queue.first().cloned();
             self.answer_shown = false;
             self.dictation_diff = None;
@@ -786,13 +830,9 @@ impl RecallSession {
                 self.recording_elapsed_ms = 0;
                 effects.push(RecallEffect::StopRecording);
             }
-            effects.extend(self.refresh_challenge(ctx));
-        } else if self.policy.sync_current_from_queue_head {
-            let head_id = self.queue.first().map(|c| c.id);
-            if self.current.as_ref().map(|c| c.id) != head_id {
-                self.current = self.queue.first().cloned();
-                effects.extend(self.refresh_challenge(ctx));
-            }
+            let mut reclaimed: Vec<PathBuf> = self.last_recording_path.take().into_iter().collect();
+            reclaimed.extend(self.refresh_challenge_collecting_paths(ctx));
+            effects.extend(self.reclaim_effects(reclaimed));
         }
         effects
     }
@@ -856,10 +896,16 @@ impl RecallSession {
         let applied_optimistically = self.policy.advance_timing == RatingAdvanceTiming::Optimistic;
 
         let mut triggered_step_advance = false;
+        let mut deferred_reclaim_paths = Vec::new();
         if applied_optimistically {
-            let (adv_effects, advanced_step) =
-                self.apply_queue_advance(card.id, is_again.then(|| updated_card.clone()), ctx);
+            let (adv_effects, deferred_paths, advanced_step) = self.apply_queue_advance(
+                card.id,
+                is_again.then(|| updated_card.clone()),
+                ctx,
+                true,
+            );
             triggered_step_advance = advanced_step;
+            deferred_reclaim_paths = deferred_paths;
             effects.extend(adv_effects);
         }
 
@@ -878,6 +924,7 @@ impl RecallSession {
                 is_again,
                 applied_optimistically,
                 triggered_step_advance,
+                deferred_reclaim_paths,
             },
         );
 
@@ -900,13 +947,15 @@ impl RecallSession {
     /// - Late settlements from an exited `session_epoch` never mutate the current session queue
     ///   or prompt state.
     /// - `Ok` in `AfterPersistAck` advances/requeues the card and emits `RefreshCardsAndStats`;
-    ///   `Ok` in `Optimistic` releases the pending lock and emits `RefreshCardsAndStats` without
-    ///   advancing a second time.
+    ///   `Ok` in `Optimistic` releases the pending lock, reclaims any deferred snapshot recordings,
+    ///   and emits `RefreshCardsAndStats` without advancing a second time.
     /// - `Err` in `AfterPersistAck` leaves queue/prompt untouched and releases the lock for retry.
-    /// - `Err` in `Optimistic` restores pre-rating queue position, `done`, and `PromptSnapshot`
-    ///   unless the card was deleted from `ctx.cards` in the meantime (never resurrects ghost
-    ///   cards), and emits `RollbackGuidedStep` only if `AdvanceGuidedStep` fired and the learner
-    ///   has not yet progressed in post-warmup steps.
+    /// - `Err` in `Optimistic` undoes only this rating's own `done` delta (never clobbering
+    ///   concurrent completions), restores pre-rating queue position and `PromptSnapshot` unless
+    ///   the card was deleted from `ctx.cards` in the meantime (preserving the current next card's
+    ///   draft if the target card did not change), cleans up any displaced recording/ASR state,
+    ///   and emits `RollbackGuidedStep` once when the session previously advanced past warm-up and
+    ///   the learner has not progressed in post-warmup steps.
     pub fn apply_rating_settled(
         &mut self,
         card_id: Uuid,
@@ -916,20 +965,23 @@ impl RecallSession {
         ctx: &RecallContext<'_>,
     ) -> Vec<RecallEffect> {
         if session_epoch != self.session_epoch {
+            let mut effects = Vec::new();
             if let Some(p) = self.pending_ratings.get(&card_id)
                 && p.session_epoch == session_epoch
                 && (attempt_id == 0 || p.attempt_id == attempt_id)
+                && let Some(removed) = self.pending_ratings.remove(&card_id)
             {
-                self.pending_ratings.remove(&card_id);
+                effects.extend(self.reclaim_effects(Self::pending_recording_paths(removed)));
             }
-            return match result {
-                Ok(_) => vec![RecallEffect::RefreshCardsAndStats],
-                Err(message) => vec![RecallEffect::ToastError {
+            match result {
+                Ok(_) => effects.push(RecallEffect::RefreshCardsAndStats),
+                Err(message) => effects.push(RecallEffect::ToastError {
                     scope: self.policy.error_scope,
                     message,
                     retryable: true,
-                }],
-            };
+                }),
+            }
+            return effects;
         }
 
         let matches_pending = self.pending_ratings.get(&card_id).is_some_and(|p| {
@@ -946,14 +998,17 @@ impl RecallSession {
         match result {
             Ok(_next_due_ms) => {
                 let mut effects = Vec::new();
-                if !pending.applied_optimistically {
+                if pending.applied_optimistically {
+                    effects.extend(self.reclaim_effects(Self::pending_recording_paths(pending)));
+                } else {
                     let still_in_session = self.queue.iter().any(|c| c.id == card_id)
                         || self.current.as_ref().is_some_and(|c| c.id == card_id);
                     if still_in_session {
-                        let (adv_effects, _) = self.apply_queue_advance(
+                        let (adv_effects, _, _) = self.apply_queue_advance(
                             card_id,
                             pending.is_again.then_some(pending.updated_card),
                             ctx,
+                            false,
                         );
                         effects.extend(adv_effects);
                     }
@@ -964,19 +1019,58 @@ impl RecallSession {
             Err(message) => {
                 let mut effects = Vec::new();
                 if pending.applied_optimistically {
+                    if !pending.is_again {
+                        self.done = self.done.saturating_sub(1);
+                    }
+                    let prev_target_id = self.target_card().map(|c| c.id);
                     self.queue.retain(|c| c.id != card_id);
                     let card_still_exists = ctx.cards.iter().any(|c| c.id == card_id);
                     if card_still_exists {
                         let insert_idx = pending.prev_queue_index.min(self.queue.len());
                         self.queue.insert(insert_idx, pending.prev_card);
-                        self.done = pending.prev_done;
                         self.current = if self.policy.sync_current_from_queue_head {
                             self.queue.first().cloned()
                         } else {
                             pending.prev_current
                         };
-                        self.restore_prompt_snapshot(pending.snapshot);
-                        if pending.triggered_step_advance && !self.guided_post_warmup_progressed {
+                        let mut reclaim_candidates = pending.deferred_reclaim_paths;
+                        if self.target_card().map(|c| c.id) == Some(card_id) {
+                            if self.is_recording {
+                                self.is_recording = false;
+                                self.recording_elapsed_ms = 0;
+                                effects.push(RecallEffect::StopRecording);
+                            }
+                            self.voice_slot.cancel();
+                            if let Some(p) = self.voice_audio_path.take() {
+                                reclaim_candidates.push(p);
+                            }
+                            if let Some(p) = self.last_recording_path.take() {
+                                reclaim_candidates.push(p);
+                            }
+                            self.restore_prompt_snapshot(pending.snapshot);
+                        } else {
+                            if let Some(p) = pending.snapshot.voice_audio_path {
+                                reclaim_candidates.push(p);
+                            }
+                            if let Some(p) = pending.snapshot.last_recording_path {
+                                reclaim_candidates.push(p);
+                            }
+                            if self.target_card().map(|c| c.id) != prev_target_id {
+                                if self.is_recording {
+                                    self.is_recording = false;
+                                    self.recording_elapsed_ms = 0;
+                                    effects.push(RecallEffect::StopRecording);
+                                }
+                                if let Some(p) = self.last_recording_path.take() {
+                                    reclaim_candidates.push(p);
+                                }
+                                reclaim_candidates
+                                    .extend(self.refresh_challenge_collecting_paths(ctx));
+                            }
+                        }
+                        effects.extend(self.reclaim_effects(reclaim_candidates));
+                        if self.guided_step_advanced && !self.guided_post_warmup_progressed {
+                            self.guided_step_advanced = false;
                             effects.push(RecallEffect::RollbackGuidedStep);
                         }
                     } else {
@@ -986,7 +1080,20 @@ impl RecallSession {
                         {
                             self.current = self.queue.first().cloned();
                         }
-                        effects.extend(self.refresh_challenge(ctx));
+                        let mut reclaim_candidates = Self::pending_recording_paths(pending);
+                        let new_target_id = self.target_card().map(|c| c.id);
+                        if new_target_id != prev_target_id {
+                            if self.is_recording {
+                                self.is_recording = false;
+                                self.recording_elapsed_ms = 0;
+                                effects.push(RecallEffect::StopRecording);
+                            }
+                            if let Some(old_last) = self.last_recording_path.take() {
+                                reclaim_candidates.push(old_last);
+                            }
+                            reclaim_candidates.extend(self.refresh_challenge_collecting_paths(ctx));
+                        }
+                        effects.extend(self.reclaim_effects(reclaim_candidates));
                     }
                 }
                 effects.push(RecallEffect::ToastError {
@@ -1004,7 +1111,8 @@ impl RecallSession {
         card_id: Uuid,
         requeue_card: Option<Card>,
         ctx: &RecallContext<'_>,
-    ) -> (Vec<RecallEffect>, bool) {
+        defer_reclaim: bool,
+    ) -> (Vec<RecallEffect>, Vec<PathBuf>, bool) {
         let mut effects = Vec::new();
         self.queue.retain(|c| c.id != card_id);
         let is_again = requeue_card.is_some();
@@ -1020,20 +1128,69 @@ impl RecallSession {
         self.dictation_diff = None;
         self.is_recording = false;
         self.recording_elapsed_ms = 0;
-        let old_last_rec = self.last_recording_path.take();
+        let mut removed_paths: Vec<PathBuf> = self.last_recording_path.take().into_iter().collect();
         self.current = self.queue.first().cloned();
-        effects.extend(self.refresh_challenge(ctx));
-        if let Some(old) = old_last_rec {
-            effects.push(RecallEffect::ReclaimRecordings(vec![old]));
-        }
+        removed_paths.extend(self.refresh_challenge_collecting_paths(ctx));
+
+        let deferred = if defer_reclaim {
+            let mut unique = Vec::new();
+            for p in removed_paths {
+                if !unique.contains(&p) {
+                    unique.push(p);
+                }
+            }
+            unique
+        } else {
+            effects.extend(self.reclaim_effects(removed_paths));
+            Vec::new()
+        };
 
         let advanced_step =
             !is_again && self.queue.is_empty() && self.policy.write_unit_progress_on_finish;
         if advanced_step {
+            self.guided_step_advanced = true;
             self.guided_post_warmup_progressed = false;
             effects.push(RecallEffect::AdvanceGuidedStep);
         }
-        (effects, advanced_step)
+        (effects, deferred, advanced_step)
+    }
+
+    fn pending_recording_paths(pending: PendingRating) -> Vec<PathBuf> {
+        let mut paths = pending.deferred_reclaim_paths;
+        if let Some(p) = pending.snapshot.voice_audio_path {
+            paths.push(p);
+        }
+        if let Some(p) = pending.snapshot.last_recording_path {
+            paths.push(p);
+        }
+        paths
+    }
+
+    fn is_path_referenced(&self, path: &PathBuf) -> bool {
+        if self.voice_audio_path.as_ref() == Some(path)
+            || self.last_recording_path.as_ref() == Some(path)
+        {
+            return true;
+        }
+        self.pending_ratings.values().any(|p| {
+            p.snapshot.voice_audio_path.as_ref() == Some(path)
+                || p.snapshot.last_recording_path.as_ref() == Some(path)
+                || p.deferred_reclaim_paths.iter().any(|d| d == path)
+        })
+    }
+
+    fn reclaim_effects(&self, candidates: Vec<PathBuf>) -> Vec<RecallEffect> {
+        let mut unique = Vec::new();
+        for path in candidates {
+            if !self.is_path_referenced(&path) && !unique.contains(&path) {
+                unique.push(path);
+            }
+        }
+        if unique.is_empty() {
+            Vec::new()
+        } else {
+            vec![RecallEffect::ReclaimRecordings(unique)]
+        }
     }
 
     fn capture_prompt_snapshot(&self) -> PromptSnapshot {
@@ -1047,6 +1204,7 @@ impl RecallSession {
             dictation_edit: self.dictation_edit.clone(),
             dictation_diff: self.dictation_diff.clone(),
             voice_audio_path: self.voice_audio_path.clone(),
+            last_recording_path: self.last_recording_path.clone(),
             voice_status: self.voice_status.clone(),
             card_started_at_ms: self.card_started_at_ms,
         }
@@ -1062,7 +1220,12 @@ impl RecallSession {
         self.dictation_edit = snap.dictation_edit;
         self.dictation_diff = snap.dictation_diff;
         self.voice_audio_path = snap.voice_audio_path;
-        self.voice_status = snap.voice_status;
+        self.last_recording_path = snap.last_recording_path;
+        self.voice_status = if snap.voice_status.is_loading() {
+            AsyncStatus::Idle
+        } else {
+            snap.voice_status
+        };
         self.card_started_at_ms = snap.card_started_at_ms;
     }
 
@@ -1789,9 +1952,12 @@ mod tests {
         assert!(s.answer_shown);
         assert!(!s.is_card_rating_pending(cards[0].id));
 
-        // Case B: Card was deleted before failure arrived -> MUST NOT resurrect ghost card.
+        // Case B: Card was deleted before failure arrived -> MUST NOT resurrect ghost card,
+        // must undo optimistic `done + 1`, and must preserve user's draft on the next card.
         let ef2 = s.request_rate(Rating::Good, &ctx);
         let job2 = extract_persist_job(&ef2).clone();
+        assert_eq!(s.done, 1);
+        s.input_edit.text = "typing on c2".to_owned();
         let remaining_cards = vec![cards[1].clone()];
         let ctx_after_delete = RecallContext {
             cards: &remaining_cards,
@@ -1809,6 +1975,14 @@ mod tests {
             "optimistic rollback must never resurrect a card removed from ctx.cards"
         );
         assert_eq!(s.target_card().map(|c| c.id), Some(cards[1].id));
+        assert_eq!(
+            s.done, 0,
+            "failed optimistic rating of a deleted card must undo its own done increment"
+        );
+        assert_eq!(
+            s.input_edit.text, "typing on c2",
+            "deleted-card failure must not wipe draft on unchanged current card"
+        );
     }
 
     #[test]
@@ -1947,5 +2121,457 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, RecallEffect::RefreshCardsAndStats))
         );
+    }
+
+    fn collect_reclaimed(effects: &[RecallEffect]) -> Vec<PathBuf> {
+        effects
+            .iter()
+            .flat_map(|e| match e {
+                RecallEffect::ReclaimRecordings(paths) => paths.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn optimistic_failure_done_delta_handles_concurrent_ratings_and_deleted_cards() {
+        let items = vec![mk_item("alpha", "甲"), mk_item("beta", "乙")];
+        let cards: Vec<Card> = items.iter().map(|it| mk_card(it, 1)).collect();
+        let ctx = RecallContext {
+            items: &items,
+            cards: &cards,
+            builtin_lexicon: &[],
+            curriculum_units: &[],
+            current_unit_id: None,
+            desired_retention: 0.90,
+            now_ms: 110_000,
+        };
+
+        // Scenario 1: c1=Again (done 0), c2=Good (done 1, Ok), then c1 fails -> done MUST stay 1.
+        let mut s = RecallSession::new(RecallPolicy::guided_warmup_default());
+        s.start_queue(cards.clone(), 1, &ctx);
+        let ef_c1 = s.request_rate(Rating::Again, &ctx);
+        let job_c1 = extract_persist_job(&ef_c1).clone();
+        assert_eq!(s.done, 0);
+
+        let ef_c2 = s.request_rate(Rating::Good, &ctx);
+        let job_c2 = extract_persist_job(&ef_c2).clone();
+        assert_eq!(s.done, 1);
+
+        s.apply_rating_settled(
+            cards[1].id,
+            1,
+            job_c2.attempt_id,
+            Ok(job_c2.outcome.next_due_ms),
+            &ctx,
+        );
+        assert_eq!(s.done, 1);
+
+        s.apply_rating_settled(
+            cards[0].id,
+            1,
+            job_c1.attempt_id,
+            Err("c1 write failed".to_owned()),
+            &ctx,
+        );
+        assert_eq!(
+            s.done, 1,
+            "failed Again rollback must not wipe out c2's completed count"
+        );
+        assert_eq!(s.queue.len(), 1);
+        assert_eq!(s.queue[0].id, cards[0].id);
+
+        // Scenario 2: c1=Good (done 1), c2=Good (done 2, Ok), then c1 fails -> done MUST be 1 (not 0).
+        let mut s2 = RecallSession::new(RecallPolicy::guided_warmup_default());
+        s2.start_queue(cards.clone(), 1, &ctx);
+        let ef1 = s2.request_rate(Rating::Good, &ctx);
+        let j1 = extract_persist_job(&ef1).clone();
+        let ef2 = s2.request_rate(Rating::Good, &ctx);
+        let j2 = extract_persist_job(&ef2).clone();
+        assert_eq!(s2.done, 2);
+
+        s2.apply_rating_settled(
+            cards[1].id,
+            1,
+            j2.attempt_id,
+            Ok(j2.outcome.next_due_ms),
+            &ctx,
+        );
+        s2.apply_rating_settled(
+            cards[0].id,
+            1,
+            j1.attempt_id,
+            Err("c1 write failed".to_owned()),
+            &ctx,
+        );
+        assert_eq!(
+            s2.done, 1,
+            "failed Good rollback must decrement done by 1 instead of resetting to prev_done=0"
+        );
+        assert_eq!(s2.queue.len(), 1);
+        assert_eq!(s2.queue[0].id, cards[0].id);
+
+        // Scenario 3: single-card c1=Again, then c1 is deleted while recording -> target changes,
+        // recording stops, challenge clears, and done remains 0.
+        let mut s3 = RecallSession::new(RecallPolicy::guided_warmup_default());
+        s3.start_queue(vec![cards[0].clone()], 1, &ctx);
+        let ef3 = s3.request_rate(Rating::Again, &ctx);
+        let j3 = extract_persist_job(&ef3).clone();
+        let active_wav = PathBuf::from("audio/c1-rec-after-again.wav");
+        s3.begin_voice_recording(active_wav.clone());
+        let empty_cards: Vec<Card> = Vec::new();
+        let ctx_empty = RecallContext {
+            cards: &empty_cards,
+            ..ctx
+        };
+        let del_ef = s3.apply_rating_settled(
+            cards[0].id,
+            1,
+            j3.attempt_id,
+            Err("deleted".to_owned()),
+            &ctx_empty,
+        );
+        assert!(
+            del_ef
+                .iter()
+                .any(|e| matches!(e, RecallEffect::StopRecording))
+        );
+        assert!(collect_reclaimed(&del_ef).contains(&active_wav));
+        assert!(s3.queue.is_empty());
+        assert!(s3.target_card().is_none());
+        assert!(s3.challenge.is_none());
+        assert_eq!(s3.done, 0);
+    }
+
+    #[test]
+    fn optimistic_multi_card_rollback_emits_guided_step_once() {
+        let items = vec![mk_item("one", "一"), mk_item("two", "二")];
+        let cards: Vec<Card> = items.iter().map(|it| mk_card(it, 0)).collect();
+        let ctx = RecallContext {
+            items: &items,
+            cards: &cards,
+            builtin_lexicon: &[],
+            curriculum_units: &[],
+            current_unit_id: None,
+            desired_retention: 0.90,
+            now_ms: 120_000,
+        };
+
+        // Branch A: c1=Good (no advance), c2=Good (AdvanceGuidedStep), c2 Ok, c1 Err ->
+        // MUST emit RollbackGuidedStep because the session left warm-up and c1 is back in queue.
+        let mut s = RecallSession::new(RecallPolicy::guided_warmup_default());
+        s.start_queue(cards.clone(), 1, &ctx);
+        let ef1 = s.request_rate(Rating::Good, &ctx);
+        let j1 = extract_persist_job(&ef1).clone();
+        assert!(
+            !ef1.iter()
+                .any(|e| matches!(e, RecallEffect::AdvanceGuidedStep))
+        );
+
+        let ef2 = s.request_rate(Rating::Good, &ctx);
+        let j2 = extract_persist_job(&ef2).clone();
+        assert!(
+            ef2.iter()
+                .any(|e| matches!(e, RecallEffect::AdvanceGuidedStep))
+        );
+        assert!(s.guided_step_advanced);
+
+        s.apply_rating_settled(
+            cards[1].id,
+            1,
+            j2.attempt_id,
+            Ok(j2.outcome.next_due_ms),
+            &ctx,
+        );
+        let rb = s.apply_rating_settled(
+            cards[0].id,
+            1,
+            j1.attempt_id,
+            Err("c1 failed".to_owned()),
+            &ctx,
+        );
+        assert_eq!(
+            rb.iter()
+                .filter(|e| matches!(e, RecallEffect::RollbackGuidedStep))
+                .count(),
+            1,
+            "c1 rollback after c2 advanced guided step must emit RollbackGuidedStep"
+        );
+        assert!(!s.guided_step_advanced);
+        assert_eq!(s.queue.len(), 1);
+        assert_eq!(s.queue[0].id, cards[0].id);
+        assert_eq!(s.done, 1);
+
+        // Branch B: BOTH c1 and c2 fail after AdvanceGuidedStep -> emit RollbackGuidedStep ONCE.
+        let mut s2 = RecallSession::new(RecallPolicy::guided_warmup_default());
+        s2.start_queue(cards.clone(), 1, &ctx);
+        let ef_a = s2.request_rate(Rating::Good, &ctx);
+        let j_a = extract_persist_job(&ef_a).clone();
+        let ef_b = s2.request_rate(Rating::Good, &ctx);
+        let j_b = extract_persist_job(&ef_b).clone();
+
+        let rb_first = s2.apply_rating_settled(
+            cards[0].id,
+            1,
+            j_a.attempt_id,
+            Err("a failed".to_owned()),
+            &ctx,
+        );
+        let rb_second = s2.apply_rating_settled(
+            cards[1].id,
+            1,
+            j_b.attempt_id,
+            Err("b failed".to_owned()),
+            &ctx,
+        );
+        let total_rollbacks = rb_first
+            .iter()
+            .chain(rb_second.iter())
+            .filter(|e| matches!(e, RecallEffect::RollbackGuidedStep))
+            .count();
+        assert_eq!(
+            total_rollbacks, 1,
+            "multiple failures after a single step advance must emit RollbackGuidedStep only once"
+        );
+        assert_eq!(s2.done, 0);
+        assert_eq!(s2.queue.len(), 2);
+    }
+
+    #[test]
+    fn optimistic_rollback_defers_snapshot_reclaim_and_cleans_displaced_recording_and_asr() {
+        let items = vec![mk_item("sun", "太阳"), mk_item("moon", "月亮")];
+        let cards: Vec<Card> = items.iter().map(|it| mk_card(it, 0)).collect();
+        let ctx = RecallContext {
+            items: &items,
+            cards: &cards,
+            builtin_lexicon: &[],
+            curriculum_units: &[],
+            current_unit_id: None,
+            desired_retention: 0.90,
+            now_ms: 130_000,
+        };
+
+        let mut s = RecallSession::new(RecallPolicy::guided_warmup_default());
+        s.mode_pref = WarmupModePreference::Voice;
+        s.start_queue(cards.clone(), 1, &ctx);
+
+        // Card 1 records p1 and enters ASR Loading before optimistic rating.
+        let p1 = PathBuf::from("audio/c1-voice.wav");
+        s.begin_voice_recording(p1.clone());
+        s.apply_voice_recording_stopped(p1.clone(), true, false);
+        assert!(s.voice_status.is_loading());
+
+        let rate_ef = s.request_rate(Rating::Good, &ctx);
+        let job = extract_persist_job(&rate_ef).clone();
+        assert!(
+            !collect_reclaimed(&rate_ef).contains(&p1),
+            "optimistic rating must defer reclaiming snapshot recording p1 until persistence settles"
+        );
+
+        // On card 2, user starts recording p2 (and launches ASR seq2) while c1 is in flight.
+        let p2 = PathBuf::from("audio/c2-voice.wav");
+        s.begin_voice_recording(p2.clone());
+        let stop2_ef = s.apply_voice_recording_stopped(p2.clone(), true, false);
+        let seq2 = stop2_ef
+            .iter()
+            .find_map(|e| match e {
+                RecallEffect::StartVoiceTranscribe { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .unwrap();
+        // Also simulate active recording on card 2 right when rollback fires.
+        let p2_live = PathBuf::from("audio/c2-live.wav");
+        let rec2_ef = s.begin_voice_recording(p2_live.clone());
+        assert!(collect_reclaimed(&rec2_ef).contains(&p2));
+        assert!(s.is_recording);
+
+        let rb_ef = s.apply_rating_settled(
+            cards[0].id,
+            1,
+            job.attempt_id,
+            Err("db busy".to_owned()),
+            &ctx,
+        );
+        assert!(
+            rb_ef
+                .iter()
+                .any(|e| matches!(e, RecallEffect::StopRecording)),
+            "rollback must stop displaced card's active recording"
+        );
+        assert!(!s.is_recording);
+        let rb_reclaimed = collect_reclaimed(&rb_ef);
+        assert!(
+            rb_reclaimed.contains(&p2_live),
+            "rollback must reclaim displaced card's recording"
+        );
+        assert!(
+            !rb_reclaimed.contains(&p1),
+            "rollback must NOT reclaim restored snapshot recording p1"
+        );
+        assert_eq!(s.voice_audio_path.as_ref(), Some(&p1));
+        assert!(
+            matches!(s.voice_status, AsyncStatus::Idle),
+            "restored snapshot with Loading voice_status must normalize to Idle"
+        );
+        assert!(
+            !s.voice_slot.is_active(seq2),
+            "rollback must cancel displaced card's voice_slot"
+        );
+
+        // Retrying c1=Good and succeeding NOW reclaims deferred p1.
+        let retry_ef = s.request_rate(Rating::Good, &ctx);
+        let retry_job = extract_persist_job(&retry_ef).clone();
+        assert!(!collect_reclaimed(&retry_ef).contains(&p1));
+        let ok_ef = s.apply_rating_settled(
+            cards[0].id,
+            1,
+            retry_job.attempt_id,
+            Ok(retry_job.outcome.next_due_ms),
+            &ctx,
+        );
+        assert!(
+            collect_reclaimed(&ok_ef).contains(&p1),
+            "successful optimistic settlement must reclaim deferred snapshot recording p1"
+        );
+    }
+
+    #[test]
+    fn reveal_answer_cancels_inflight_asr_and_voice_failed_requires_active_slot() {
+        let items = vec![mk_item("ocean", "海洋")];
+        let cards = vec![mk_card(&items[0], 0)];
+        let ctx = RecallContext {
+            items: &items,
+            cards: &cards,
+            builtin_lexicon: &[],
+            curriculum_units: &[],
+            current_unit_id: None,
+            desired_retention: 0.90,
+            now_ms: 140_000,
+        };
+
+        let mut s = RecallSession::new(RecallPolicy::guided_warmup_default());
+        s.mode_pref = WarmupModePreference::Voice;
+        s.start_queue(cards.clone(), 1, &ctx);
+
+        let wav = PathBuf::from("audio/ocean.wav");
+        s.begin_voice_recording(wav.clone());
+        let stop_ef = s.apply_voice_recording_stopped(wav.clone(), true, false);
+        let seq = stop_ef
+            .iter()
+            .find_map(|e| match e {
+                RecallEffect::StartVoiceTranscribe { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .unwrap();
+        assert!(s.voice_status.is_loading());
+
+        // Revealing answer during ASR Loading must cancel voice_slot and clear Loading.
+        s.reveal_answer();
+        assert_eq!(s.attempt, Some(WarmupEvalOutcome::GaveUp));
+        assert!(s.answer_shown);
+        assert!(matches!(s.voice_status, AsyncStatus::Idle));
+        assert!(!s.voice_slot.is_active(seq));
+
+        // Late transcript carrying the same held wav must NOT overwrite GaveUp or reclaim wav.
+        let late_tr =
+            s.apply_voice_transcript(1, seq, cards[0].id, wav.clone(), "ocean".to_owned());
+        assert!(
+            collect_reclaimed(&late_tr).is_empty(),
+            "late transcript for still-held voice_audio_path must not reclaim it"
+        );
+        assert_eq!(s.attempt, Some(WarmupEvalOutcome::GaveUp));
+
+        // Even if voice_status were Loading, a cancelled slot must reject apply_voice_failed.
+        s.voice_status = AsyncStatus::Loading("stale".to_owned());
+        let late_err = s.apply_voice_failed(1, seq, cards[0].id, "timeout".to_owned(), true);
+        assert!(
+            late_err.is_empty(),
+            "apply_voice_failed must require voice_slot.is_active(seq)"
+        );
+    }
+
+    #[test]
+    fn standalone_last_recording_path_survives_mode_switch_and_prune_stops_recording() {
+        let items = vec![mk_item("forest", "森林"), mk_item("valley", "山谷")];
+        let cards: Vec<Card> = items.iter().map(|it| mk_card(it, 0)).collect();
+        let ctx = RecallContext {
+            items: &items,
+            cards: &cards,
+            builtin_lexicon: &[],
+            curriculum_units: &[],
+            current_unit_id: None,
+            desired_retention: 0.90,
+            now_ms: 150_000,
+        };
+
+        let mut s = RecallSession::new(RecallPolicy::standalone_default());
+        s.mode_pref = WarmupModePreference::Voice;
+        s.start_queue(cards.clone(), 1, &ctx);
+
+        let p1 = PathBuf::from("audio/standalone-1.wav");
+        assert!(s.begin_voice_recording(p1.clone()).is_empty());
+        assert_eq!(s.last_recording_path.as_ref(), Some(&p1));
+        // Overwriting with the identical path must never emit ReclaimRecordings for p1.
+        assert!(s.begin_voice_recording(p1.clone()).is_empty());
+
+        let stop_ef = s.apply_voice_recording_stopped(p1.clone(), true, false);
+        assert!(collect_reclaimed(&stop_ef).is_empty());
+        assert_eq!(s.last_recording_path.as_ref(), Some(&p1));
+        let seq = stop_ef
+            .iter()
+            .find_map(|e| match e {
+                RecallEffect::StartVoiceTranscribe { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .unwrap();
+
+        // After retry() or use_voice_self_check(), late transcript with same p1 must NOT reclaim p1.
+        s.use_voice_self_check();
+        let stale_same =
+            s.apply_voice_transcript(1, seq, cards[0].id, p1.clone(), "forest".to_owned());
+        assert!(collect_reclaimed(&stale_same).is_empty());
+
+        // Switching mode clears voice_audio_path via refresh_challenge, but last_recording_path
+        // stays intact and is NOT reclaimed so standalone replay fallback keeps working.
+        let mode_ef = s.set_mode(WarmupModePreference::Typing, &ctx);
+        assert!(collect_reclaimed(&mode_ef).is_empty());
+        assert!(s.voice_audio_path.is_none());
+        assert_eq!(s.last_recording_path.as_ref(), Some(&p1));
+        assert!(matches!(
+            s.replay_recording_effect(),
+            Some(RecallEffect::ReplayRecording { path }) if path == p1
+        ));
+
+        // Advancing card clears last_recording_path and reclaims p1.
+        let rate_ef = s.request_rate(Rating::Good, &ctx);
+        let job = extract_persist_job(&rate_ef).clone();
+        let ok_ef = s.apply_rating_settled(
+            cards[0].id,
+            1,
+            job.attempt_id,
+            Ok(job.outcome.next_due_ms),
+            &ctx,
+        );
+        assert!(collect_reclaimed(&ok_ef).contains(&p1));
+        assert!(s.last_recording_path.is_none());
+
+        // Guided head-synced prune_to_existing_cards stops active recording when head switches.
+        let mut g = RecallSession::new(RecallPolicy::guided_warmup_default());
+        g.start_queue(cards.clone(), 1, &ctx);
+        // Simulate head changing without current being deleted (current points to cards[1] while
+        // queue head becomes cards[0] after pruning, or queue head switches while recording).
+        g.current = Some(cards[1].clone());
+        let g_wav = PathBuf::from("audio/guided-head-change.wav");
+        g.begin_voice_recording(g_wav.clone());
+        assert!(g.is_recording);
+        let prune_ef = g.prune_to_existing_cards(&ctx);
+        assert!(
+            prune_ef
+                .iter()
+                .any(|e| matches!(e, RecallEffect::StopRecording)),
+            "head-change prune must stop active recording"
+        );
+        assert!(!g.is_recording);
+        assert!(collect_reclaimed(&prune_ef).contains(&g_wav));
     }
 }
