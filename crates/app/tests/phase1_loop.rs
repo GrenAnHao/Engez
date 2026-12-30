@@ -166,20 +166,21 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
 
     // 4. Complete full review round across all 5 cards.
     state.start_review_queue();
-    assert_eq!(state.review_queue.len(), 5);
+    assert_eq!(state.review.recall.queue.len(), 5);
     for expected_done in 1..=5usize {
-        state.review_answer_shown = true;
+        state.review.recall.answer_shown = true;
         state.rate_current_card(Rating::Good);
         common::wait_until(
             &mut state,
             &format!("review card rated {expected_done}/5"),
             move |s| {
-                s.review_session_done == expected_done && s.review_queue.len() == 5 - expected_done
+                s.review.recall.done == expected_done
+                    && s.review.recall.queue.len() == 5 - expected_done
             },
         );
     }
-    assert!(state.current_review.is_none());
-    assert_eq!(state.review_session_done, 5);
+    assert!(state.review.recall.current.is_none());
+    assert_eq!(state.review.recall.done, 5);
 
     let st = state.storage.lock().unwrap();
     let updated_cards = st.list_cards().unwrap();

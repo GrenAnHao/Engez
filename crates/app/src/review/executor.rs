@@ -416,24 +416,103 @@ impl AppState {
                 }
             }
             RecallHost::StandaloneReview => {
-                // Standalone review still uses legacy AppState fields until ARCH-1 PR-3.
-                self.review_rating_pending.remove(&card_id);
-                match result {
-                    Ok(_) => {
-                        if let Some(mistake) = captured_mistake {
-                            self.upsert_cached_mistake(mistake);
-                            self.refresh_cards_and_stats_with_mistakes();
-                        } else {
-                            self.refresh_cards_and_stats();
-                        }
+                let formatted_result =
+                    result.map_err(|raw| format!("评分保存失败，本题未提交，请重试：{raw}"));
+                let now_ms = now_utc_ms();
+                let mut effects = {
+                    let ctx = RecallContext {
+                        items: &self.items,
+                        cards: &self.cards,
+                        builtin_lexicon: &self.builtin_lexicon,
+                        curriculum_units: &self.curriculum_units,
+                        current_unit_id: None,
+                        desired_retention: self.profile.effective_desired_retention(),
+                        now_ms,
+                    };
+                    self.review.recall.apply_rating_settled(
+                        card_id,
+                        session_epoch,
+                        attempt_id,
+                        formatted_result,
+                        &ctx,
+                    )
+                };
+                if let Some(mistake) = captured_mistake {
+                    self.upsert_cached_mistake(mistake);
+                    let had_refresh = effects
+                        .iter()
+                        .any(|e| matches!(e, RecallEffect::RefreshCardsAndStats));
+                    effects.retain(|e| !matches!(e, RecallEffect::RefreshCardsAndStats));
+                    self.execute_recall_effects(host, effects);
+                    if had_refresh {
+                        self.refresh_cards_and_stats_with_mistakes();
                     }
-                    Err(raw) => {
-                        let msg = format!("评分保存失败，本题未提交，请重试：{raw}");
-                        self.last_error = Some((ErrorScope::Review, msg.clone(), true));
-                        self.messages.error(msg);
-                    }
+                } else {
+                    self.execute_recall_effects(host, effects);
                 }
             }
+        }
+    }
+
+    pub(crate) fn apply_legacy_card_rated(
+        &mut self,
+        card_id: Uuid,
+        next_due_ms: i64,
+        requeue_card: Option<english_core::Card>,
+        from_review_queue: bool,
+        captured_mistake: Option<Mistake>,
+    ) {
+        let now_ms = now_utc_ms();
+        let mut effects = {
+            let ctx = RecallContext {
+                items: &self.items,
+                cards: &self.cards,
+                builtin_lexicon: &self.builtin_lexicon,
+                curriculum_units: &self.curriculum_units,
+                current_unit_id: None,
+                desired_retention: self.profile.effective_desired_retention(),
+                now_ms,
+            };
+            self.review.recall.apply_legacy_card_rated(
+                card_id,
+                next_due_ms,
+                requeue_card,
+                from_review_queue,
+                &ctx,
+            )
+        };
+        if let Some(mistake) = captured_mistake {
+            self.upsert_cached_mistake(mistake);
+            let had_refresh = effects
+                .iter()
+                .any(|e| matches!(e, RecallEffect::RefreshCardsAndStats));
+            effects.retain(|e| !matches!(e, RecallEffect::RefreshCardsAndStats));
+            self.execute_recall_effects(RecallHost::StandaloneReview, effects);
+            if had_refresh {
+                self.refresh_cards_and_stats_with_mistakes();
+            }
+        } else {
+            self.execute_recall_effects(RecallHost::StandaloneReview, effects);
+        }
+    }
+
+    pub(crate) fn apply_legacy_card_rating_failed(&mut self, card_id: Uuid, message: String) {
+        if self.review.recall.is_card_rating_pending(card_id) {
+            let epoch = self.review.recall.session_epoch;
+            self.apply_recall_rating_settled(
+                RecallHost::StandaloneReview,
+                card_id,
+                epoch,
+                0,
+                None,
+                Err(message),
+            );
+        } else {
+            self.logger
+                .error(&format!("复习评分写库失败 (card={card_id}): {message}"));
+            let msg = format!("评分保存失败，本题未提交，请重试：{message}");
+            self.last_error = Some((ErrorScope::Review, msg.clone(), true));
+            self.messages.error(msg);
         }
     }
 
@@ -461,11 +540,14 @@ impl AppState {
                 self.execute_recall_effects(host, effects);
             }
             RecallHost::StandaloneReview => {
-                if !self.asr_review.is_active(seq) {
-                    self.reclaim_unreferenced_owned_recordings([audio_path]);
-                    return;
-                }
-                self.apply_review_voice_transcript(card_id, audio_path, transcript);
+                let effects = self.review.recall.apply_voice_transcript(
+                    session_epoch,
+                    seq,
+                    card_id,
+                    audio_path,
+                    transcript,
+                );
+                self.execute_recall_effects(host, effects);
             }
         }
     }
@@ -483,9 +565,7 @@ impl AppState {
                 }
             }
             RecallHost::StandaloneReview => {
-                if self.asr_review.is_current(seq) && self.review_recall.voice_status.is_loading() {
-                    self.review_recall.voice_status = crate::events::AsyncStatus::Idle;
-                }
+                self.review.recall.cancel_voice_loading(session_epoch, seq);
             }
         }
     }
@@ -514,17 +594,14 @@ impl AppState {
                 self.execute_recall_effects(host, effects);
             }
             RecallHost::StandaloneReview => {
-                if self.asr_review.is_active(seq)
-                    && self.current_review.as_ref().map(|c| c.id) == Some(card_id)
-                    && self.review_recall.voice_status.is_loading()
-                {
-                    self.review_recall.voice_status = crate::events::AsyncStatus::Error {
-                        message: message.clone(),
-                        retryable,
-                    };
-                    self.last_error = Some((ErrorScope::Review, message.clone(), retryable));
-                    self.messages.error(message);
-                }
+                let effects = self.review.recall.apply_voice_failed(
+                    session_epoch,
+                    seq,
+                    card_id,
+                    message,
+                    retryable,
+                );
+                self.execute_recall_effects(host, effects);
             }
         }
     }

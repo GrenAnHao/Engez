@@ -21,7 +21,7 @@ use english_core::{
     Review, RoleplayScenario, Segment, SpeakingSession, StudyStats, UnitProgress, UserWordState,
     WordFamiliarity, Wordbook, build_daily_plan, compare_dictation,
     compute_study_stats_with_boundary, exam_wordbook_scopes_from_raw_strings, infer_card_type,
-    parse_subtitles, schedule,
+    parse_subtitles,
 };
 use english_storage::{ImportBackupReport, Storage, WordbookProgress, seeds};
 use rune::{FakeMicrophone, TextEdit, Tx, Waker};
@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::events::{AppEvent, AppSnapshot, AsyncStatus, ErrorScope, RecoveredStartup};
 use crate::paths::{AppPaths, wav_duration_ms};
-use crate::review_engine::ActiveRecallState;
+use crate::review::ReviewDomainState;
 use crate::state_mistakes::MistakesUiState;
 use crate::state_phonetics::PhoneticsState;
 use crate::state_shadowing::ShadowingState;
@@ -229,7 +229,7 @@ pub struct AppState {
     pub(crate) local_tts_last_applied_seq: u64,
     pub(crate) local_tts_notice_watermark_seq: u64,
     pub plan: DailyPlan,
-    pub current_review: Option<Card>,
+    pub review: ReviewDomainState,
 
     // Async / host / UI infrastructure
     pub runtime: Arc<tokio::runtime::Runtime>,
@@ -319,7 +319,6 @@ pub struct AppState {
     pub lexicon_count: usize,
     pub asr_speaking: TranscribeSlot,
     pub asr_guided: TranscribeSlot,
-    pub asr_review: TranscribeSlot,
     pub asr_roleplay: TranscribeSlot,
     pub asr_shadowing: TranscribeSlot,
     pub tts_cache_clearing: bool,
@@ -393,9 +392,7 @@ pub struct AppState {
     pub draft_card_type: CardType,
     pub draft_source_material_id: Option<Uuid>,
 
-    // Review Queue state
-    pub review_queue: Vec<Card>,
-    pub review_rating_pending: HashSet<Uuid>,
+    // Shared recall/request guards & device state
     pub(crate) next_recall_session_epoch: u64,
     pub lexicon_lookup_guard: crate::LatestRequestGuard,
     pub tts_play_guard: crate::LatestRequestGuard,
@@ -410,12 +407,6 @@ pub struct AppState {
     pub wordbook_pending_known: HashSet<String>,
     pub roleplay_session_guard: crate::LatestRequestGuard,
     pub roleplay_turn_guard: crate::LatestRequestGuard,
-    pub(crate) standalone_last_rated_card: Option<Uuid>,
-    pub review_answer_shown: bool,
-    pub review_session_done: usize,
-    pub review_dictation_edit: TextEdit,
-    pub review_dictation_diff: Option<DictationDiff>,
-    pub review_recall: ActiveRecallState,
     pub wordbook_study: WordbookStudyState,
     pub recording_level: f32,
     pub recorder_starting: bool,
@@ -460,10 +451,6 @@ pub struct AppState {
     pub speaking_create_card_with_mistakes: bool,
     pub pending_speaking_retry: Option<PendingSpeakingRetry>,
 
-    // Review queue speaking card recording state
-    pub review_is_recording: bool,
-    pub review_recording_elapsed_ms: u64,
-    pub review_last_recording_path: Option<PathBuf>,
     pub recording_owner: Option<RecordingOwner>,
 
     // JSON/ZIP export & restore state
@@ -658,7 +645,7 @@ impl AppState {
                 listening_segments: Vec::new(),
                 speaking_prompts: Vec::new(),
             },
-            current_review: None,
+            review: ReviewDomainState::default(),
             runtime: Arc::new(runtime),
             paths,
             event_tx,
@@ -740,7 +727,6 @@ impl AppState {
             lexicon_count: 0,
             asr_speaking: TranscribeSlot::default(),
             asr_guided: TranscribeSlot::default(),
-            asr_review: TranscribeSlot::default(),
             asr_roleplay: TranscribeSlot::default(),
             asr_shadowing: TranscribeSlot::default(),
             tts_cache_clearing: false,
@@ -799,8 +785,6 @@ impl AppState {
             draft_note_edit: TextEdit::default(),
             draft_card_type: CardType::Word,
             draft_source_material_id: None,
-            review_queue: Vec::new(),
-            review_rating_pending: HashSet::new(),
             next_recall_session_epoch: 0,
             lexicon_lookup_guard: crate::LatestRequestGuard::new(),
             tts_play_guard: crate::LatestRequestGuard::new(),
@@ -815,11 +799,6 @@ impl AppState {
             wordbook_pending_known: HashSet::new(),
             roleplay_session_guard: crate::LatestRequestGuard::new(),
             roleplay_turn_guard: crate::LatestRequestGuard::new(),
-            standalone_last_rated_card: None,
-            review_answer_shown: false,
-            review_session_done: 0,
-            review_dictation_edit: TextEdit::default(),
-            review_dictation_diff: None,
             vocab_kind_filter: None,
             vocab_tag_edit: TextEdit::default(),
             selected_vocab_item_id: None,
@@ -852,11 +831,7 @@ impl AppState {
             speaking_status: AsyncStatus::Idle,
             speaking_create_card_with_mistakes: false,
             pending_speaking_retry: None,
-            review_is_recording: false,
-            review_recording_elapsed_ms: 0,
-            review_last_recording_path: None,
             recording_owner: None,
-            review_recall: ActiveRecallState::default(),
             wordbook_study: WordbookStudyState::default(),
             recording_level: 0.0,
             recorder_starting: false,
@@ -1256,11 +1231,11 @@ impl AppState {
                     RecordingOwner::Recall(crate::review::RecallHost::StandaloneReview)
                     | RecordingOwner::ReviewSpeaking,
                 ) => {
-                    if recording != self.review_is_recording
-                        || elapsed != self.review_recording_elapsed_ms
+                    if recording != self.review.recall.is_recording
+                        || elapsed != self.review.recall.recording_elapsed_ms
                     {
-                        self.review_is_recording = recording;
-                        self.review_recording_elapsed_ms = elapsed;
+                        self.review.recall.is_recording = recording;
+                        self.review.recall.recording_elapsed_ms = elapsed;
                         dirty = true;
                     }
                 }
@@ -1284,9 +1259,11 @@ impl AppState {
                             self.speaking_recording_elapsed_ms = 0;
                             dirty = true;
                         }
-                        if self.review_is_recording || self.review_recording_elapsed_ms != 0 {
-                            self.review_is_recording = false;
-                            self.review_recording_elapsed_ms = 0;
+                        if self.review.recall.is_recording
+                            || self.review.recall.recording_elapsed_ms != 0
+                        {
+                            self.review.recall.is_recording = false;
+                            self.review.recall.recording_elapsed_ms = 0;
                             dirty = true;
                         }
                         if let Some(gs) = self.guided.as_mut()
@@ -1316,9 +1293,25 @@ impl AppState {
             }
             self.speaking_is_recording = false;
             self.speaking_recording_elapsed_ms = 0;
-            self.review_is_recording = false;
-            self.review_recording_elapsed_ms = 0;
-            let mut failed_warmup_path = None;
+            self.review.recall.is_recording = false;
+            self.review.recall.recording_elapsed_ms = 0;
+            let mut failed_recall_paths = Vec::new();
+            if prev_owner
+                == Some(RecordingOwner::Recall(
+                    crate::review::RecallHost::StandaloneReview,
+                ))
+            {
+                if let Some(p) = self.review.recall.voice_audio_path.take() {
+                    failed_recall_paths.push(p);
+                }
+                if let Some(p) = self.review.recall.last_recording_path.take() {
+                    failed_recall_paths.push(p);
+                }
+            } else if prev_owner == Some(RecordingOwner::ReviewSpeaking)
+                && let Some(p) = self.review.recall.last_recording_path.take()
+            {
+                failed_recall_paths.push(p);
+            }
             if let Some(gs) = self.guided.as_mut() {
                 gs.recall.is_recording = false;
                 gs.recall.recording_elapsed_ms = 0;
@@ -1326,11 +1319,12 @@ impl AppState {
                     == Some(RecordingOwner::Recall(
                         crate::review::RecallHost::GuidedWarmup,
                     ))
+                    && let Some(p) = gs.recall.voice_audio_path.take()
                 {
-                    failed_warmup_path = gs.recall.voice_audio_path.take();
+                    failed_recall_paths.push(p);
                 }
             }
-            self.reclaim_unreferenced_owned_recordings(failed_warmup_path);
+            self.reclaim_unreferenced_owned_recordings(failed_recall_paths);
             self.recording_level = 0.0;
             self.recorder_starting = false;
             self.messages
@@ -1340,8 +1334,8 @@ impl AppState {
             self.recording_owner = None;
             self.speaking_is_recording = false;
             self.speaking_recording_elapsed_ms = 0;
-            self.review_is_recording = false;
-            self.review_recording_elapsed_ms = 0;
+            self.review.recall.is_recording = false;
+            self.review.recall.recording_elapsed_ms = 0;
             if let Some(gs) = self.guided.as_mut() {
                 gs.recall.is_recording = false;
                 gs.recall.recording_elapsed_ms = 0;
@@ -1434,33 +1428,23 @@ impl AppState {
         self.next_full_refresh_id
     }
 
-    /// Invariant: `review_queue` never contains cards missing from `self.cards`, and `current_review`
-    /// stays consistent with `review_queue` after pruning stale entries.
-    fn prune_review_queue_to_existing_cards(&mut self) {
-        if self.review_queue.is_empty() {
-            if self.current_review.is_some() {
-                self.current_review = None;
-                self.review_recall.challenge = None;
-                self.review_answer_shown = false;
-            }
-            return;
-        }
-        let valid_ids: std::collections::HashSet<uuid::Uuid> =
-            self.cards.iter().map(|c| c.id).collect();
-        self.review_queue.retain(|c| valid_ids.contains(&c.id));
-        let current_missing = self
-            .current_review
-            .as_ref()
-            .is_some_and(|cur| !self.review_queue.iter().any(|c| c.id == cur.id));
-        if current_missing {
-            self.current_review = self.review_queue.first().cloned();
-            self.review_answer_shown = false;
-            if self.current_review.is_some() {
-                self.refresh_review_challenge();
-            } else {
-                self.review_recall.challenge = None;
-            }
-        }
+    /// Invariant: standalone review queue never contains cards missing from `self.cards`, and
+    /// `current` stays consistent after pruning stale entries.
+    pub(crate) fn prune_review_queue_to_existing_cards(&mut self) {
+        let now_ms = now_utc_ms();
+        let effects = {
+            let ctx = crate::review::RecallContext {
+                items: &self.items,
+                cards: &self.cards,
+                builtin_lexicon: &self.builtin_lexicon,
+                curriculum_units: &self.curriculum_units,
+                current_unit_id: None,
+                desired_retention: self.profile.effective_desired_retention(),
+                now_ms,
+            };
+            self.review.recall.prune_to_existing_cards(&ctx)
+        };
+        self.execute_recall_effects(crate::review::RecallHost::StandaloneReview, effects);
     }
 
     /// Test helper: drains all currently queued async events without needing a `Tx`.
@@ -1778,43 +1762,21 @@ impl AppState {
             }
             AppEvent::CardRated {
                 card_id,
-                next_due_ms: _,
+                next_due_ms,
                 requeue_card,
                 from_review_queue,
                 captured_mistake,
             } => {
-                self.review_rating_pending.remove(&card_id);
-                if from_review_queue && self.review_queue.iter().any(|c| c.id == card_id) {
-                    self.review_queue.retain(|c| c.id != card_id);
-                    if let Some(card) = requeue_card {
-                        self.review_queue.push(card);
-                        self.messages.info("已放回本轮队尾，稍后再巩固一次");
-                    } else {
-                        self.review_session_done = self.review_session_done.saturating_add(1);
-                    }
-                    self.review_answer_shown = false;
-                    self.review_dictation_edit = TextEdit::default();
-                    self.review_dictation_diff = None;
-                    self.review_is_recording = false;
-                    self.review_recording_elapsed_ms = 0;
-                    let old_review_rec = self.review_last_recording_path.take();
-                    self.current_review = self.review_queue.first().cloned();
-                    self.refresh_review_challenge();
-                    self.reclaim_unreferenced_owned_recordings(old_review_rec);
-                }
-                if let Some(mistake) = captured_mistake {
-                    self.upsert_cached_mistake(mistake);
-                    self.refresh_cards_and_stats_with_mistakes();
-                } else {
-                    self.refresh_cards_and_stats();
-                }
+                self.apply_legacy_card_rated(
+                    card_id,
+                    next_due_ms,
+                    requeue_card,
+                    from_review_queue,
+                    captured_mistake,
+                );
             }
             AppEvent::CardRatingFailed { card_id, message } => {
-                self.review_rating_pending.remove(&card_id);
-                self.logger
-                    .error(&format!("复习评分写库失败 (card={card_id}): {message}"));
-                self.messages
-                    .error(format!("评分保存失败，本题未提交，请重试：{message}"));
+                self.apply_legacy_card_rating_failed(card_id, message);
             }
             AppEvent::RatingSettled {
                 host,
@@ -2482,11 +2444,7 @@ impl AppState {
                 self.apply_local_tts_worker_event(ev);
             }
             AppEvent::MistakeQueueReady { cards } => {
-                self.review_queue = cards;
-                self.current_review = self.review_queue.first().cloned();
-                self.review_answer_shown = false;
-                self.review_session_done = 0;
-                self.refresh_review_challenge();
+                self.set_standalone_review_queue(cards);
                 self.navigate(NavRoute::ReviewQueue);
                 self.messages.success("已加载未解决错题专项复习队列");
             }
@@ -2512,7 +2470,7 @@ impl AppState {
                 transcript,
                 asr_seq,
             } => {
-                if !self.asr_review.is_active(asr_seq) {
+                if !self.review.recall.voice_slot.is_active(asr_seq) {
                     self.reclaim_unreferenced_owned_recordings([audio_path]);
                     return;
                 }
@@ -2920,12 +2878,6 @@ impl AppState {
                             retryable,
                         };
                     }
-                }
-                if scope == ErrorScope::Review && self.review_recall.voice_status.is_loading() {
-                    self.review_recall.voice_status = AsyncStatus::Error {
-                        message: message.clone(),
-                        retryable,
-                    };
                 }
                 if scope == ErrorScope::Ai {
                     self.ai_status = AsyncStatus::Error {
@@ -3697,7 +3649,7 @@ impl AppState {
         if self.route != route
             && (self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording
                 || self.speaking_is_recording
-                || self.review_is_recording
+                || self.review.recall.is_recording
                 || warmup_recording
                 || self.recording_owner.is_some())
         {
@@ -3711,9 +3663,25 @@ impl AppState {
             }
             self.speaking_is_recording = false;
             self.speaking_recording_elapsed_ms = 0;
-            self.review_is_recording = false;
-            self.review_recording_elapsed_ms = 0;
-            let mut aborted_warmup_path = None;
+            self.review.recall.is_recording = false;
+            self.review.recall.recording_elapsed_ms = 0;
+            let mut aborted_recall_paths = Vec::new();
+            if prev_owner
+                == Some(RecordingOwner::Recall(
+                    crate::review::RecallHost::StandaloneReview,
+                ))
+            {
+                if let Some(p) = self.review.recall.voice_audio_path.take() {
+                    aborted_recall_paths.push(p);
+                }
+                if let Some(p) = self.review.recall.last_recording_path.take() {
+                    aborted_recall_paths.push(p);
+                }
+            } else if prev_owner == Some(RecordingOwner::ReviewSpeaking)
+                && let Some(p) = self.review.recall.last_recording_path.take()
+            {
+                aborted_recall_paths.push(p);
+            }
             if let Some(gs) = self.guided.as_mut() {
                 gs.recall.is_recording = false;
                 gs.recall.recording_elapsed_ms = 0;
@@ -3721,11 +3689,12 @@ impl AppState {
                     == Some(RecordingOwner::Recall(
                         crate::review::RecallHost::GuidedWarmup,
                     ))
+                    && let Some(p) = gs.recall.voice_audio_path.take()
                 {
-                    aborted_warmup_path = gs.recall.voice_audio_path.take();
+                    aborted_recall_paths.push(p);
                 }
             }
-            self.reclaim_unreferenced_owned_recordings(aborted_warmup_path);
+            self.reclaim_unreferenced_owned_recordings(aborted_recall_paths);
             self.recording_level = 0.0;
             self.recorder_starting = false;
         }
@@ -3734,16 +3703,6 @@ impl AppState {
 
     pub fn start_review_queue(&mut self) {
         self.navigate(NavRoute::ReviewQueue);
-        self.review_answer_shown = false;
-        self.review_dictation_edit = TextEdit::default();
-        self.review_dictation_diff = None;
-        self.review_is_recording = false;
-        self.review_recording_elapsed_ms = 0;
-        let old_review_rec = self.review_last_recording_path.take();
-        let old_voice_rec = self.review_recall.voice_audio_path.take();
-        self.reclaim_unreferenced_owned_recordings(old_review_rec.into_iter().chain(old_voice_rec));
-        self.review_session_done = 0;
-
         let mut seen = HashSet::new();
         let mut queue = Vec::new();
         for c in self.plan.due_cards.iter().chain(self.plan.new_cards.iter()) {
@@ -3759,13 +3718,11 @@ impl AppState {
                 }
             }
         }
-        self.review_queue = queue;
-        self.current_review = self.review_queue.first().cloned();
-        self.refresh_review_challenge();
+        self.set_standalone_review_queue(queue);
     }
 
     fn rebuild_review_queue_if_idle(&mut self) {
-        if self.route != NavRoute::ReviewQueue && self.current_review.is_none() {
+        if self.route != NavRoute::ReviewQueue && self.review.recall.current.is_none() {
             let mut seen = HashSet::new();
             let mut queue = Vec::new();
             for c in self.plan.due_cards.iter().chain(self.plan.new_cards.iter()) {
@@ -3773,185 +3730,55 @@ impl AppState {
                     queue.push(c.clone());
                 }
             }
-            self.review_queue = queue;
-            self.current_review = self.review_queue.first().cloned();
+            self.review.recall.queue = queue;
+            self.review.recall.current = self.review.recall.queue.first().cloned();
             self.refresh_review_challenge();
         }
     }
 
     pub fn rate_current_card(&mut self, rating: english_core::Rating) {
-        self.stop_review_recording_if_active();
-        let Some(card) = self.current_review.clone() else {
-            return;
-        };
-        // Ignore repeat clicks/keys on the same current card while its rating is still pending.
-        if self.standalone_last_rated_card == Some(card.id)
-            && self.review_rating_pending.contains(&card.id)
-        {
-            return;
-        }
         let now_ms = now_utc_ms();
-        let again_mistake = (rating == english_core::Rating::Again).then(|| {
-            let (source, error_tag, detail_json, orig, corr) = match card.card_type {
-                CardType::Word => {
-                    let target = self
-                        .review_recall
-                        .challenge
-                        .as_ref()
-                        .map(|c| c.meta.english_target.clone())
-                        .unwrap_or_else(|| card.back.clone());
-                    let typed = self.review_recall.input_edit.text.trim().to_owned();
-                    if self.review_dictation_diff.is_some() && !typed.is_empty() {
-                        let pat = english_core::classify_spelling_error(&target, &typed);
-                        (
-                            MistakeSource::Spelling,
-                            pat.tag,
-                            Some(pat.detail_json),
-                            typed,
-                            target,
-                        )
-                    } else {
-                        let meaning = self
-                            .review_recall
-                            .challenge
-                            .as_ref()
-                            .map(|c| c.meta.meaning_zh.clone())
-                            .filter(|m| !m.trim().is_empty())
-                            .unwrap_or_else(|| card.back.clone());
-                        (
-                            MistakeSource::Vocab,
-                            english_core::MistakeErrorTag::VOCAB_MEANING,
-                            None,
-                            meaning,
-                            target,
-                        )
-                    }
-                }
-                CardType::Listening => (
-                    MistakeSource::Listening,
-                    english_core::MistakeErrorTag::LISTENING_UNKNOWN_WORD,
-                    None,
-                    self.review_recall.input_edit.text.trim().to_owned(),
-                    card.back.clone(),
-                ),
-                CardType::Speaking => (
-                    MistakeSource::Speaking,
-                    english_core::MistakeErrorTag::SPEAKING_EXPRESSION,
-                    None,
-                    card.front.clone(),
-                    card.back.clone(),
-                ),
-                CardType::Sentence => (
-                    MistakeSource::Grammar,
-                    english_core::MistakeErrorTag::GRAMMAR_USAGE,
-                    None,
-                    card.front.clone(),
-                    card.back.clone(),
-                ),
-            };
-            crate::state_mistakes::new_mistake(
-                orig,
-                corr,
-                Some("复习忘记".to_owned()),
-                source,
-                None,
-                Some(error_tag.to_owned()),
-                None,
-                detail_json,
+        let effects = {
+            let ctx = crate::review::RecallContext {
+                items: &self.items,
+                cards: &self.cards,
+                builtin_lexicon: &self.builtin_lexicon,
+                curriculum_units: &self.curriculum_units,
+                current_unit_id: None,
+                desired_retention: self.profile.effective_desired_retention(),
                 now_ms,
-            )
-        });
-        let elapsed_ms = (self.review_recall.card_started_at_ms > 0)
-            .then(|| (now_ms - self.review_recall.card_started_at_ms).max(0));
-        let outcome = match schedule(
-            &card,
-            rating,
-            now_ms,
-            self.profile.effective_desired_retention(),
-        ) {
-            Ok(out) => out,
-            Err(e) => {
-                self.last_error = Some((ErrorScope::Review, e.to_string(), false));
-                self.messages.error(e.to_string());
-                return;
-            }
+            };
+            self.review.recall.request_rate(rating, &ctx)
         };
-        let review = Review {
-            id: Uuid::new_v4(),
-            card_id: card.id,
-            rating,
-            reviewed_at: now_ms,
-            elapsed_ms,
+        self.execute_recall_effects(crate::review::RecallHost::StandaloneReview, effects);
+    }
+
+    /// Test helper: rates the current standalone review card with an injectable persistence
+    /// closure so integration tests can deterministically exercise DB failure settlement.
+    pub fn rate_current_card_with_persist<F>(&mut self, rating: english_core::Rating, persist_fn: F)
+    where
+        F: FnOnce(&crate::review::RatingPersistJob) -> crate::review::PersistRatingOutcome
+            + Send
+            + 'static,
+    {
+        let now_ms = now_utc_ms();
+        let effects = {
+            let ctx = crate::review::RecallContext {
+                items: &self.items,
+                cards: &self.cards,
+                builtin_lexicon: &self.builtin_lexicon,
+                curriculum_units: &self.curriculum_units,
+                current_unit_id: None,
+                desired_retention: self.profile.effective_desired_retention(),
+                now_ms,
+            };
+            self.review.recall.request_rate(rating, &ctx)
         };
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-
-        let requeue_card = (rating == english_core::Rating::Again).then(|| {
-            let mut updated = card.clone();
-            updated.due = outcome.next_due_ms;
-            updated.stability = outcome.stability;
-            updated.difficulty = outcome.difficulty;
-            updated.reps = outcome.reps;
-            updated.lapses = outcome.lapses;
-            updated.last_review = Some(outcome.last_review);
-            updated
-        });
-
-        self.review_rating_pending.insert(card.id);
-        self.standalone_last_rated_card = Some(card.id);
-        self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(
-                move || -> Result<(i64, Option<Mistake>, Option<String>), String> {
-                    let st = storage.lock().map_err(|e| e.to_string())?;
-                    st.record_card_review_tx(&outcome, &review)
-                        .map_err(|e| e.to_string())?;
-                    let mut captured_mistake = None;
-                    let mut mistake_err = None;
-                    if let Some(ref m) = again_mistake {
-                        match st.record_or_bump_mistake(m) {
-                            Ok(saved) => captured_mistake = Some(saved),
-                            Err(e) => mistake_err = Some(format!("写入错题本失败：{e}")),
-                        }
-                    }
-                    Ok((outcome.next_due_ms, captured_mistake, mistake_err))
-                },
-            )
-            .await;
-
-            match res {
-                Ok(Ok((next_due_ms, captured_mistake, mistake_err))) => {
-                    if let Some(message) = mistake_err {
-                        let _ = tx.send(AppEvent::MistakePersistenceFailed {
-                            kind: crate::events::MistakeFailureKind::Capture,
-                            message,
-                        });
-                    }
-                    let _ = tx.send(AppEvent::CardRated {
-                        card_id: card.id,
-                        next_due_ms,
-                        requeue_card,
-                        from_review_queue: true,
-                        captured_mistake,
-                    });
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::CardRatingFailed {
-                        card_id: card.id,
-                        message,
-                    });
-                }
-                Err(join_err) => {
-                    let _ = tx.send(AppEvent::CardRatingFailed {
-                        card_id: card.id,
-                        message: format!("评分后台任务异常：{join_err}"),
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
+        self.execute_recall_effects_with_persist(
+            crate::review::RecallHost::StandaloneReview,
+            effects,
+            persist_fn,
+        );
     }
 
     pub fn select_vocab_item(&mut self, item_id: Uuid) {
@@ -4472,7 +4299,7 @@ impl AppState {
     }
 
     pub fn play_review_listening_card(&mut self) -> Result<(), String> {
-        let Some(card) = self.current_review.as_ref() else {
+        let Some(card) = self.review.recall.target_card() else {
             return Err("当前无复习卡片".to_owned());
         };
         let fallback_text = card.back.clone();
@@ -4499,11 +4326,11 @@ impl AppState {
     }
 
     pub fn check_review_dictation(&mut self) {
-        let Some(card) = self.current_review.as_ref() else {
+        let Some(card) = self.review.recall.target_card() else {
             return;
         };
-        let diff = compare_dictation(&card.back, &self.review_dictation_edit.text);
-        self.review_dictation_diff = Some(diff);
+        let diff = compare_dictation(&card.back, &self.review.recall.dictation_edit.text);
+        self.review.recall.dictation_diff = Some(diff);
     }
 
     pub fn seed_speaking_prompts(&mut self) {
@@ -4923,8 +4750,8 @@ impl AppState {
         });
         self.speaking_is_recording = false;
         self.speaking_recording_elapsed_ms = 0;
-        self.review_is_recording = false;
-        self.review_recording_elapsed_ms = 0;
+        self.review.recall.is_recording = false;
+        self.review.recall.recording_elapsed_ms = 0;
         if let Some(gs) = self.guided.as_mut() {
             gs.recall.is_recording = false;
             gs.recall.recording_elapsed_ms = 0;
@@ -4977,7 +4804,7 @@ impl AppState {
                 ));
             }
             Some(RecordingOwner::ReviewSpeaking) => {
-                let old_rec = self.review_last_recording_path.replace(saved_path);
+                let old_rec = self.review.recall.last_recording_path.replace(saved_path);
                 self.reclaim_unreferenced_owned_recordings(old_rec);
                 self.messages.warning(format!(
                     "已达到单次录音时长上限（{limit_label}），已自动停止并保存录音"
@@ -5380,23 +5207,26 @@ impl AppState {
     }
 
     pub fn toggle_review_speaking_recording(&mut self) {
-        if self.review_is_recording {
+        if self.review.recall.is_recording {
             let res = self
                 .hybrid_audio
                 .lock()
                 .map_err(|e| e.to_string())
                 .and_then(|mut h| h.audio_mut().stop_recording().map_err(|e| e.to_string()));
-            self.recording_owner = None;
+            if self.recording_owner == Some(RecordingOwner::ReviewSpeaking) {
+                self.recording_owner = None;
+            }
             match res {
                 Ok(path) => {
-                    self.review_is_recording = false;
-                    self.review_recording_elapsed_ms = 0;
-                    self.review_last_recording_path = Some(path);
+                    self.review.recall.is_recording = false;
+                    self.review.recall.recording_elapsed_ms = 0;
+                    let old_rec = self.review.recall.last_recording_path.replace(path);
+                    self.reclaim_unreferenced_owned_recordings(old_rec);
                     self.messages.success("口语复习录音已保存");
                 }
                 Err(e) => {
-                    self.review_is_recording = false;
-                    self.review_recording_elapsed_ms = 0;
+                    self.review.recall.is_recording = false;
+                    self.review.recall.recording_elapsed_ms = 0;
                     self.last_error = Some((ErrorScope::Review, e.clone(), false));
                     self.messages.error(e);
                 }
@@ -5419,9 +5249,9 @@ impl AppState {
             match res {
                 Ok(()) => {
                     self.recording_owner = Some(RecordingOwner::ReviewSpeaking);
-                    self.review_is_recording = true;
-                    self.review_recording_elapsed_ms = 0;
-                    let old_rec = self.review_last_recording_path.replace(out);
+                    self.review.recall.is_recording = true;
+                    self.review.recall.recording_elapsed_ms = 0;
+                    let old_rec = self.review.recall.last_recording_path.replace(out);
                     self.reclaim_unreferenced_owned_recordings(old_rec);
                 }
                 Err(e) => {
@@ -5433,7 +5263,7 @@ impl AppState {
     }
 
     pub fn play_review_speaking_recording(&mut self) {
-        let Some(path) = self.review_last_recording_path.clone() else {
+        let Some(path) = self.review.recall.last_recording_path.clone() else {
             return;
         };
         self.stop_local_tts();

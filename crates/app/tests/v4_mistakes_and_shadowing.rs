@@ -230,7 +230,7 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
         st.insert_item(&item).unwrap();
         st.insert_card(&card).unwrap();
     }
-    state.current_review = Some(card);
+    state.review.recall.current = Some(card);
     state.refresh_review_challenge();
     state.rate_current_card(Rating::Again);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

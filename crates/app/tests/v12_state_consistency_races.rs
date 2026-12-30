@@ -75,8 +75,7 @@ fn stale_profile_saved_and_stale_snapshots_cannot_roll_back_newer_in_memory_stat
     let item_id = Uuid::new_v4();
     let ghost_card = card(ghost_id, item_id);
     state.cards = vec![ghost_card.clone()];
-    state.review_queue = vec![ghost_card.clone()];
-    state.current_review = Some(ghost_card.clone());
+    state.set_standalone_review_queue(vec![ghost_card.clone()]);
 
     // Apply newer refresh #100 whose card list no longer includes ghost card (deleted on server).
     let clean_snap = CardsAndStatsSnapshot {
@@ -97,12 +96,14 @@ fn stale_profile_saved_and_stale_snapshots_cannot_roll_back_newer_in_memory_stat
 
     assert!(state.cards.iter().all(|c| c.id != ghost_id));
     assert!(
-        state.review_queue.iter().all(|c| c.id != ghost_id),
+        state.review.recall.queue.iter().all(|c| c.id != ghost_id),
         "deleted ghost card pruned from review_queue"
     );
     assert!(
         state
-            .current_review
+            .review
+            .recall
+            .current
             .as_ref()
             .map(|c| c.id != ghost_id)
             .unwrap_or(true),
@@ -130,7 +131,7 @@ fn stale_profile_saved_and_stale_snapshots_cannot_roll_back_newer_in_memory_stat
         "stale lower-sequence snapshot ignored"
     );
     assert!(
-        state.review_queue.iter().all(|c| c.id != ghost_id),
+        state.review.recall.queue.iter().all(|c| c.id != ghost_id),
         "deleted card cannot resurrect in review_queue"
     );
 }

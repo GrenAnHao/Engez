@@ -76,12 +76,8 @@ fn seed_card_in_db(state: &AppState, word: &str, reps: i32) -> Card {
 /// Loads seeded data and sets up a standalone review session with the given cards.
 fn enter_review_with_cards(state: &mut AppState, cards: &[Card]) {
     common::refresh_and_wait(state);
-    state.review_queue = cards.to_vec();
-    state.current_review = cards.first().cloned();
-    state.review_session_done = 0;
-    state.review_answer_shown = false;
+    state.set_standalone_review_queue(cards.to_vec());
     state.navigate(NavRoute::ReviewQueue);
-    state.refresh_review_challenge();
 }
 
 fn review_count_for(state: &AppState, card_id: Uuid) -> usize {
@@ -177,12 +173,12 @@ fn standalone_rating_double_click_good_and_again_only_persist_once() {
     enter_review_with_cards(&mut state, std::slice::from_ref(&good_card));
 
     state.rate_current_card(Rating::Good);
-    assert!(state.review_rating_pending.contains(&good_card.id));
+    assert!(state.review.recall.is_card_rating_pending(good_card.id));
     state.rate_current_card(Rating::Good);
     state.rate_current_card(Rating::Good);
-    assert!(state.review_rating_pending.contains(&good_card.id));
+    assert!(state.review.recall.is_card_rating_pending(good_card.id));
     assert_eq!(
-        state.current_review.as_ref().map(|c| c.id),
+        state.review.recall.current.as_ref().map(|c| c.id),
         Some(good_card.id),
         "review queue must not advance before DB commit event"
     );
@@ -191,9 +187,9 @@ fn standalone_rating_double_click_good_and_again_only_persist_once() {
         &mut state,
         "Good rating persisted and pending cleared",
         |s| {
-            !s.review_rating_pending.contains(&good_card.id)
+            !s.review.recall.is_card_rating_pending(good_card.id)
                 && review_count_for(s, good_card.id) == 1
-                && s.current_review.is_none()
+                && s.review.recall.current.is_none()
         },
     );
     std::thread::sleep(Duration::from_millis(80));
@@ -220,7 +216,7 @@ fn standalone_rating_double_click_good_and_again_only_persist_once() {
     state.rate_current_card(Rating::Again);
     state.rate_current_card(Rating::Again);
     state.rate_current_card(Rating::Again);
-    assert!(state.review_rating_pending.contains(&again_card.id));
+    assert!(state.review.recall.is_card_rating_pending(again_card.id));
 
     common::wait_until(
         &mut state,
@@ -234,7 +230,7 @@ fn standalone_rating_double_click_good_and_again_only_persist_once() {
                     .map(|m| m.occurrence_count)
                     .sum()
             };
-            !s.review_rating_pending.contains(&again_card.id)
+            !s.review.recall.is_card_rating_pending(again_card.id)
                 && review_count_for(s, again_card.id) == 1
                 && mistakes_sum - mistakes_sum_before == 1
         },
@@ -274,23 +270,23 @@ fn standalone_rating_second_step_failure_rolls_back_schedule_and_allows_retry() 
     );
 
     state.rate_current_card(Rating::Good);
-    assert!(state.review_rating_pending.contains(&card.id));
+    assert!(state.review.recall.is_card_rating_pending(card.id));
 
     common::wait_until(
         &mut state,
-        "CardRatingFailed clears pending and shows retry toast",
+        "RatingSettled Err clears pending and shows retry toast",
         |s| {
-            !s.review_rating_pending.contains(&card.id)
+            !s.review.recall.is_card_rating_pending(card.id)
                 && has_toast_containing(s, "评分保存失败，本题未提交")
         },
     );
 
     assert_eq!(
-        state.current_review.as_ref().map(|c| c.id),
+        state.review.recall.current.as_ref().map(|c| c.id),
         Some(card.id),
         "failed rating must keep current card for retry"
     );
-    assert_eq!(state.review_queue.len(), 1);
+    assert_eq!(state.review.recall.queue.len(), 1);
     assert!(
         state
             .guided
@@ -312,11 +308,11 @@ fn standalone_rating_second_step_failure_rolls_back_schedule_and_allows_retry() 
     );
 
     state.rate_current_card(Rating::Good);
-    assert!(state.review_rating_pending.contains(&card.id));
+    assert!(state.review.recall.is_card_rating_pending(card.id));
     common::wait_until(&mut state, "retry after drop succeeds", |s| {
-        !s.review_rating_pending.contains(&card.id)
+        !s.review.recall.is_card_rating_pending(card.id)
             && review_count_for(s, card.id) == 1
-            && s.current_review.is_none()
+            && s.review.recall.current.is_none()
     });
     assert!(db_card(&state, card.id).reps > before.reps);
 }
@@ -328,8 +324,7 @@ fn rating_buttons_disabled_binding_and_keyboard_shortcut_guard() {
 
     let card = seed_card_in_db(&state, "buttonpendingword", 1);
     enter_review_with_cards(&mut state, std::slice::from_ref(&card));
-    state.review_answer_shown = true;
-    state.refresh_review_challenge();
+    state.review.recall.answer_shown = true;
 
     let theme = state.theme();
     let ui = UiCtx::new(
@@ -348,7 +343,19 @@ fn rating_buttons_disabled_binding_and_keyboard_shortcut_guard() {
     let _ = build_shell(&state, &ui);
 
     // Pending in-flight card: all four rating buttons must be disabled.
-    state.review_rating_pending.insert(card.id);
+    {
+        let ctx = english_app::review::RecallContext {
+            items: &state.items,
+            cards: &state.cards,
+            builtin_lexicon: &state.builtin_lexicon,
+            curriculum_units: &state.curriculum_units,
+            current_unit_id: None,
+            desired_retention: state.profile.effective_desired_retention(),
+            now_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        let _ = state.review.recall.request_rate(Rating::Good, &ctx);
+    }
+    assert!(state.review.recall.is_current_rating_pending());
     let tree = render_active_recall_body(&state, &ui, RecallHost::StandaloneReview);
     for key in ["rate-again", "rate-hard", "rate-good", "rate-easy"] {
         let btn = find_el_by_key(&tree, key).unwrap_or_else(|| panic!("missing button {key}"));
@@ -358,10 +365,10 @@ fn rating_buttons_disabled_binding_and_keyboard_shortcut_guard() {
         );
     }
     let _ = build_shell(&state, &ui);
-    state.review_rating_pending.remove(&card.id);
+    state.review.recall.pending_ratings.remove(&card.id);
 
     // Keyboard shortcut '3' (Good) three times: internal guard blocks repeats.
-    state.review_answer_shown = true;
+    state.review.recall.answer_shown = true;
     let mut tx = rune::Tx::default();
     for _ in 0..3 {
         let ev = rune::KeyEvent {
@@ -370,11 +377,11 @@ fn rating_buttons_disabled_binding_and_keyboard_shortcut_guard() {
         };
         assert!(state.handle_global_key(&ev, &mut tx));
     }
-    assert!(state.review_rating_pending.contains(&card.id));
+    assert!(state.review.recall.is_card_rating_pending(card.id));
     common::wait_until(&mut state, "keyboard rating persisted once", |s| {
-        !s.review_rating_pending.contains(&card.id)
+        !s.review.recall.is_card_rating_pending(card.id)
             && review_count_for(s, card.id) == 1
-            && s.current_review.is_none()
+            && s.review.recall.current.is_none()
     });
 }
 

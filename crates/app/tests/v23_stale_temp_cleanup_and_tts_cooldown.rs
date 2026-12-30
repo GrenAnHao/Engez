@@ -325,8 +325,11 @@ fn refresh_bounds_in_memory_reviews_to_heatmap_window_while_preserving_all_time_
     );
 
     // Rating Again persists both the card review and the captured mistake in one flow.
-    state.current_review = state.review_queue.first().cloned();
-    assert_eq!(state.current_review.as_ref().map(|c| c.id), Some(card_id));
+    state.review.recall.current = state.review.recall.queue.first().cloned();
+    assert_eq!(
+        state.review.recall.current.as_ref().map(|c| c.id),
+        Some(card_id)
+    );
     state.rate_current_card(Rating::Again);
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     while state.stats.reviews_today < 2 || state.mistakes.is_empty() {
@@ -519,7 +522,7 @@ fn superseded_memory_only_recordings_are_reclaimed_while_persisted_stay() {
     // 1. Unreferenced review voice WAV is reclaimed when `refresh_review_challenge` clears the slot.
     let review_wav = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
     std::fs::write(&review_wav, b"RIFF-review").unwrap();
-    state.review_recall.voice_audio_path = Some(review_wav.clone());
+    state.review.recall.voice_audio_path = Some(review_wav.clone());
     state.refresh_review_challenge();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while review_wav.exists() {
@@ -981,7 +984,7 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
         last_review: None,
         created_at: 100,
     };
-    state.current_review = Some(review_card.clone());
+    state.review.recall.current = Some(review_card.clone());
     let aborted_review_wav = state
         .review_voice_start_recording_with_fake(FakeMicrophone::sine(440.0, 0.3))
         .unwrap();
@@ -990,13 +993,13 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
         rune::media::recorder::headless_frame(t);
     }
     assert_eq!(
-        state.review_recall.voice_audio_path.as_ref(),
+        state.review.recall.voice_audio_path.as_ref(),
         Some(&aborted_review_wav)
     );
     state.review_retry_current();
     assert!(
-        state.review_recall.voice_audio_path.is_none()
-            && state.review_last_recording_path.is_none(),
+        state.review.recall.voice_audio_path.is_none()
+            && state.review.recall.last_recording_path.is_none(),
         "aborting review recording must clear matching UI slots"
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1070,10 +1073,10 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     let wav_2 = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
     std::fs::write(&wav_1, b"RIFF-stale-1").unwrap();
     std::fs::write(&wav_2, b"RIFF-active-2").unwrap();
-    let (stale_seq, _flag) = state.asr_review.begin();
-    state.asr_review.cancel();
-    state.review_recall.voice_audio_path = Some(wav_2.clone());
-    state.review_last_recording_path = Some(wav_2.clone());
+    let (stale_seq, _flag) = state.review.recall.voice_slot.begin();
+    state.review.recall.voice_slot.cancel();
+    state.review.recall.voice_audio_path = Some(wav_2.clone());
+    state.review.recall.last_recording_path = Some(wav_2.clone());
     state
         .event_tx
         .send(AppEvent::ReviewVoiceTranscribed {
@@ -1085,7 +1088,7 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
         .unwrap();
     state.drain_events();
     assert_eq!(
-        state.review_recall.voice_audio_path.as_ref(),
+        state.review.recall.voice_audio_path.as_ref(),
         Some(&wav_2),
         "stale ReviewVoiceTranscribed must not overwrite active WAV_2 slot"
     );

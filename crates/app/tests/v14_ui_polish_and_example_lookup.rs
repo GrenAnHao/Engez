@@ -336,11 +336,11 @@ fn warmup_dirty_english_back_and_phonetic_note_render_chinese_only_options_witho
         choice.options
     );
 
-    state.review_queue = vec![card.clone()];
-    state.current_review = Some(card);
-    state.review_recall.challenge = Some(ch);
-    state.review_answer_shown = false;
-    state.review_recall.mode_pref = WarmupModePreference::Choice;
+    state.review.recall.queue = vec![card.clone()];
+    state.review.recall.current = Some(card);
+    state.review.recall.challenge = Some(ch);
+    state.review.recall.answer_shown = false;
+    state.review.recall.mode_pref = WarmupModePreference::Choice;
 
     let mut rt = rune::Runtime::new(state, warmup_root, (760.0, 1100.0), rune::Env::default());
     rt.frame(0.0);
@@ -401,11 +401,11 @@ fn warmup_evaluated_ref_box_does_not_repeat_phonetic_as_meaning() {
         0,
     );
     ch.drill_kind = english_core::WarmupDrillKind::Choice;
-    state.review_queue = vec![card.clone()];
-    state.current_review = Some(card);
-    state.review_recall.challenge = Some(ch);
-    state.review_answer_shown = true;
-    state.review_recall.attempt = Some(WarmupEvalOutcome::Correct {
+    state.review.recall.queue = vec![card.clone()];
+    state.review.recall.current = Some(card);
+    state.review.recall.challenge = Some(ch);
+    state.review.recall.answer_shown = true;
+    state.review.recall.attempt = Some(WarmupEvalOutcome::Correct {
         detail: "回答正确：是".to_owned(),
     });
 

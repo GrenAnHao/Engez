@@ -7,6 +7,7 @@ use english_core::{
 use rune::{Cursor, El, TextStyle, col, el, row, text};
 
 use crate::events::AsyncStatus;
+use crate::review::RecallSession;
 use crate::state::{AppState, format_mm_ss};
 use crate::views::common::{
     card_type_label, render_recording_level_meter, render_wavy_diff_panel, subtle_tag_pill,
@@ -15,81 +16,79 @@ use crate::views::common::{
 
 pub use crate::review::RecallHost;
 
-#[allow(clippy::too_many_arguments)]
+/// Unified read-only projection of a [`RecallSession`] consumed by `render_active_recall_body`.
+pub struct RecallViewState<'a> {
+    pub host: RecallHost,
+    pub card: &'a Card,
+    pub challenge: &'a WarmupChallenge,
+    pub mode_pref: WarmupModePreference,
+    pub evaluated: bool,
+    pub selected_choice: Option<usize>,
+    pub input_edit: &'a rune::TextEdit,
+    pub hint_level: u8,
+    pub attempt: Option<&'a WarmupEvalOutcome>,
+    pub voice_audio_path: Option<&'a std::path::PathBuf>,
+    pub voice_status: &'a AsyncStatus<String>,
+    pub is_recording: bool,
+    pub rec_elapsed_ms: u64,
+    pub done_count: usize,
+    pub remaining_count: usize,
+    pub rating_pending: bool,
+    pub title_label: &'static str,
+    pub key_prefix: &'static str,
+    pub rating_prefix: &'static str,
+}
+
+impl<'a> RecallViewState<'a> {
+    pub fn from_session(session: &'a RecallSession, host: RecallHost) -> Option<Self> {
+        let card = session.target_card()?;
+        let challenge = session.challenge.as_ref()?;
+        let (title_label, key_prefix, rating_prefix) = match host {
+            RecallHost::GuidedWarmup => ("热身复习", "guided-warmup", "guided-rate"),
+            RecallHost::StandaloneReview => ("主动回忆复习", "review-recall", "rate"),
+        };
+        Some(Self {
+            host,
+            card,
+            challenge,
+            mode_pref: session.mode_pref,
+            evaluated: session.answer_shown,
+            selected_choice: session.selected_choice,
+            input_edit: &session.input_edit,
+            hint_level: session.hint_level,
+            attempt: session.attempt.as_ref(),
+            voice_audio_path: session.voice_audio_path.as_ref(),
+            voice_status: &session.voice_status,
+            is_recording: session.is_recording,
+            rec_elapsed_ms: session.recording_elapsed_ms,
+            done_count: session.done,
+            remaining_count: session.queue.len(),
+            rating_pending: session.is_current_rating_pending(),
+            title_label,
+            key_prefix,
+            rating_prefix,
+        })
+    }
+
+    pub fn from_app(s: &'a AppState, host: RecallHost) -> Option<Self> {
+        let session = match host {
+            RecallHost::GuidedWarmup => &s.guided.as_ref()?.recall,
+            RecallHost::StandaloneReview => &s.review.recall,
+        };
+        Self::from_session(session, host)
+    }
+}
+
 pub fn render_active_recall_body(s: &AppState, ui: &UiCtx, host: RecallHost) -> El {
     let theme = ui.theme();
-    let (
-        card_opt,
-        challenge_opt,
-        mode_pref,
-        evaluated,
-        selected_choice,
-        input_edit,
-        hint_level,
-        attempt_opt,
-        voice_audio_path,
-        voice_status,
-        is_recording,
-        rec_elapsed_ms,
-        done_count,
-        remaining_count,
-        title_label,
-        key_prefix,
-    ) = match host {
-        RecallHost::GuidedWarmup => {
-            let Some(gs) = s.guided.as_ref() else {
-                return col();
-            };
-            (
-                gs.recall.target_card(),
-                gs.recall.challenge.as_ref(),
-                gs.recall.mode_pref,
-                gs.recall.answer_shown,
-                gs.recall.selected_choice,
-                &gs.recall.input_edit,
-                gs.recall.hint_level,
-                gs.recall.attempt.as_ref(),
-                gs.recall.voice_audio_path.as_ref(),
-                &gs.recall.voice_status,
-                gs.recall.is_recording,
-                gs.recall.recording_elapsed_ms,
-                gs.recall.done,
-                gs.recall.queue.len(),
-                "热身复习",
-                "guided-warmup",
-            )
-        }
-        RecallHost::StandaloneReview => (
-            s.current_review.as_ref(),
-            s.review_recall.challenge.as_ref(),
-            s.review_recall.mode_pref,
-            s.review_answer_shown,
-            s.review_recall.selected_choice,
-            &s.review_recall.input_edit,
-            s.review_recall.hint_level,
-            s.review_recall.attempt.as_ref(),
-            s.review_recall.voice_audio_path.as_ref(),
-            &s.review_recall.voice_status,
-            s.review_is_recording,
-            s.review_recording_elapsed_ms,
-            s.review_session_done,
-            s.review_queue.len(),
-            "主动回忆复习",
-            "review-recall",
-        ),
-    };
-
-    let Some(card) = card_opt else {
+    let Some(vm) = RecallViewState::from_app(s, host) else {
         return col();
     };
-    let Some(challenge) = challenge_opt else {
-        return col();
-    };
+    render_inner(s, ui, theme, &vm)
+}
 
-    render_inner(
-        s,
-        ui,
-        theme,
+fn render_inner(s: &AppState, ui: &UiCtx, theme: &AntTheme, vm: &RecallViewState<'_>) -> El {
+    let RecallViewState {
         host,
         card,
         challenge,
@@ -98,41 +97,18 @@ pub fn render_active_recall_body(s: &AppState, ui: &UiCtx, host: RecallHost) -> 
         selected_choice,
         input_edit,
         hint_level,
-        attempt_opt,
+        attempt: attempt_opt,
         voice_audio_path,
         voice_status,
         is_recording,
         rec_elapsed_ms,
         done_count,
         remaining_count,
+        rating_pending,
         title_label,
         key_prefix,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_inner(
-    s: &AppState,
-    ui: &UiCtx,
-    theme: &AntTheme,
-    host: RecallHost,
-    card: &Card,
-    challenge: &WarmupChallenge,
-    mode_pref: WarmupModePreference,
-    evaluated: bool,
-    selected_choice: Option<usize>,
-    input_edit: &rune::TextEdit,
-    hint_level: u8,
-    attempt_opt: Option<&WarmupEvalOutcome>,
-    voice_audio_path: Option<&std::path::PathBuf>,
-    voice_status: &AsyncStatus<String>,
-    is_recording: bool,
-    rec_elapsed_ms: u64,
-    done_count: usize,
-    remaining_count: usize,
-    title_label: &str,
-    key_prefix: &str,
-) -> El {
+        rating_prefix,
+    } = *vm;
     let total = (done_count + remaining_count).max(1);
     let current_num = (done_count + 1).min(total);
     let pct = (done_count as f32 / total as f32) * 100.0;
@@ -556,7 +532,7 @@ fn render_inner(
                                         .recall
                                         .input_edit
                                 } else {
-                                    &mut st.review_recall.input_edit
+                                    &mut st.review.recall.input_edit
                                 }
                             },
                             move |st: &mut AppState, _| {
@@ -910,17 +886,6 @@ fn render_inner(
                 WarmupDrillKind::Typing | WarmupDrillKind::Voice
             );
 
-        let rating_pending = if is_guided {
-            s.guided
-                .as_ref()
-                .is_some_and(|g| g.recall.is_current_rating_pending())
-        } else {
-            s.current_review
-                .as_ref()
-                .map(|c| s.review_rating_pending.contains(&c.id))
-                .unwrap_or(false)
-        };
-
         let make_rate_btn = |rating: Rating, base_label: &str, key: &str, is_danger: bool| {
             let label = if rating == suggested {
                 format!("{base_label}（推荐）")
@@ -948,7 +913,6 @@ fn render_inner(
             btn.build(ui)
         };
 
-        let rating_prefix = if is_guided { "guided-rate" } else { "rate" };
         let rating_row = row()
             .w_full()
             .justify_between()
