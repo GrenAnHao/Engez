@@ -68,8 +68,12 @@ pub use profile::{
 };
 pub use scheduler::{DEFAULT_DESIRED_RETENTION, MS_PER_DAY, Scheduler, schedule};
 pub use session::{
-    GuidedSession, GuidedStep, SpeakingPromptCheck, build_guided_session,
-    evaluate_speaking_response, select_next_recommended_unit, select_next_recommended_unit_by,
+    GuidedSession, GuidedStep, POST_COMPLETION_RECENT_WINDOW, SpeakingPromptCheck,
+    UNIT_MASTERY_SCORE, build_guided_session, evaluate_speaking_response,
+    select_next_recommended_unit, select_next_recommended_unit_by,
+    select_next_recommended_unit_by_progress,
+    select_next_recommended_unit_by_progress_with_recent_window,
+    select_next_recommended_unit_with_recent_window,
 };
 pub use stats::{
     ActivityHeatmap, ActivityHeatmapDay, DailyGoalProgress, ReviewStatsAggregate,

@@ -8,6 +8,8 @@ mod v13_compact_mistakes;
 mod v14_ui_polish_and_example_lookup;
 #[path = "v15_wordbook_quiz_antigaming.rs"]
 mod v15_wordbook_quiz_antigaming;
+#[path = "v16_unit_rotation.rs"]
+mod v16_unit_rotation;
 #[path = "v2_practice_modes.rs"]
 mod v2_practice_modes;
 #[path = "v3_phonetics.rs"]
