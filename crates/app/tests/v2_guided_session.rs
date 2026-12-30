@@ -889,21 +889,19 @@ fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
     // 4. Standalone review queue Rating::Again requeues card to tail without bumping done count.
     let r1 = state.cards.iter().find(|c| c.id == c1_id).unwrap().clone();
     let r2 = state.cards.iter().find(|c| c.id == c2_id).unwrap().clone();
-    state.review_queue = vec![r1, r2];
-    state.current_review = state.review_queue.first().cloned();
-    state.review_session_done = 0;
+    state.set_standalone_review_queue(vec![r1, r2]);
     state.rate_current_card(Rating::Again);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while state.review_queue.first().map(|c| c.id) != Some(c2_id)
+    while state.review.recall.queue.first().map(|c| c.id) != Some(c2_id)
         && std::time::Instant::now() < deadline
     {
         state.drain_events();
         std::thread::sleep(Duration::from_millis(15));
     }
-    assert_eq!(state.review_session_done, 0);
-    assert_eq!(state.review_queue.len(), 2);
-    assert_eq!(state.review_queue[0].id, c2_id);
-    assert_eq!(state.review_queue[1].id, c1_id);
+    assert_eq!(state.review.recall.done, 0);
+    assert_eq!(state.review.recall.queue.len(), 2);
+    assert_eq!(state.review.recall.queue[0].id, c2_id);
+    assert_eq!(state.review.recall.queue[1].id, c1_id);
 }
 
 #[test]
@@ -962,10 +960,11 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
     // 1. Standalone Review Queue uses unified ActiveRecall engine (Choice -> Typing -> Voice).
     state.start_review_queue();
     assert_eq!(state.route, NavRoute::ReviewQueue);
-    assert!(state.review_recall.challenge.is_some());
+    assert!(state.review.recall.challenge.is_some());
     assert!(
         state
-            .review_recall
+            .review
+            .recall
             .challenge
             .as_ref()
             .unwrap()
@@ -990,29 +989,29 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
         mods: rune::Mods::CTRL,
     };
     assert!(!state.handle_global_key(&cmd_ev, &mut tx));
-    assert!(!state.review_answer_shown);
+    assert!(!state.review.recall.answer_shown);
 
     let pick_ev = rune::KeyEvent {
         key: rune::Key::Text("1".to_owned()),
         mods: rune::Mods::NONE,
     };
     assert!(state.handle_global_key(&pick_ev, &mut tx));
-    assert!(state.review_answer_shown);
+    assert!(state.review.recall.answer_shown);
     let _ = build_shell(&state, &ui);
 
     // Typing mode + progressive hint + submit.
     state.review_set_mode(WarmupModePreference::Typing);
-    assert!(!state.review_answer_shown);
+    assert!(!state.review.recall.answer_shown);
     let hint_ev = rune::KeyEvent {
         key: rune::Key::Text("h".to_owned()),
         mods: rune::Mods::NONE,
     };
     assert!(state.handle_global_key(&hint_ev, &mut tx));
-    assert_eq!(state.review_recall.hint_level, 1);
-    state.review_recall.input_edit = rune::TextEdit::new("algorithm");
+    assert_eq!(state.review.recall.hint_level, 1);
+    state.review.recall.input_edit = rune::TextEdit::new("algorithm");
     state.review_submit_typing();
     assert!(matches!(
-        state.review_recall.attempt,
+        state.review.recall.attempt,
         Some(WarmupEvalOutcome::Correct { .. })
     ));
 
@@ -1029,12 +1028,12 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
     let stopped = state.review_voice_stop_recording().unwrap();
     assert_eq!(stopped, rec);
     assert!(matches!(
-        state.review_recall.attempt,
+        state.review.recall.attempt,
         Some(WarmupEvalOutcome::VoiceSelfCheck)
     ));
     state.apply_review_voice_transcript(card_id, rec, "algorithm".to_owned());
     assert!(matches!(
-        state.review_recall.attempt,
+        state.review.recall.attempt,
         Some(WarmupEvalOutcome::Correct { .. })
     ));
     let _ = build_shell(&state, &ui);

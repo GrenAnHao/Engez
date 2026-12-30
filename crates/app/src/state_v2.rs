@@ -2307,7 +2307,19 @@ impl AppState {
             gs.recall.is_recording = false;
             gs.recall.recording_elapsed_ms = 0;
         }
-        let path = stop_res?;
+        let path = match stop_res {
+            Ok(path) => path,
+            Err(e) => {
+                if let Some(p) = self
+                    .guided
+                    .as_mut()
+                    .and_then(|gs| gs.recall.voice_audio_path.take())
+                {
+                    self.detach_and_reclaim_abandoned_recording(p);
+                }
+                return Err(e);
+            }
+        };
         self.finish_guided_warmup_recording(path.clone(), false);
         Ok(path)
     }

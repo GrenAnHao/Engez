@@ -65,52 +65,31 @@ impl AppState {
     }
 
     fn handle_recall_shortcut(&mut self, host: RecallHost, key: &Key) -> bool {
-        let Some((drill_kind, evaluated, is_incorrect, suggested, can_rate)) = (match host {
-            RecallHost::GuidedWarmup => self.guided.as_ref().and_then(|gs| {
-                let ch = gs.recall.challenge.as_ref()?;
-                let suggested = gs
-                    .recall
-                    .attempt
-                    .as_ref()
-                    .map(|a| a.suggested_rating(gs.recall.hint_level > 0))
-                    .unwrap_or(Rating::Good);
-                let is_incorrect = matches!(
-                    gs.recall.attempt,
-                    Some(english_core::WarmupEvalOutcome::Incorrect { .. })
-                );
-                Some((
-                    Some(ch.drill_kind),
-                    gs.recall.answer_shown,
-                    is_incorrect,
-                    suggested,
-                    gs.recall.can_rate_current(),
-                ))
-            }),
-            RecallHost::StandaloneReview => self.current_review.as_ref().map(|card| {
-                let drill_kind = self.review_recall.challenge.as_ref().map(|c| c.drill_kind);
-                let suggested = self
-                    .review_recall
-                    .attempt
-                    .as_ref()
-                    .map(|a| a.suggested_rating(self.review_recall.hint_level > 0))
-                    .unwrap_or(Rating::Good);
-                let is_incorrect = matches!(
-                    self.review_recall.attempt,
-                    Some(english_core::WarmupEvalOutcome::Incorrect { .. })
-                );
-                let can_rate = !(self.standalone_last_rated_card == Some(card.id)
-                    && self.review_rating_pending.contains(&card.id));
-                (
-                    drill_kind,
-                    self.review_answer_shown,
-                    is_incorrect,
-                    suggested,
-                    can_rate,
-                )
-            }),
-        }) else {
+        let session = match host {
+            RecallHost::GuidedWarmup => match self.guided.as_ref() {
+                Some(gs) => &gs.recall,
+                None => return false,
+            },
+            RecallHost::StandaloneReview => &self.review.recall,
+        };
+        if session.target_card().is_none() {
+            return false;
+        }
+        let Some(ch) = session.challenge.as_ref() else {
             return false;
         };
+        let drill_kind = Some(ch.drill_kind);
+        let evaluated = session.answer_shown;
+        let is_incorrect = matches!(
+            session.attempt,
+            Some(english_core::WarmupEvalOutcome::Incorrect { .. })
+        );
+        let suggested = session
+            .attempt
+            .as_ref()
+            .map(|a| a.suggested_rating(session.hint_level > 0))
+            .unwrap_or(Rating::Good);
+        let can_rate = session.can_rate_current();
 
         match key {
             Key::Text(t) if t == " " => {

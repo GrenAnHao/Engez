@@ -349,11 +349,11 @@ fn wordbook_graded_reader_listening_and_library_flows() {
 
     state.launch_mistake_review_queue();
     common::wait_until(&mut state, "mistake review queue ready", |st| {
-        st.route == NavRoute::ReviewQueue && !st.review_queue.is_empty()
+        st.route == NavRoute::ReviewQueue && !st.review.recall.queue.is_empty()
     });
     assert_eq!(state.route, NavRoute::ReviewQueue);
-    assert_eq!(state.review_queue.len(), 1);
-    assert_eq!(state.review_queue[0].back, "have a discussion");
+    assert_eq!(state.review.recall.queue.len(), 1);
+    assert_eq!(state.review.recall.queue[0].back, "have a discussion");
 }
 
 #[test]
@@ -567,8 +567,7 @@ fn graded_listening_choice_shuffle_cloze_dual_match_tts_fallback_and_auto_meanin
         last_review: None,
         created_at: 100,
     };
-    state.review_queue = vec![listen_card.clone()];
-    state.current_review = Some(listen_card);
+    state.set_standalone_review_queue(vec![listen_card]);
     state.play_review_listening_card().unwrap();
     common::wait_until(
         &mut state,

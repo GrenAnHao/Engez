@@ -187,8 +187,6 @@ impl AppState {
         for opt in [
             self.speaking_last_audio_path.as_ref(),
             self.pending_speaking_retry.as_ref().map(|r| &r.audio_path),
-            self.review_last_recording_path.as_ref(),
-            self.review_recall.voice_audio_path.as_ref(),
             self.roleplay.last_audio_path.as_ref(),
             self.shadowing.last_user_audio_path.as_ref(),
             self.guided
@@ -199,6 +197,9 @@ impl AppState {
         .flatten()
         {
             set.insert(opt.clone());
+        }
+        for p in self.review.recall.collect_all_recording_paths() {
+            set.insert(p);
         }
         if let Some(gs) = self.guided.as_ref() {
             for p in gs.recall.collect_all_recording_paths() {
@@ -230,12 +231,7 @@ impl AppState {
         if self.pending_speaking_retry.as_ref().map(|r| &r.audio_path) == Some(&path) {
             self.pending_speaking_retry = None;
         }
-        if self.review_last_recording_path.as_ref() == Some(&path) {
-            self.review_last_recording_path = None;
-        }
-        if self.review_recall.voice_audio_path.as_ref() == Some(&path) {
-            self.review_recall.voice_audio_path = None;
-        }
+        self.review.recall.detach_recording_path(&path);
         if self.roleplay.last_audio_path.as_ref() == Some(&path) {
             self.roleplay.last_audio_path = None;
         }
@@ -508,23 +504,7 @@ impl AppState {
         if !item_set.is_empty() || !card_set.is_empty() {
             self.cards
                 .retain(|c| !item_set.contains(&c.item_id) && !card_set.contains(&c.id));
-            self.review_queue
-                .retain(|c| !item_set.contains(&c.item_id) && !card_set.contains(&c.id));
-            if self
-                .current_review
-                .as_ref()
-                .is_some_and(|c| item_set.contains(&c.item_id) || card_set.contains(&c.id))
-            {
-                if let Some(next) = self.review_queue.first().cloned() {
-                    self.current_review = Some(next);
-                    self.review_answer_shown = false;
-                    self.refresh_review_challenge();
-                } else {
-                    self.current_review = None;
-                    self.review_recall.challenge = None;
-                    self.review_answer_shown = false;
-                }
-            }
+            self.prune_review_queue_to_existing_cards();
             self.prune_guided_recall_to_existing_cards();
         }
 
@@ -576,8 +556,10 @@ impl AppState {
                 }
             }
             ErrorScope::Review => {
-                if self.asr_review.is_current(seq) && self.review_recall.voice_status.is_loading() {
-                    self.review_recall.voice_status = AsyncStatus::Idle;
+                if self.review.recall.voice_slot.is_current(seq)
+                    && self.review.recall.voice_status.is_loading()
+                {
+                    self.review.recall.voice_status = AsyncStatus::Idle;
                 }
             }
             ErrorScope::Roleplay

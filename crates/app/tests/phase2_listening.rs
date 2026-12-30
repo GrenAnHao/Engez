@@ -128,9 +128,9 @@ fn phase2_listening_import_dictation_and_review_card_playback() {
 
     // 3. Open Review Queue and trigger listening card playback.
     state.start_review_queue();
-    assert_eq!(state.review_queue.len(), 2);
+    assert_eq!(state.review.recall.queue.len(), 2);
     assert_eq!(
-        state.current_review.as_ref().unwrap().card_type,
+        state.review.recall.current.as_ref().unwrap().card_type,
         CardType::Listening
     );
     state.play_review_listening_card().unwrap();

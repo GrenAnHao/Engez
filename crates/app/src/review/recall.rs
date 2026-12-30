@@ -12,8 +12,8 @@ use english_core::{
 use rune::TextEdit;
 use uuid::Uuid;
 
+use super::enrich_warmup_challenge_lexicon;
 use crate::events::{AsyncStatus, ErrorScope};
-use crate::review_engine::enrich_warmup_challenge_lexicon;
 use crate::state::TranscribeSlot;
 use crate::state_mistakes::new_mistake;
 
@@ -1159,6 +1159,31 @@ impl RecallSession {
                 effects
             }
         }
+    }
+
+    /// Compatibility settlement path for legacy `AppEvent::CardRated` events (including synthetic
+    /// test events injected without a preceding `request_rate` call).
+    pub fn apply_legacy_card_rated(
+        &mut self,
+        card_id: Uuid,
+        next_due_ms: i64,
+        requeue_card: Option<Card>,
+        from_review_queue: bool,
+        ctx: &RecallContext<'_>,
+    ) -> Vec<RecallEffect> {
+        if from_review_queue && self.pending_ratings.contains_key(&card_id) {
+            return self.apply_rating_settled(card_id, self.session_epoch, 0, Ok(next_due_ms), ctx);
+        }
+        let mut effects = Vec::new();
+        if let Some(removed) = self.pending_ratings.remove(&card_id) {
+            effects.extend(self.reclaim_effects(Self::pending_recording_paths(removed)));
+        }
+        if from_review_queue && self.queue.iter().any(|c| c.id == card_id) {
+            let (adv_effects, _, _) = self.apply_queue_advance(card_id, requeue_card, ctx, false);
+            effects.extend(adv_effects);
+        }
+        effects.push(RecallEffect::RefreshCardsAndStats);
+        effects
     }
 
     fn apply_queue_advance(

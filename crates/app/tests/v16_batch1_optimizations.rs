@@ -91,8 +91,8 @@ fn mistakes_refreshed_merges_only_mistake_fields_and_drops_stale_seq() {
     state.items = vec![marker_item.clone()];
     state.cards = vec![marker_card.clone()];
     state.card_counts_by_item = HashMap::from([(item_id, 7usize)]);
-    state.review_queue = vec![marker_card.clone()];
-    state.current_review = Some(marker_card.clone());
+    state.review.recall.queue = vec![marker_card.clone()];
+    state.review.recall.current = Some(marker_card.clone());
     state.plan.due_cards = vec![plan_card.clone()];
     state.plan.new_cards = vec![marker_card.clone()];
     state.stats.reviews_today = 42;
@@ -104,8 +104,8 @@ fn mistakes_refreshed_merges_only_mistake_fields_and_drops_stale_seq() {
     let saved_cards = state.cards.clone();
     let saved_counts = state.card_counts_by_item.clone();
     let saved_plan = state.plan.clone();
-    let saved_queue = state.review_queue.clone();
-    let saved_current = state.current_review.clone();
+    let saved_queue = state.review.recall.queue.clone();
+    let saved_current = state.review.recall.current.clone();
 
     let m1 = sample_mistake("he go", Some("grammar"), false);
     let m2 = sample_mistake("he don't", None, false);
@@ -134,10 +134,10 @@ fn mistakes_refreshed_merges_only_mistake_fields_and_drops_stale_seq() {
     assert_eq!(state.card_counts_by_item, saved_counts);
     assert_eq!(state.plan, saved_plan, "daily plan must not be overwritten");
     assert_eq!(
-        state.review_queue, saved_queue,
+        state.review.recall.queue, saved_queue,
         "review queue must not be touched"
     );
-    assert_eq!(state.current_review, saved_current);
+    assert_eq!(state.review.recall.current, saved_current);
     assert_eq!(state.stats.reviews_today, 42);
     assert_eq!(state.stats.streak_days, 9);
     assert_eq!(state.stats.reviews_this_week, 55);

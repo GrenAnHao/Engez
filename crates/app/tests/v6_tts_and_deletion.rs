@@ -613,14 +613,13 @@ fn delete_material_item_card_and_audio_reclamation_follow_safety_rules() {
 
     // ── Item cascade deletion prunes queue, selection, and DB reviews ──
     state.selected_vocab_item_id = Some(item_del_id);
-    state.review_queue = vec![mk_card(
+    state.set_standalone_review_queue(vec![mk_card(
         card_del1,
         item_del_id,
         CardType::Word,
         "d1".into(),
         "d1b",
-    )];
-    state.current_review = state.review_queue.first().cloned();
+    )]);
     state.request_delete_vocab_item(item_del_id);
     common::wait_until(
         &mut state,
@@ -646,13 +645,17 @@ fn delete_material_item_card_and_audio_reclamation_follow_safety_rules() {
     assert_eq!(state.selected_vocab_item_id, None);
     assert!(
         state
-            .review_queue
+            .review
+            .recall
+            .queue
             .iter()
             .all(|c| c.id != card_del1 && c.id != card_del2)
     );
     assert!(
         state
-            .current_review
+            .review
+            .recall
+            .current
             .as_ref()
             .map(|c| c.id != card_del1 && c.id != card_del2)
             .unwrap_or(true)
@@ -759,9 +762,9 @@ fn transcribe_slot_sequence_guards_ignore_stale_events_and_preserve_scopes() {
     let mut state = new_test_state(dir.path());
 
     // Review slot: two begin() calls -> first seq superseded.
-    let (seq1, _) = state.asr_review.begin();
-    let (seq2, _) = state.asr_review.begin();
-    state.review_recall.voice_status = AsyncStatus::Loading("识别中".to_owned());
+    let (seq1, _) = state.review.recall.voice_slot.begin();
+    let (seq2, _) = state.review.recall.voice_slot.begin();
+    state.review.recall.voice_status = AsyncStatus::Loading("识别中".to_owned());
 
     let _ = state.event_tx.send(AppEvent::AsrCancelled {
         scope: ErrorScope::Review,
@@ -769,7 +772,7 @@ fn transcribe_slot_sequence_guards_ignore_stale_events_and_preserve_scopes() {
     });
     state.drain_events();
     assert!(
-        state.review_recall.voice_status.is_loading(),
+        state.review.recall.voice_status.is_loading(),
         "stale seq cancellation must not clear newer loading status"
     );
 
@@ -779,7 +782,7 @@ fn transcribe_slot_sequence_guards_ignore_stale_events_and_preserve_scopes() {
     });
     state.drain_events();
     assert!(matches!(
-        state.review_recall.voice_status,
+        state.review.recall.voice_status,
         AsyncStatus::Idle
     ));
 

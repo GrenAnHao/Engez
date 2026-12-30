@@ -253,7 +253,7 @@ fn phase3_speaking_recording_transcribe_correct_mistakes_and_resolve() {
     // 6. Render smoke check across Speaking, ReviewQueue (speaking card), Stats, and Mistakes tab.
     state.start_review_queue();
     assert_eq!(
-        state.current_review.as_ref().unwrap().card_type,
+        state.review.recall.current.as_ref().unwrap().card_type,
         CardType::Speaking
     );
     let theme = state.theme();
