@@ -670,3 +670,108 @@ fn uncovered_or_blank_examples_never_render_empty_chinese_lines() {
         "blank example_zh must not render empty text node"
     );
 }
+
+#[test]
+fn app_cross_wordbook_consecutive_switches_and_subsequent_error_rollback_stay_consistent() {
+    let dir = tempdir().unwrap();
+    let mut state = new_state_with_preset_config(dir.path());
+    common::refresh_and_wait(&mut state);
+
+    // Rapidly enqueue switches across TWO distinct exam wordbooks back-to-back.
+    state.set_exam_wordbook_scope("cet4-core".to_owned(), ExamWordbookScope::Full);
+    state.set_exam_wordbook_scope("cet6-core".to_owned(), ExamWordbookScope::Full);
+
+    common::wait_until(&mut state, "both exam wordbooks switched to full", |s| {
+        !s.wordbook_scope_applying
+    });
+
+    assert_eq!(
+        state.effective_exam_wordbook_scope("cet4-core"),
+        ExamWordbookScope::Full
+    );
+    assert_eq!(
+        state.effective_exam_wordbook_scope("cet6-core"),
+        ExamWordbookScope::Full
+    );
+    assert_eq!(
+        query_wb_link_count(&state.paths.db_path, "cet4-core"),
+        EXAM_WORDBOOK_CET4_FULL_COUNT
+    );
+    assert_eq!(
+        query_wb_link_count(&state.paths.db_path, "cet6-core"),
+        EXAM_WORDBOOK_CET6_FULL_COUNT
+    );
+    let cfg: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&state.paths.config_path).unwrap()).unwrap();
+    assert_eq!(
+        cfg["study"]["exam_wordbook_scope"]["cet4-core"].as_str(),
+        Some("full")
+    );
+    assert_eq!(
+        cfg["study"]["exam_wordbook_scope"]["cet6-core"].as_str(),
+        Some("full")
+    );
+
+    // Now corrupt config.toml and try switching cet6-core back to Core:
+    // rollback MUST keep BOTH cet4-core and cet6-core at Full (never drift back to stale Core).
+    let corrupt_bytes = b"[study\nbroken = ";
+    std::fs::write(&state.paths.config_path, corrupt_bytes).unwrap();
+    state.set_exam_wordbook_scope("cet6-core".to_owned(), ExamWordbookScope::Core);
+    common::wait_until(&mut state, "cet6 failed switch rolled back", |s| {
+        !s.wordbook_scope_applying
+    });
+
+    assert_eq!(
+        std::fs::read(&state.paths.config_path).unwrap(),
+        corrupt_bytes
+    );
+    assert_eq!(
+        state.effective_exam_wordbook_scope("cet4-core"),
+        ExamWordbookScope::Full
+    );
+    assert_eq!(
+        state.effective_exam_wordbook_scope("cet6-core"),
+        ExamWordbookScope::Full
+    );
+    assert_eq!(
+        query_wb_link_count(&state.paths.db_path, "cet4-core"),
+        EXAM_WORDBOOK_CET4_FULL_COUNT
+    );
+    assert_eq!(
+        query_wb_link_count(&state.paths.db_path, "cet6-core"),
+        EXAM_WORDBOOK_CET6_FULL_COUNT
+    );
+}
+
+#[test]
+fn app_selecting_exam_wordbook_mid_scope_switch_refreshes_new_total() {
+    let dir = tempdir().unwrap();
+    let mut state = new_state_with_preset_config(dir.path());
+    common::refresh_and_wait(&mut state);
+
+    // Start on a non-exam wordbook so `cet4-core` is NOT active when scope switch starts.
+    state.select_wordbook("a2-daily".to_owned());
+    common::wait_until(&mut state, "a2-daily active", |s| {
+        s.profile.active_wordbook_id.as_deref() == Some("a2-daily")
+    });
+
+    // Dispatch scope switch for `cet4-core`, then immediately select `cet4-core` mid-flight.
+    state.set_exam_wordbook_scope("cet4-core".to_owned(), ExamWordbookScope::Full);
+    state.select_wordbook("cet4-core".to_owned());
+
+    common::wait_until(
+        &mut state,
+        "mid-flight selected cet4-core shows full total",
+        |s| {
+            !s.wordbook_scope_applying
+                && s.profile.active_wordbook_id.as_deref() == Some("cet4-core")
+                && s.active_wordbook_progress
+                    .as_ref()
+                    .is_some_and(|p| p.total == EXAM_WORDBOOK_CET4_FULL_COUNT)
+        },
+    );
+    assert_eq!(
+        state.active_wordbook_progress.as_ref().unwrap().total,
+        EXAM_WORDBOOK_CET4_FULL_COUNT
+    );
+}

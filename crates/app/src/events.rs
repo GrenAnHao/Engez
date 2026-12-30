@@ -9,9 +9,9 @@ use english_ai::{
 use english_audio::{AudioAnalysis, ContourComparison};
 use english_core::{
     Card, CurriculumUnit, DailyPlan, DialogueSession, DialogueTurn, DictationDiff,
-    ExamWordbookScope, Item, LearnerProfile, LexiconEntry, Material, Mistake, PhonemeConfusionStat,
-    PhonemeProgress, PhoneticsDiagnosticRecord, Review, Segment, ShadowingAttempt, SpeakingSession,
-    StudyStats, UnitProgress, UserWordState, Wordbook,
+    ExamWordbookScope, ExamWordbookScopes, Item, LearnerProfile, LexiconEntry, Material, Mistake,
+    PhonemeConfusionStat, PhonemeProgress, PhoneticsDiagnosticRecord, Review, Segment,
+    ShadowingAttempt, SpeakingSession, StudyStats, UnitProgress, UserWordState, Wordbook,
 };
 use english_storage::{ImportBackupReport, Storage, WordbookProgress};
 use uuid::Uuid;
@@ -132,6 +132,7 @@ pub enum MistakeFailureKind {
 #[derive(Debug, Clone)]
 pub struct ExamWordbookScopeAppliedPayload {
     pub scope: ExamWordbookScope,
+    pub applied_scopes: ExamWordbookScopes,
     pub wordbooks: Vec<Wordbook>,
     pub active_batch: Option<(WordbookProgress, Vec<LexiconEntry>)>,
 }
