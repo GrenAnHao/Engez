@@ -1379,10 +1379,18 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                                     .title("导出个人学习数据备份 (JSON)")
                                                     .file_name("english-studio-user-data.json")
                                                     .filter(FileFilter::new("JSON", ["json"]));
-                                                if let Some(path) = host.save_file(&opts) {
-                                                    st.export_user_data_to_path(path);
-                                                }
-                                                let _ = tx;
+                                                host.request_save_file(
+                                                    HostState::Any(st),
+                                                    &opts,
+                                                    tx,
+                                                    Box::new(|state, picked, _| {
+                                                        if let Some(st) = state.cast::<AppState>()
+                                                            && let Some(path) = picked
+                                                        {
+                                                            st.export_user_data_to_path(path);
+                                                        }
+                                                    }),
+                                                );
                                             })
                                             .build(ui),
                                     )
@@ -1397,10 +1405,18 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                                     .title("导出完整备份（JSON + 个人音频 ZIP）")
                                                     .file_name("english-studio-full-backup.zip")
                                                     .filter(FileFilter::new("ZIP", ["zip"]));
-                                                if let Some(path) = host.save_file(&opts) {
-                                                    st.export_user_data_zip_to_path(path);
-                                                }
-                                                let _ = tx;
+                                                host.request_save_file(
+                                                    HostState::Any(st),
+                                                    &opts,
+                                                    tx,
+                                                    Box::new(|state, picked, _| {
+                                                        if let Some(st) = state.cast::<AppState>()
+                                                            && let Some(path) = picked
+                                                        {
+                                                            st.export_user_data_zip_to_path(path);
+                                                        }
+                                                    }),
+                                                );
                                             })
                                             .build(ui),
                                     ),

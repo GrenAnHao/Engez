@@ -990,3 +990,98 @@ fn zip_restore_prunes_missing_review_session_cards() {
         "guided warmup target card must advance past pruned ghost card"
     );
 }
+
+#[test]
+fn settings_export_buttons_use_async_request_save_file() {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+
+    struct AsyncOnlySaveHost {
+        queue: RefCell<VecDeque<PathBuf>>,
+        requested_titles: RefCell<Vec<String>>,
+    }
+
+    impl FileDialogProvider for AsyncOnlySaveHost {
+        fn pick_files(&self, _options: &FileDialogOptions) -> Vec<PathBuf> {
+            Vec::new()
+        }
+
+        fn pick_folder(&self, _options: &FileDialogOptions) -> Option<PathBuf> {
+            None
+        }
+
+        // Mirror RuneNativeHost: synchronous `save_file` always returns None.
+        fn save_file(&self, _options: &FileDialogOptions) -> Option<PathBuf> {
+            None
+        }
+
+        fn request_save_file(
+            &self,
+            state: HostState<'_>,
+            options: &FileDialogOptions,
+            tx: &mut rune::Tx,
+            on_result: Box<dyn FnOnce(HostState<'_>, Option<PathBuf>, &mut rune::Tx)>,
+        ) {
+            self.requested_titles
+                .borrow_mut()
+                .push(options.title.clone().unwrap_or_default());
+            let picked = self.queue.borrow_mut().pop_front();
+            on_result(state, picked, tx);
+        }
+    }
+
+    impl ClipboardProvider for AsyncOnlySaveHost {
+        fn read_clipboard_text(&self) -> Option<String> {
+            None
+        }
+
+        fn write_clipboard_text(&self, _text: &str) -> bool {
+            false
+        }
+    }
+
+    impl WindowControlProvider for AsyncOnlySaveHost {
+        fn window_action(&self, _action: WindowAction) {}
+    }
+
+    let dir = tempdir().unwrap();
+    let json_out = dir.path().join("settings-export.json");
+    let zip_out = dir.path().join("settings-export.zip");
+    let host_impl = Rc::new(AsyncOnlySaveHost {
+        queue: RefCell::new(VecDeque::from([json_out.clone(), zip_out.clone()])),
+        requested_titles: RefCell::new(Vec::new()),
+    });
+    let host: Rc<dyn DesktopHost> = host_impl.clone();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
+    state.practice.speaking_seed_attempted = true;
+    common::refresh_and_wait(&mut state);
+    state.route = NavRoute::GrowthSettings;
+    state.growth_tab = GrowthTab::Settings;
+
+    let mut rt = rune::Runtime::new(
+        state,
+        english_app::views::root_view,
+        (1440.0, 2600.0),
+        rune::Env::default(),
+    );
+    rt.window_focus(true);
+    rt.frame(0.0);
+    rt.frame(0.2);
+
+    rt.click("set-export-btn");
+    rt.frame(0.3);
+    common::wait_until(&mut rt.state, "JSON export via request_save_file", |s| {
+        matches!(s.backup.export_status, AsyncStatus::Ready(_)) && json_out.is_file()
+    });
+
+    rt.frame(0.4);
+    rt.click("set-export-zip-btn");
+    rt.frame(0.5);
+    common::wait_until(&mut rt.state, "ZIP export via request_save_file", |s| {
+        matches!(s.backup.export_status, AsyncStatus::Ready(_)) && zip_out.is_file()
+    });
+
+    assert_eq!(host_impl.requested_titles.borrow().len(), 2);
+}
