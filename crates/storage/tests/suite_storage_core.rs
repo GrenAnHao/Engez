@@ -1,3 +1,5 @@
+#[path = "exam_wordbook_scope_and_gloss.rs"]
+mod exam_wordbook_scope_and_gloss;
 #[path = "storage_curriculum_expansion.rs"]
 mod storage_curriculum_expansion;
 #[path = "storage_integration.rs"]

@@ -45,7 +45,9 @@ pub use ecdict::{
 };
 pub use error::{Result, StorageError};
 pub use schema::SCHEMA_VERSION;
-pub use v2::{ImportBackupReport, SeedReport, WordbookProgress, WordbookWord};
+pub use v2::{
+    ExamWordbookScopeReconcileItem, ImportBackupReport, SeedReport, WordbookProgress, WordbookWord,
+};
 
 /// Default maximum accepted JSON backup size (512 MiB). Bounds memory use while comfortably
 /// fitting large personal study histories; oversized files are rejected before JSON parsing.

@@ -455,12 +455,19 @@ fn render_result(s: &AppState, ui: &UiCtx, res: &QuickDictResult) -> El {
                                 .color(theme.color_text)
                                 .wrap(),
                         )
-                        .children(entry.example_zh.as_deref().map(|ez| {
-                            text(ez)
-                                .font(theme.font_sm())
-                                .color(theme.color_text_secondary)
-                                .wrap()
-                        }))
+                        .children(
+                            entry
+                                .example_zh
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|z| !z.is_empty())
+                                .map(|ez| {
+                                    text(ez)
+                                        .font(theme.font_sm())
+                                        .color(theme.color_text_secondary)
+                                        .wrap()
+                                }),
+                        )
                         .child(
                             row()
                                 .gap(6.0)

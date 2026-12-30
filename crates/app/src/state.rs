@@ -16,10 +16,11 @@ use english_audio::{
 };
 use english_core::{
     Card, CardType, CefrLevel, CurriculumUnit, DailyPlan, DailyPlanInput, DialogueSession,
-    DictationDiff, Item, ItemKind, LearnerProfile, LexiconEntry, ListeningCardFront, Material,
-    MaterialSourceType, Mistake, MistakeSource, PlacementQuestion, Review, RoleplayScenario,
-    Segment, SpeakingSession, StudyStats, UnitProgress, UserWordState, WordFamiliarity, Wordbook,
-    build_daily_plan, compare_dictation, compute_study_stats_with_boundary, infer_card_type,
+    DictationDiff, ExamWordbookScopes, Item, ItemKind, LearnerProfile, LexiconEntry,
+    ListeningCardFront, Material, MaterialSourceType, Mistake, MistakeSource, PlacementQuestion,
+    Review, RoleplayScenario, Segment, SpeakingSession, StudyStats, UnitProgress, UserWordState,
+    WordFamiliarity, Wordbook, build_daily_plan, compare_dictation,
+    compute_study_stats_with_boundary, exam_wordbook_scopes_from_raw_strings, infer_card_type,
     parse_subtitles, schedule,
 };
 use english_storage::{ImportBackupReport, Storage, WordbookProgress, seeds};
@@ -288,6 +289,12 @@ pub struct AppState {
     pub builtin_lexicon: Vec<LexiconEntry>,
     pub roleplay_scenarios: Vec<RoleplayScenario>,
     pub wordbooks: Vec<Wordbook>,
+    pub exam_wordbook_scopes: ExamWordbookScopes,
+    pub(crate) applied_exam_wordbook_scopes: ExamWordbookScopes,
+    pub wordbook_scope_applying: bool,
+    pub(crate) wordbook_scope_latest_seq: u64,
+    pub(crate) wordbook_scope_applied_seq: u64,
+    pub(crate) wordbook_scope_serial_lock: Arc<tokio::sync::Mutex<()>>,
     pub active_wordbook_progress: Option<WordbookProgress>,
     pub active_wordbook_batch: Vec<LexiconEntry>,
     pub curriculum_units: Vec<CurriculumUnit>,
@@ -573,6 +580,12 @@ impl AppState {
         let roleplay_scenarios = seeds::load_builtin_scenarios().unwrap_or_default();
         let default_profile = LearnerProfile::default();
         let selected_input_device_id = crate::paths::load_input_device_id(&paths.config_path);
+        let initial_exam_scopes =
+            exam_wordbook_scopes_from_raw_strings(&english_ai::read_config_string_subtable(
+                &paths.config_path,
+                "study",
+                "exam_wordbook_scope",
+            ));
         let mut hybrid_audio = HybridAudioPlayer::new();
         hybrid_audio
             .audio_mut()
@@ -658,6 +671,12 @@ impl AppState {
             builtin_lexicon,
             roleplay_scenarios,
             wordbooks: Vec::new(),
+            exam_wordbook_scopes: initial_exam_scopes.clone(),
+            applied_exam_wordbook_scopes: initial_exam_scopes,
+            wordbook_scope_applying: false,
+            wordbook_scope_latest_seq: 0,
+            wordbook_scope_applied_seq: 0,
+            wordbook_scope_serial_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_wordbook_progress: None,
             active_wordbook_batch: Vec::new(),
             curriculum_units: Vec::new(),
@@ -2556,6 +2575,13 @@ impl AppState {
             AppEvent::StartupActionNotice { ok, message } => {
                 self.startup_recovery_notice = Some((ok, message));
             }
+            AppEvent::ExamWordbookScopeApplied {
+                req_seq,
+                slug,
+                result,
+            } => {
+                self.apply_exam_wordbook_scope_applied(req_seq, slug, result);
+            }
             AppEvent::Error {
                 scope,
                 message,
@@ -2669,13 +2695,15 @@ impl AppState {
         }
 
         let day_boundary = self.current_day_boundary();
+        let initial_exam_scopes = self.exam_wordbook_scopes.clone();
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<AppSnapshot, String> {
                 let mut st = storage.lock().map_err(|e| e.to_string())?;
                 let now_ms = now_utc_ms();
 
                 if !seeded_once.swap(true, Ordering::SeqCst) {
-                    st.seed_builtin_assets(now_ms).map_err(|e| e.to_string())?;
+                    st.seed_builtin_assets_with_exam_scopes(now_ms, &initial_exam_scopes)
+                        .map_err(|e| e.to_string())?;
                 }
 
                 let mut profile = st.get_learner_profile().map_err(|e| e.to_string())?;

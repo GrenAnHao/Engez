@@ -5,6 +5,7 @@ pub mod daily_plan;
 pub mod day_boundary;
 pub mod dictation;
 pub mod error;
+pub mod exam_wordbook;
 pub mod lexicon;
 pub mod model;
 pub mod phonetics;
@@ -28,6 +29,12 @@ pub use daily_plan::{
 pub use day_boundary::DayBoundary;
 pub use dictation::{DictationDiff, compare_dictation, normalize_tokens};
 pub use error::CoreError;
+pub use exam_wordbook::{
+    EXAM_WORDBOOK_CET4_FULL_COUNT, EXAM_WORDBOOK_CET6_FULL_COUNT, EXAM_WORDBOOK_CORE_CAP,
+    EXAM_WORDBOOK_KY_FULL_COUNT, EXAM_WORDBOOK_SLUGS, ExamWordbookScope, ExamWordbookScopes,
+    effective_exam_wordbook_scope, exam_full_word_count, exam_tag_for_wordbook_slug,
+    exam_wordbook_scopes_from_raw_strings, is_exam_wordbook_slug,
+};
 pub use lexicon::{
     LexiconEntry, TextToken, UserWordState, WordFamiliarity, common_exchange_items, entry_has_tag,
     entry_tag_labels, estimate_vocab_from_counts, estimate_vocab_size, lemmatize_candidates,

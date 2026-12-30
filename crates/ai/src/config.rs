@@ -773,6 +773,37 @@ fn replace_config_file(tmp: &Path, config_path: &Path, _parent: &Path) -> Result
     Ok(())
 }
 
+/// Reads a string-valued subtable at `root[outer_section][inner_key]` from `config.toml`.
+/// Pure read-only helper: returns an empty map when the file is missing, unreadable, malformed,
+/// or lacks the target subtable, and ignores non-string entries without ever modifying disk.
+pub fn read_config_string_subtable(
+    config_path: &Path,
+    outer_section: &str,
+    inner_key: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(raw) = std::fs::read_to_string(config_path) else {
+        return out;
+    };
+    let Ok(root) = toml::from_str::<toml::map::Map<String, Value>>(&raw) else {
+        return out;
+    };
+    let Some(subtable) = root
+        .get(outer_section)
+        .and_then(Value::as_table)
+        .and_then(|sec| sec.get(inner_key))
+        .and_then(Value::as_table)
+    else {
+        return out;
+    };
+    for (k, v) in subtable {
+        if let Some(s) = v.as_str() {
+            out.insert(k.clone(), s.to_owned());
+        }
+    }
+    out
+}
+
 /// Patches ONLY `whisper_cpp_bin` and `whisper_cpp_model` in `[ai]` of `config.toml`, preserving
 /// every other key/section verbatim (`api_key`, `base_url`, `custom` keys, `[audio]`, etc.).
 /// Uses the shared locked atomic updater (Unix direct atomic rename + 0600, Windows-safe fallback).

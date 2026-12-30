@@ -8,10 +8,10 @@ use english_ai::{
 };
 use english_audio::{AudioAnalysis, ContourComparison};
 use english_core::{
-    Card, CurriculumUnit, DailyPlan, DialogueSession, DialogueTurn, DictationDiff, Item,
-    LearnerProfile, LexiconEntry, Material, Mistake, PhonemeConfusionStat, PhonemeProgress,
-    PhoneticsDiagnosticRecord, Review, Segment, ShadowingAttempt, SpeakingSession, StudyStats,
-    UnitProgress, UserWordState, Wordbook,
+    Card, CurriculumUnit, DailyPlan, DialogueSession, DialogueTurn, DictationDiff,
+    ExamWordbookScope, Item, LearnerProfile, LexiconEntry, Material, Mistake, PhonemeConfusionStat,
+    PhonemeProgress, PhoneticsDiagnosticRecord, Review, Segment, ShadowingAttempt, SpeakingSession,
+    StudyStats, UnitProgress, UserWordState, Wordbook,
 };
 use english_storage::{ImportBackupReport, Storage, WordbookProgress};
 use uuid::Uuid;
@@ -127,6 +127,13 @@ pub enum MistakeFailureKind {
         previous_feedback: Option<crate::state_mistakes::RemediationFeedback>,
         previous_session: Option<english_core::MistakeRemediationSession>,
     },
+}
+
+#[derive(Debug, Clone)]
+pub struct ExamWordbookScopeAppliedPayload {
+    pub scope: ExamWordbookScope,
+    pub wordbooks: Vec<Wordbook>,
+    pub active_batch: Option<(WordbookProgress, Vec<LexiconEntry>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -441,6 +448,11 @@ pub enum AppEvent {
     StartupActionNotice {
         ok: bool,
         message: String,
+    },
+    ExamWordbookScopeApplied {
+        req_seq: u64,
+        slug: String,
+        result: Result<ExamWordbookScopeAppliedPayload, String>,
     },
     Error {
         scope: ErrorScope,
