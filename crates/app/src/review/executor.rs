@@ -7,7 +7,8 @@ use uuid::Uuid;
 
 use crate::curriculum::WarmupAdvanceRollback;
 use crate::events::{AppEvent, ErrorScope, MistakeFailureKind};
-use crate::review::{RatingPersistJob, RecallContext, RecallEffect, RecallHost};
+use crate::mistakes::MistakeEvent;
+use crate::review::{RatingPersistJob, RecallContext, RecallEffect, RecallHost, ReviewEvent};
 use crate::state::{AppState, NavRoute, now_utc_ms};
 
 /// Result returned by a rating persistence worker: `(next_due_ms, captured_mistake, mistake_err)`.
@@ -59,7 +60,7 @@ impl AppState {
     /// Unified asynchronous SQLite persistence executor for [`RecallSession`] rating jobs.
     ///
     /// Executes `Storage::record_card_review_tx` (plus optional `Again` mistake capture) inside
-    /// `spawn_blocking` and always replies with a single [`AppEvent::RatingSettled`] event.
+    /// `spawn_blocking` and always replies with a single [`ReviewEvent::RatingSettled`] event.
     pub fn run_persist_rating(&self, job: RatingPersistJob) {
         let storage = Arc::clone(&self.storage);
         self.run_persist_rating_with(job, move |job| {
@@ -97,12 +98,12 @@ impl AppState {
             match res {
                 Ok(Ok((next_due_ms, captured_mistake, mistake_err))) => {
                     if let Some(message) = mistake_err {
-                        let _ = tx.send(AppEvent::MistakePersistenceFailed {
-                            kind: MistakeFailureKind::Capture,
+                        let _ = tx.send(AppEvent::Mistakes(MistakeEvent::PersistenceFailed {
+                            kind: Box::new(MistakeFailureKind::Capture),
                             message,
-                        });
+                        }));
                     }
-                    let _ = tx.send(AppEvent::RatingSettled {
+                    let _ = tx.send(AppEvent::Review(ReviewEvent::RatingSettled {
                         host,
                         card_id,
                         session_epoch,
@@ -110,10 +111,10 @@ impl AppState {
                         applied_optimistically,
                         captured_mistake,
                         result: Ok(next_due_ms),
-                    });
+                    }));
                 }
                 Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::RatingSettled {
+                    let _ = tx.send(AppEvent::Review(ReviewEvent::RatingSettled {
                         host,
                         card_id,
                         session_epoch,
@@ -121,10 +122,10 @@ impl AppState {
                         applied_optimistically,
                         captured_mistake: None,
                         result: Err(message),
-                    });
+                    }));
                 }
                 Err(join_err) => {
-                    let _ = tx.send(AppEvent::RatingSettled {
+                    let _ = tx.send(AppEvent::Review(ReviewEvent::RatingSettled {
                         host,
                         card_id,
                         session_epoch,
@@ -132,7 +133,7 @@ impl AppState {
                         applied_optimistically,
                         captured_mistake: None,
                         result: Err(format!("评分后台任务异常：{join_err}")),
-                    });
+                    }));
                 }
             }
             if let Some(w) = waker {
@@ -188,14 +189,14 @@ impl AppState {
                     {
                         let audio = hybrid.audio_mut();
                         if audio.load_audio(&path).is_ok() {
-                            audio.set_rate(f64::from(self.listening_material_rate));
+                            audio.set_rate(f64::from(self.practice.listening_material_rate));
                             audio.play_segment(front.start_ms, front.end_ms, false);
                             played = true;
                         }
                     }
                     if played {
                         self.stop_local_tts();
-                        self.listening_is_playing = true;
+                        self.practice.listening_is_playing = true;
                     } else if !fallback_text.trim().is_empty() {
                         self.speak_english(&fallback_text);
                     }
@@ -217,7 +218,7 @@ impl AppState {
                         }
                         audio.set_rate(1.0);
                         audio.play();
-                        self.listening_is_playing = true;
+                        self.practice.listening_is_playing = true;
                     }
                 }
                 RecallEffect::ReclaimRecordings(paths) => {
@@ -240,31 +241,36 @@ impl AppState {
                             .await
                         {
                             Ok(transcript) if !cancel.load(Ordering::SeqCst) => {
-                                let _ = tx.send(AppEvent::RecallVoiceTranscribed {
-                                    host: ev_host,
-                                    session_epoch,
-                                    seq,
-                                    card_id,
-                                    audio_path: path,
-                                    transcript,
-                                });
+                                let _ = tx.send(AppEvent::Review(
+                                    ReviewEvent::RecallVoiceTranscribed {
+                                        host: ev_host,
+                                        session_epoch,
+                                        seq,
+                                        card_id,
+                                        audio_path: path,
+                                        transcript,
+                                    },
+                                ));
                             }
                             Ok(_) | Err(english_ai::AiError::Cancelled) => {
-                                let _ = tx.send(AppEvent::RecallAsrCancelled {
-                                    host: ev_host,
-                                    session_epoch,
-                                    seq,
-                                });
+                                let _ =
+                                    tx.send(AppEvent::Review(ReviewEvent::RecallAsrCancelled {
+                                        host: ev_host,
+                                        session_epoch,
+                                        seq,
+                                    }));
                             }
                             Err(err) => {
-                                let _ = tx.send(AppEvent::RecallVoiceTranscribeFailed {
-                                    host: ev_host,
-                                    session_epoch,
-                                    seq,
-                                    card_id,
-                                    message: err.to_string(),
-                                    retryable: err.is_retryable(),
-                                });
+                                let _ = tx.send(AppEvent::Review(
+                                    ReviewEvent::RecallVoiceTranscribeFailed {
+                                        host: ev_host,
+                                        session_epoch,
+                                        seq,
+                                        card_id,
+                                        message: err.to_string(),
+                                        retryable: err.is_retryable(),
+                                    },
+                                ));
                             }
                         }
                         if let Some(w) = waker {

@@ -1,4 +1,7 @@
 pub mod guided;
+pub mod onboarding;
+
+pub use onboarding::OnboardingState;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -275,9 +278,24 @@ pub enum CurriculumEvent {
         message: String,
         retryable: bool,
     },
+    WarmupVoiceTranscribed {
+        card_id: Uuid,
+        audio_path: PathBuf,
+        transcript: String,
+        asr_seq: u64,
+    },
 }
 
 impl AppState {
+    pub(crate) fn apply_curriculum_snapshot_slice(
+        &mut self,
+        curriculum_units: Vec<CurriculumUnit>,
+        unit_progress: HashMap<String, UnitProgress>,
+    ) {
+        self.curriculum.curriculum_units = curriculum_units;
+        self.curriculum.unit_progress = unit_progress;
+    }
+
     pub(crate) fn handle_curriculum_event(&mut self, event: CurriculumEvent) {
         match event {
             CurriculumEvent::UnitProgressSaved(p) => {
@@ -336,6 +354,23 @@ impl AppState {
                 }
                 self.last_error = Some((ErrorScope::Guided, message.clone(), retryable));
                 self.messages.error(message);
+            }
+            CurriculumEvent::WarmupVoiceTranscribed {
+                card_id,
+                audio_path,
+                transcript,
+                asr_seq,
+            } => {
+                let active = self
+                    .curriculum
+                    .guided
+                    .as_ref()
+                    .is_some_and(|gs| gs.recall.voice_slot.is_active(asr_seq));
+                if !active {
+                    self.reclaim_unreferenced_owned_recordings([audio_path]);
+                    return;
+                }
+                self.apply_warmup_voice_transcript(card_id, audio_path, transcript);
             }
         }
     }
@@ -497,6 +532,7 @@ impl AppState {
             .collect();
         let recent_mistakes: Vec<String> = self
             .mistakes
+            .items
             .iter()
             .filter(|m| !m.resolved)
             .take(10)

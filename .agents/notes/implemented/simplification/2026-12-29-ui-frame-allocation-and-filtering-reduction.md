@@ -15,7 +15,7 @@ Status: implemented
 1. **计数结果不变、去掉中间集合分配（`crates/core/src/lexicon.rs`）**：
    - 新增 `pub fn estimate_vocab_from_counts(known: i32, learning: i32, placement_est: Option<i32>) -> i32`，公式与 `estimate_vocab_size` 完全一致（`tracked_gain = known + learning / 2`；`Some(base)` 时 `base.max(0) + tracked_gain`，`None` 时 `tracked_gain`）。
    - 原 `estimate_vocab_size(states: &[UserWordState], placement_est: Option<i32>)` **签名不变**，内部统计 `known`/`learning` 后委托给新函数；两者均从 `english_core` 根导出。
-   - `AppState::estimated_vocab()`（`state_v2.rs`）改为直接遍历 `self.word_states.values()` 累计 `Known`/`Learning` 两个计数（零 `Vec`、零 `String` clone），取原 baseline 表达式后调 `estimate_vocab_from_counts`。
+   - `AppState::estimated_vocab()`（`state.rs`）改为直接遍历 `self.word_states().values()` 累计 `Known`/`Learning` 两个计数（零 `Vec`、零 `String` clone），取原 baseline 表达式后调 `estimate_vocab_from_counts`。
 2. **推荐单元查找改用闭包 `stage_of` 零分配 O(1) 查询，签名向后兼容（`crates/core/src/session.rs`）**：
    - 新增 `pub fn select_next_recommended_unit_by<'a, F: Fn(&str) -> UnitStage>(units: &'a [CurriculumUnit], stage_of: F, profile: &LearnerProfile) -> Option<&'a CurriculumUnit>`，承载原 `select_next_recommended_unit` 的排序元组 `(far_band, goal_rank, in_progress_rank, level_dist, u.ord)` 与 `.or_else` 回退链（排序规则本身不变，继续遵守 [目标优先推荐笔记](../feature/2026-12-28-goal-first-recommendation-and-full-cefr-goal-units.md)）。
    - 原 `select_next_recommended_unit(units, progress, profile)` 签名不变，委托 `select_next_recommended_unit_by` 并传基于切片 `progress.iter().find` 的闭包，因此既有 core 测试无需改动。

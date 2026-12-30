@@ -28,7 +28,7 @@ impl AppState {
     /// `storage.lock()` before touching disk (`wav_duration_ms`) or building the daily plan.
     pub fn refresh_cards_and_stats(&mut self) {
         let storage = Arc::clone(&self.storage);
-        let ordered_segs = Arc::clone(&self.ordered_segments_cache);
+        let ordered_segs = Arc::clone(&self.practice.ordered_segments_cache);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
         let day_boundary = self.current_day_boundary();
@@ -101,7 +101,9 @@ impl AppState {
 
             match res {
                 Ok(Ok(snap)) => {
-                    let _ = tx.send(AppEvent::MistakesRefreshed(Box::new(snap)));
+                    let _ = tx.send(AppEvent::Mistakes(
+                        crate::mistakes::MistakeEvent::Refreshed(Box::new(snap)),
+                    ));
                 }
                 Ok(Err(message)) => {
                     let _ = tx.send(AppEvent::Error {
@@ -130,7 +132,7 @@ impl AppState {
     /// queued events observe both together.
     pub fn refresh_cards_and_stats_with_mistakes(&mut self) {
         let storage = Arc::clone(&self.storage);
-        let ordered_segs = Arc::clone(&self.ordered_segments_cache);
+        let ordered_segs = Arc::clone(&self.practice.ordered_segments_cache);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
         let day_boundary = self.current_day_boundary();
@@ -169,7 +171,9 @@ impl AppState {
             match res {
                 Ok(Ok((cards_snap, mistakes_snap))) => {
                     let _ = tx.send(AppEvent::CardsAndStatsRefreshed(Box::new(cards_snap)));
-                    let _ = tx.send(AppEvent::MistakesRefreshed(Box::new(mistakes_snap)));
+                    let _ = tx.send(AppEvent::Mistakes(
+                        crate::mistakes::MistakeEvent::Refreshed(Box::new(mistakes_snap)),
+                    ));
                 }
                 Ok(Err(message)) => {
                     let _ = tx.send(AppEvent::Error {
@@ -194,14 +198,15 @@ impl AppState {
 
     pub(crate) fn rebuild_ordered_segments_cache(&mut self) {
         let ordered: Vec<(Uuid, Vec<Segment>)> = self
+            .practice
             .materials
             .iter()
             .filter_map(|m| {
-                let segs = self.segments_by_material.get(&m.id)?;
+                let segs = self.practice.segments_by_material.get(&m.id)?;
                 (!segs.is_empty()).then(|| (m.id, segs.clone()))
             })
             .collect();
-        self.ordered_segments_cache = Arc::from(ordered);
+        self.practice.ordered_segments_cache = Arc::from(ordered);
     }
 }
 

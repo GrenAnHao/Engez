@@ -66,7 +66,7 @@ pub fn render_error_banner(s: &AppState, ui: &UiCtx) -> Option<El> {
 }
 
 pub fn render_distributions_row(s: &AppState, ui: &UiCtx) -> El {
-    let total_unresolved = s.mistakes.iter().filter(|m| !m.resolved).count();
+    let total_unresolved = s.mistakes.items.iter().filter(|m| !m.resolved).count();
     let total_typed_reviews: usize = s.stats.reviews_by_card_type.values().sum();
     let card_types = [
         CardType::Word,
@@ -158,7 +158,7 @@ pub fn render_distributions_row(s: &AppState, ui: &UiCtx) -> El {
 
 pub fn render_unresolved_mistakes_card(s: &AppState, ui: &UiCtx) -> Option<El> {
     let theme = ui.theme();
-    let unresolved: Vec<_> = s.mistakes.iter().filter(|m| !m.resolved).collect();
+    let unresolved: Vec<_> = s.mistakes.items.iter().filter(|m| !m.resolved).collect();
     if unresolved.is_empty() {
         return None;
     }

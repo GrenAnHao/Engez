@@ -185,10 +185,13 @@ impl AppState {
     pub(crate) fn collect_active_ui_slot_audio_paths(&self) -> HashSet<PathBuf> {
         let mut set = HashSet::new();
         for opt in [
-            self.speaking_last_audio_path.as_ref(),
-            self.pending_speaking_retry.as_ref().map(|r| &r.audio_path),
+            self.practice.speaking_last_audio_path.as_ref(),
+            self.practice
+                .pending_speaking_retry
+                .as_ref()
+                .map(|r| &r.audio_path),
             self.roleplay.last_audio_path.as_ref(),
-            self.shadowing.last_user_audio_path.as_ref(),
+            self.practice.shadowing.last_user_audio_path.as_ref(),
             self.curriculum
                 .guided
                 .as_ref()
@@ -226,18 +229,24 @@ impl AppState {
     /// Detaches any in-memory UI recording slot that currently references `path` (e.g. after a
     /// microphone interruption or aborted recording) and schedules safe unreferenced reclamation.
     pub(crate) fn detach_and_reclaim_abandoned_recording(&mut self, path: PathBuf) {
-        if self.speaking_last_audio_path.as_ref() == Some(&path) {
-            self.speaking_last_audio_path = None;
+        if self.practice.speaking_last_audio_path.as_ref() == Some(&path) {
+            self.practice.speaking_last_audio_path = None;
         }
-        if self.pending_speaking_retry.as_ref().map(|r| &r.audio_path) == Some(&path) {
-            self.pending_speaking_retry = None;
+        if self
+            .practice
+            .pending_speaking_retry
+            .as_ref()
+            .map(|r| &r.audio_path)
+            == Some(&path)
+        {
+            self.practice.pending_speaking_retry = None;
         }
         self.review.recall.detach_recording_path(&path);
         if self.roleplay.last_audio_path.as_ref() == Some(&path) {
             self.roleplay.last_audio_path = None;
         }
-        if self.shadowing.last_user_audio_path.as_ref() == Some(&path) {
-            self.shadowing.last_user_audio_path = None;
+        if self.practice.shadowing.last_user_audio_path.as_ref() == Some(&path) {
+            self.practice.shadowing.last_user_audio_path = None;
         }
         if let Some(gs) = self.curriculum.guided.as_mut() {
             gs.recall.detach_recording_path(&path);
@@ -350,11 +359,11 @@ impl AppState {
 
     pub fn request_delete_material(&mut self, material_id: Uuid) {
         // Release audio handle first so Windows can unlink a playing/copied MP3.
-        if self.listening_material_id == Some(material_id) {
+        if self.practice.listening_material_id == Some(material_id) {
             self.stop_local_tts();
             if let Ok(mut hybrid) = self.hybrid_audio.lock() {
                 hybrid.stop_and_unload_all();
-                self.listening_is_playing = false;
+                self.practice.listening_is_playing = false;
             }
         }
         self.backup.pending_deletions = self.backup.pending_deletions.saturating_add(1);
@@ -402,11 +411,11 @@ impl AppState {
     }
 
     pub fn request_delete_shadowing_attempt(&mut self, attempt_id: Uuid) {
-        if self.shadowing.last_user_audio_path.is_some() {
+        if self.practice.shadowing.last_user_audio_path.is_some() {
             self.stop_local_tts();
             if let Ok(mut hybrid) = self.hybrid_audio.lock() {
                 hybrid.stop_and_unload_all();
-                self.listening_is_playing = false;
+                self.practice.listening_is_playing = false;
             }
         }
         self.backup.pending_deletions = self.backup.pending_deletions.saturating_add(1);
@@ -432,53 +441,59 @@ impl AppState {
         let sh_set: HashSet<Uuid> = summary.shadowing_ids.iter().copied().collect();
 
         if !mat_set.is_empty() {
-            self.materials.retain(|m| !mat_set.contains(&m.id));
+            self.practice.materials.retain(|m| !mat_set.contains(&m.id));
             for mid in &summary.material_ids {
-                self.segments_by_material.remove(mid);
+                self.practice.segments_by_material.remove(mid);
             }
             self.rebuild_ordered_segments_cache();
-            self.listening_segments
+            self.practice
+                .listening_segments
                 .retain(|seg| !mat_set.contains(&seg.material_id));
 
             if self
+                .practice
                 .active_material_id
                 .is_some_and(|id| mat_set.contains(&id))
             {
-                self.active_material_id = self
+                self.practice.active_material_id = self
+                    .practice
                     .materials
                     .iter()
                     .find(|m| m.raw_text.is_some())
                     .map(|m| m.id);
             }
-            self.selection_popover_open = false;
+            self.practice.selection_popover_open = false;
             self.lexicon.reader_lookup_popover = None;
 
             if self
+                .practice
                 .listening_material_id
                 .is_some_and(|id| mat_set.contains(&id))
             {
                 let next_id = self
+                    .practice
                     .materials
                     .iter()
                     .find(|m| {
                         m.audio_path.is_some()
                             || self
+                                .practice
                                 .segments_by_material
                                 .get(&m.id)
                                 .is_some_and(|segs| !segs.is_empty())
                     })
                     .map(|m| m.id);
-                self.listening_material_id = next_id;
+                self.practice.listening_material_id = next_id;
                 if let Some(nid) = next_id {
                     self.select_listening_material(nid);
                 } else {
-                    self.listening_segments.clear();
-                    self.listening_active_segment_id = None;
-                    self.listening_dictating_segment_id = None;
-                    self.listening_position_ms = 0;
-                    self.listening_duration_ms = 0;
-                    self.listening_is_playing = false;
-                    self.listening_segment_status.clear();
+                    self.practice.listening_segments.clear();
+                    self.practice.listening_active_segment_id = None;
+                    self.practice.listening_dictating_segment_id = None;
+                    self.practice.listening_position_ms = 0;
+                    self.practice.listening_duration_ms = 0;
+                    self.practice.listening_is_playing = false;
+                    self.practice.listening_segment_status.clear();
                 }
             }
         }
@@ -496,10 +511,11 @@ impl AppState {
                 self.lexicon.selected_vocab_item_id = None;
             }
             if self
+                .practice
                 .speaking_selected_item_id
                 .is_some_and(|id| item_set.contains(&id))
             {
-                self.speaking_selected_item_id = None;
+                self.practice.speaking_selected_item_id = None;
             }
         }
 
@@ -512,8 +528,11 @@ impl AppState {
         }
 
         if !sh_set.is_empty() {
-            self.shadowing_attempts.retain(|a| !sh_set.contains(&a.id));
-            self.shadowing
+            self.practice
+                .shadowing_attempts
+                .retain(|a| !sh_set.contains(&a.id));
+            self.practice
+                .shadowing
                 .recent_attempts
                 .retain(|a| !sh_set.contains(&a.id));
         }
@@ -546,8 +565,10 @@ impl AppState {
     pub(crate) fn apply_asr_cancelled(&mut self, scope: ErrorScope, seq: u64) {
         match scope {
             ErrorScope::Speaking => {
-                if self.asr_speaking.is_current(seq) && self.speaking_status.is_loading() {
-                    self.speaking_status = AsyncStatus::Idle;
+                if self.practice.asr_speaking.is_current(seq)
+                    && self.practice.speaking_status.is_loading()
+                {
+                    self.practice.speaking_status = AsyncStatus::Idle;
                 }
             }
             ErrorScope::Guided => {

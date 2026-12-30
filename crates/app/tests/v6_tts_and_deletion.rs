@@ -29,7 +29,7 @@ fn new_test_state(dir: &std::path::Path) -> AppState {
     let paths = AppPaths::from_root(dir.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
     state
 }
@@ -261,7 +261,7 @@ fn online_tts_neutral_speed_isolated_voices_and_single_cache() {
     state.set_listening_material_rate(1.25);
     state.set_tts_rate(1.5);
     assert!(
-        (state.listening_material_rate - 1.25).abs() < 1e-6,
+        (state.practice.listening_material_rate - 1.25).abs() < 1e-6,
         "TTS rate change must not alter material rate"
     );
     state.speak_english("Rate isolation check sentence.");
@@ -290,7 +290,7 @@ fn online_tts_neutral_speed_isolated_voices_and_single_cache() {
 
     // Changing playback rate hits the SAME cached MP3 and applies new local player rate once.
     state.set_tts_rate(0.6);
-    assert!((state.listening_material_rate - 1.25).abs() < 1e-6);
+    assert!((state.practice.listening_material_rate - 1.25).abs() < 1e-6);
     state.speak_english("Rate isolation check sentence.");
     state.drain_events();
     assert_eq!(
@@ -304,7 +304,7 @@ fn online_tts_neutral_speed_isolated_voices_and_single_cache() {
         "local player rate mismatch: actual={actual_rate}, profile.tts_rate={}, material={}, listening_material_rate={}",
         state.profile.tts_rate,
         state.profile.listening_material_rate,
-        state.listening_material_rate
+        state.practice.listening_material_rate
     );
     let mp3_count = std::fs::read_dir(&state.paths.tts_cache_dir)
         .unwrap()
@@ -500,8 +500,8 @@ fn delete_material_item_card_and_audio_reclamation_follow_safety_rules() {
     common::refresh_and_wait(&mut state);
 
     // ── A: delete audio material A ──
-    state.listening_material_id = Some(audio_a_id);
-    state.listening_segments = vec![english_core::Segment {
+    state.practice.listening_material_id = Some(audio_a_id);
+    state.practice.listening_segments = vec![english_core::Segment {
         id: Uuid::new_v4(),
         material_id: audio_a_id,
         idx: 0,
@@ -512,7 +512,7 @@ fn delete_material_item_card_and_audio_reclamation_follow_safety_rules() {
     }];
     state.request_delete_material(audio_a_id);
     common::wait_until(&mut state, "material A deleted in DB and memory", |s| {
-        !s.materials.iter().any(|m| m.id == audio_a_id)
+        !s.practice.materials.iter().any(|m| m.id == audio_a_id)
             && !s
                 .storage
                 .lock()
@@ -538,12 +538,12 @@ fn delete_material_item_card_and_audio_reclamation_follow_safety_rules() {
             "linked item survives material deletion with SET NULL"
         );
     }
-    assert_ne!(state.listening_material_id, Some(audio_a_id));
+    assert_ne!(state.practice.listening_material_id, Some(audio_a_id));
 
     // ── B: shared card-referenced audio survives material deletion, then reclaimed when card deleted ──
     state.request_delete_material(audio_b_id);
     common::wait_until(&mut state, "material B deleted", |s| {
-        !s.materials.iter().any(|m| m.id == audio_b_id)
+        !s.practice.materials.iter().any(|m| m.id == audio_b_id)
             && s.storage
                 .lock()
                 .ok()
@@ -587,7 +587,8 @@ fn delete_material_item_card_and_audio_reclamation_follow_safety_rules() {
         &mut state,
         "external and named material rows deleted",
         |s| {
-            !s.materials
+            !s.practice
+                .materials
                 .iter()
                 .any(|m| m.id == ext_mat_id || m.id == named_mat_id)
                 && s.storage
@@ -604,12 +605,12 @@ fn delete_material_item_card_and_audio_reclamation_follow_safety_rules() {
     assert!(named_file.exists(), "non-UUID human-named file preserved");
 
     // ── Text material active selection cleanup ──
-    state.active_material_id = Some(text_mat_id);
+    state.practice.active_material_id = Some(text_mat_id);
     state.request_delete_material(text_mat_id);
     common::wait_until(&mut state, "text material deleted", |s| {
-        !s.materials.iter().any(|m| m.id == text_mat_id)
+        !s.practice.materials.iter().any(|m| m.id == text_mat_id)
     });
-    assert_ne!(state.active_material_id, Some(text_mat_id));
+    assert_ne!(state.practice.active_material_id, Some(text_mat_id));
 
     // ── Item cascade deletion prunes queue, selection, and DB reviews ──
     state.lexicon.selected_vocab_item_id = Some(item_del_id);
@@ -717,7 +718,11 @@ fn shadowing_history_deletion_reclaims_only_unreferenced_user_audio() {
 
     state.request_delete_shadowing_attempt(a1);
     common::wait_until(&mut state, "attempt a1 removed", |s| {
-        s.shadowing.recent_attempts.iter().all(|a| a.id != a1)
+        s.practice
+            .shadowing
+            .recent_attempts
+            .iter()
+            .all(|a| a.id != a1)
             && s.storage
                 .lock()
                 .ok()
@@ -729,7 +734,11 @@ fn shadowing_history_deletion_reclaims_only_unreferenced_user_audio() {
 
     state.request_delete_shadowing_attempt(a2);
     common::wait_until(&mut state, "attempt a2 removed", |s| {
-        s.shadowing.recent_attempts.iter().all(|a| a.id != a2)
+        s.practice
+            .shadowing
+            .recent_attempts
+            .iter()
+            .all(|a| a.id != a2)
             && s.storage
                 .lock()
                 .ok()
@@ -743,7 +752,11 @@ fn shadowing_history_deletion_reclaims_only_unreferenced_user_audio() {
 
     state.request_delete_shadowing_attempt(a3);
     common::wait_until(&mut state, "attempt a3 removed", |s| {
-        s.shadowing.recent_attempts.iter().all(|a| a.id != a3)
+        s.practice
+            .shadowing
+            .recent_attempts
+            .iter()
+            .all(|a| a.id != a3)
             && s.storage
                 .lock()
                 .ok()
@@ -789,54 +802,66 @@ fn transcribe_slot_sequence_guards_ignore_stale_events_and_preserve_scopes() {
 
     // Shadowing soft fallback vs failure scoping.
     let aid = Uuid::new_v4();
-    state.shadowing.active_attempt_id = Some(aid);
-    state.shadowing.asr_status = ShadowingAsrStatus::Loading;
-    let (s1, _) = state.asr_shadowing.begin();
-    let (s2, _) = state.asr_shadowing.begin();
-    let _ = state.event_tx.send(AppEvent::ShadowingAsrSoftFallback {
-        attempt_id: aid,
-        seq: s1,
-        message: None,
-    });
+    state.practice.shadowing.active_attempt_id = Some(aid);
+    state.practice.shadowing.asr_status = ShadowingAsrStatus::Loading;
+    let (s1, _) = state.practice.asr_shadowing.begin();
+    let (s2, _) = state.practice.asr_shadowing.begin();
+    let _ = state.event_tx.send(AppEvent::Practice(
+        english_app::practice::PracticeEvent::ShadowingAsrSoftFallback {
+            attempt_id: aid,
+            seq: s1,
+            message: None,
+        },
+    ));
     state.drain_events();
     assert!(matches!(
-        state.shadowing.asr_status,
+        state.practice.shadowing.asr_status,
         ShadowingAsrStatus::Loading
     ));
 
     // Timeout/cancel soft fallback -> OfflineSelfCheck, no error state.
-    let _ = state.event_tx.send(AppEvent::ShadowingAsrSoftFallback {
-        attempt_id: aid,
-        seq: s2,
-        message: Some("timeout hint".to_owned()),
-    });
+    let _ = state.event_tx.send(AppEvent::Practice(
+        english_app::practice::PracticeEvent::ShadowingAsrSoftFallback {
+            attempt_id: aid,
+            seq: s2,
+            message: Some("timeout hint".to_owned()),
+        },
+    ));
     state.drain_events();
     assert!(matches!(
-        state.shadowing.asr_status,
+        state.practice.shadowing.asr_status,
         ShadowingAsrStatus::OfflineSelfCheck
     ));
-    assert!(!matches!(state.speaking_status, AsyncStatus::Error { .. }));
+    assert!(!matches!(
+        state.practice.speaking_status,
+        AsyncStatus::Error { .. }
+    ));
 
     // Non-timeout failure -> shadowing's own Error status; speaking_status untouched.
-    state.shadowing.asr_status = ShadowingAsrStatus::Loading;
-    let (s3, _) = state.asr_shadowing.begin();
-    let _ = state.event_tx.send(AppEvent::ShadowingAsrFailed {
-        attempt_id: aid,
-        seq: s3,
-        message: "whisper exited 3".to_owned(),
-    });
+    state.practice.shadowing.asr_status = ShadowingAsrStatus::Loading;
+    let (s3, _) = state.practice.asr_shadowing.begin();
+    let _ = state.event_tx.send(AppEvent::Practice(
+        english_app::practice::PracticeEvent::ShadowingAsrFailed {
+            attempt_id: aid,
+            seq: s3,
+            message: "whisper exited 3".to_owned(),
+        },
+    ));
     state.drain_events();
     assert!(matches!(
-        state.shadowing.asr_status,
+        state.practice.shadowing.asr_status,
         ShadowingAsrStatus::Error(_)
     ));
-    assert!(!matches!(state.speaking_status, AsyncStatus::Error { .. }));
+    assert!(!matches!(
+        state.practice.speaking_status,
+        AsyncStatus::Error { .. }
+    ));
 
     // Cancel button immediately moves Loading to OfflineSelfCheck.
-    state.shadowing.asr_status = ShadowingAsrStatus::Loading;
+    state.practice.shadowing.asr_status = ShadowingAsrStatus::Loading;
     state.cancel_shadowing_transcription();
     assert!(matches!(
-        state.shadowing.asr_status,
+        state.practice.shadowing.asr_status,
         ShadowingAsrStatus::OfflineSelfCheck
     ));
 }
@@ -861,7 +886,10 @@ fn drive_one_shadowing_recording(state: &mut AppState) {
     }
     state.shadowing_stop_recording().unwrap();
     assert!(
-        matches!(state.shadowing.asr_status, ShadowingAsrStatus::Loading),
+        matches!(
+            state.practice.shadowing.asr_status,
+            ShadowingAsrStatus::Loading
+        ),
         "ASR backend configured so transcription enters Loading"
     );
 }
@@ -888,16 +916,22 @@ fn shadowing_real_subprocess_timeout_falls_back_to_offline_self_check() {
     let t0 = Instant::now();
     drive_one_shadowing_recording(&mut state);
     common::wait_until(&mut state, "shadowing timeout soft fallback", |s| {
-        matches!(s.shadowing.asr_status, ShadowingAsrStatus::OfflineSelfCheck)
+        matches!(
+            s.practice.shadowing.asr_status,
+            ShadowingAsrStatus::OfflineSelfCheck
+        )
     });
     assert!(t0.elapsed() < Duration::from_secs(6));
     assert!(
         state.last_error.is_none(),
         "timeout must not raise error banner"
     );
-    assert!(!matches!(state.speaking_status, AsyncStatus::Error { .. }));
+    assert!(!matches!(
+        state.practice.speaking_status,
+        AsyncStatus::Error { .. }
+    ));
     assert!(
-        state.shadowing.user_analysis.is_some(),
+        state.practice.shadowing.user_analysis.is_some(),
         "acoustic waveform analysis still completed"
     );
 }
@@ -921,13 +955,13 @@ fn shadowing_real_subprocess_user_cancel_and_exit_failure_paths() {
     drive_one_shadowing_recording(&mut state);
     state.cancel_shadowing_transcription();
     assert!(matches!(
-        state.shadowing.asr_status,
+        state.practice.shadowing.asr_status,
         ShadowingAsrStatus::OfflineSelfCheck
     ));
     std::thread::sleep(Duration::from_millis(350));
     state.drain_events();
     assert!(matches!(
-        state.shadowing.asr_status,
+        state.practice.shadowing.asr_status,
         ShadowingAsrStatus::OfflineSelfCheck
     ));
     assert!(state.last_error.is_none());
@@ -945,9 +979,15 @@ fn shadowing_real_subprocess_user_cancel_and_exit_failure_paths() {
     );
     drive_one_shadowing_recording(&mut state2);
     common::wait_until(&mut state2, "shadowing ASR failure card", |s| {
-        matches!(s.shadowing.asr_status, ShadowingAsrStatus::Error(_))
+        matches!(
+            s.practice.shadowing.asr_status,
+            ShadowingAsrStatus::Error(_)
+        )
     });
-    assert!(!matches!(state2.speaking_status, AsyncStatus::Error { .. }));
+    assert!(!matches!(
+        state2.practice.speaking_status,
+        AsyncStatus::Error { .. }
+    ));
     assert!(state2.last_error.is_none());
 }
 
@@ -1006,8 +1046,8 @@ fn new_settings_and_delete_controls_render_without_duplicate_keys_or_panics() {
     }
     common::refresh_and_wait(&mut state);
     state.select_vocab_item(item_id);
-    state.listening_material_id = Some(mat_id);
-    state.active_material_id = Some(mat_id);
+    state.practice.listening_material_id = Some(mat_id);
+    state.practice.active_material_id = Some(mat_id);
 
     let mut rt = rune::Runtime::new(
         state,
@@ -1083,7 +1123,7 @@ fn new_settings_and_delete_controls_render_without_duplicate_keys_or_panics() {
     rt.update(|st, _| {
         st.route = NavRoute::Practice(PracticeTab::MyMaterials);
         st.my_materials_tab = MyMaterialsTab::Reader;
-        st.active_material_id = Some(text_mat_id);
+        st.practice.active_material_id = Some(text_mat_id);
     });
     rt.frame(0.6);
     rt.frame(0.8);
@@ -1092,7 +1132,7 @@ fn new_settings_and_delete_controls_render_without_duplicate_keys_or_panics() {
 
     rt.update(|st, _| {
         st.my_materials_tab = MyMaterialsTab::Listening;
-        st.listening_material_id = Some(mat_id);
+        st.practice.listening_material_id = Some(mat_id);
     });
     rt.frame(0.9);
     rt.frame(1.1);
@@ -1120,7 +1160,7 @@ fn new_settings_and_delete_controls_render_without_duplicate_keys_or_panics() {
     // Phonetics Shadowing history delete controls.
     rt.update(|st, _| {
         st.route = NavRoute::Practice(PracticeTab::Phonetics);
-        st.phonetics.sub_tab = PhoneticsSubTab::Shadowing;
+        st.practice.phonetics.sub_tab = PhoneticsSubTab::Shadowing;
     });
     rt.frame(1.5);
     rt.frame(1.7);
@@ -1149,7 +1189,7 @@ fn new_settings_and_delete_controls_render_without_duplicate_keys_or_panics() {
             st.growth_tab = GrowthTab::Settings;
             st.library_tab = LibraryTab::SavedItems;
             st.my_materials_tab = MyMaterialsTab::Reader;
-            st.phonetics.sub_tab = PhoneticsSubTab::Shadowing;
+            st.practice.phonetics.sub_tab = PhoneticsSubTab::Shadowing;
             let _ = english_app::views::build_shell(st, &dark_ui);
         }
         st.my_materials_tab = MyMaterialsTab::Listening;

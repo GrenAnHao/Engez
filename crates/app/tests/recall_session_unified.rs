@@ -26,7 +26,7 @@ fn new_state(root: &Path) -> AppState {
     let paths = AppPaths::from_root(root.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut s = AppState::new_with_paths(paths, AiConfig::default(), host);
-    s.speaking_seed_attempted = true;
+    s.practice.speaking_seed_attempted = true;
     {
         let st = s.storage.lock().unwrap();
         st.upsert_learner_profile(&LearnerProfile {
@@ -191,14 +191,16 @@ fn guided_warmup_asr_slot_isolated_from_guided_speaking() {
 
     state
         .event_tx
-        .send(AppEvent::RecallVoiceTranscribeFailed {
-            host: RecallHost::GuidedWarmup,
-            session_epoch: warmup_epoch,
-            seq: warmup_seq,
-            card_id: c1.id,
-            message: "warmup whisper failed".to_owned(),
-            retryable: true,
-        })
+        .send(AppEvent::Review(
+            english_app::review::ReviewEvent::RecallVoiceTranscribeFailed {
+                host: RecallHost::GuidedWarmup,
+                session_epoch: warmup_epoch,
+                seq: warmup_seq,
+                card_id: c1.id,
+                message: "warmup whisper failed".to_owned(),
+                retryable: true,
+            },
+        ))
         .unwrap();
     state.drain_events();
 
@@ -265,14 +267,16 @@ fn guided_warmup_asr_slot_isolated_from_guided_speaking() {
 
     state
         .event_tx
-        .send(AppEvent::RecallVoiceTranscribed {
-            host: RecallHost::GuidedWarmup,
-            session_epoch: warmup_epoch,
-            seq: old_seq,
-            card_id: c1.id,
-            audio_path: stale_wav.clone(),
-            transcript: "bridge".to_owned(),
-        })
+        .send(AppEvent::Review(
+            english_app::review::ReviewEvent::RecallVoiceTranscribed {
+                host: RecallHost::GuidedWarmup,
+                session_epoch: warmup_epoch,
+                seq: old_seq,
+                card_id: c1.id,
+                audio_path: stale_wav.clone(),
+                transcript: "bridge".to_owned(),
+            },
+        ))
         .unwrap();
     state.drain_events();
 
@@ -361,11 +365,11 @@ fn warmup_recording_flags_do_not_leak_into_guided_speaking() {
         "warmup recall.recording_elapsed_ms must advance during poll"
     );
     assert!(
-        !state.speaking_is_recording,
+        !state.practice.speaking_is_recording,
         "warmup recording must NOT set AppState.speaking_is_recording"
     );
     assert_eq!(
-        state.speaking_recording_elapsed_ms, 0,
+        state.practice.speaking_recording_elapsed_ms, 0,
         "warmup recording must NOT leak elapsed_ms into speaking_recording_elapsed_ms"
     );
 
@@ -402,8 +406,8 @@ fn warmup_recording_flags_do_not_leak_into_guided_speaking() {
     {
         state.guided_next_step();
     }
-    assert!(!state.speaking_is_recording);
-    assert_eq!(state.speaking_recording_elapsed_ms, 0);
+    assert!(!state.practice.speaking_is_recording);
+    assert_eq!(state.practice.speaking_recording_elapsed_ms, 0);
     assert!(
         !state
             .curriculum
@@ -446,8 +450,8 @@ fn warmup_recording_flags_do_not_leak_into_guided_speaking() {
     }
 
     assert_eq!(state.recording_owner, Some(RecordingOwner::GuidedSpeaking));
-    assert!(state.speaking_is_recording);
-    assert!(state.speaking_recording_elapsed_ms > 0);
+    assert!(state.practice.speaking_is_recording);
+    assert!(state.practice.speaking_recording_elapsed_ms > 0);
     assert!(
         !state
             .curriculum
@@ -473,8 +477,8 @@ fn warmup_recording_flags_do_not_leak_into_guided_speaking() {
     let stopped_speaking = state.guided_speaking_stop_recording().unwrap();
     assert_eq!(stopped_speaking, speaking_wav);
     assert_eq!(state.recording_owner, None);
-    assert!(!state.speaking_is_recording);
-    assert_eq!(state.speaking_recording_elapsed_ms, 0);
+    assert!(!state.practice.speaking_is_recording);
+    assert_eq!(state.practice.speaking_recording_elapsed_ms, 0);
 }
 
 #[test]
@@ -661,7 +665,7 @@ fn guided_warmup_again_policy_does_not_capture_mistake_by_default() {
     let c2 = seed_word_card(&state, "orchard", "果园", 1, now_ms - 4_000);
     enter_guided_warmup(&mut state, &[c1.clone(), c2.clone()]);
 
-    assert!(state.mistakes.is_empty());
+    assert!(state.mistakes.items.is_empty());
     assert!(
         state
             .storage
@@ -693,7 +697,7 @@ fn guided_warmup_again_policy_does_not_capture_mistake_by_default() {
     assert_eq!(gs.recall.queue[0].id, c2.id);
     assert_eq!(gs.recall.queue[1].id, c1.id);
     assert!(
-        state.mistakes.is_empty(),
+        state.mistakes.items.is_empty(),
         "guided warmup Again policy must not auto-capture mistakes into memory"
     );
     assert!(

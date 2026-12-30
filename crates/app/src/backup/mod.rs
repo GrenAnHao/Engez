@@ -190,6 +190,37 @@ impl AppState {
         }
     }
 
+    pub(crate) fn handle_backup_error(
+        &mut self,
+        scope: ErrorScope,
+        message: &str,
+        retryable: bool,
+    ) {
+        match scope {
+            ErrorScope::Export => {
+                self.backup.cancel_flag = None;
+                self.backup.export_status = AsyncStatus::Error {
+                    message: message.to_owned(),
+                    retryable,
+                };
+            }
+            ErrorScope::Import => {
+                self.backup.cancel_flag = None;
+                self.backup.import_status = AsyncStatus::Error {
+                    message: message.to_owned(),
+                    retryable,
+                };
+            }
+            ErrorScope::Stats => {
+                self.backup.export_status = AsyncStatus::Error {
+                    message: message.to_owned(),
+                    retryable,
+                };
+            }
+            _ => {}
+        }
+    }
+
     // ─── Backup Export, Restore & Confirmation Gate ───────────────────────
 
     pub fn export_all_data_to_path(&mut self, out_path: PathBuf) {

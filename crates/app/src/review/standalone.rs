@@ -1,12 +1,12 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use english_core::{Card, WarmupModePreference};
+use english_core::{Card, CardType, Item, ItemKind, Mistake, WarmupModePreference};
 use rune::FakeMicrophone;
 use uuid::Uuid;
 
-use crate::events::ErrorScope;
-pub use crate::review::enrich_warmup_challenge_lexicon;
-use crate::review::{RecallContext, RecallHost, RecallSession};
+use crate::events::{AppEvent, ErrorScope};
+use crate::review::{RecallContext, RecallHost, RecallSession, ReviewEvent};
 use crate::state::{AppState, RecordingOwner, now_utc_ms};
 
 impl AppState {
@@ -197,11 +197,11 @@ impl AppState {
         self.recording_level = 0.0;
         let path = match stop_res {
             Ok(path) => path,
-            Err(e) => {
-                if let Some(p) = self.review.recall.voice_audio_path.take() {
-                    self.detach_and_reclaim_abandoned_recording(p);
+            Err(err) => {
+                if let Some(abandoned) = self.review.recall.voice_audio_path.take() {
+                    self.detach_and_reclaim_abandoned_recording(abandoned);
                 }
-                return Err(e);
+                return Err(err);
             }
         };
         self.finish_review_voice_recording(path.clone(), false);
@@ -238,5 +238,102 @@ impl AppState {
             .recall
             .apply_voice_transcript_direct(card_id, audio_path, transcript);
         self.execute_recall_effects(RecallHost::StandaloneReview, effects);
+    }
+
+    // ─── Unified Library: Mistake-Targeted Review Queue ───────────────────
+
+    pub fn launch_mistake_review_queue(&mut self) {
+        let unresolved: Vec<Mistake> = self
+            .mistakes
+            .items
+            .iter()
+            .filter(|m| !m.resolved)
+            .cloned()
+            .collect();
+        if unresolved.is_empty() {
+            self.messages.info("当前没有未解决错题");
+            return;
+        }
+        let storage = Arc::clone(&self.storage);
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> Result<Vec<Card>, String> {
+                let st = storage.lock().map_err(|e| e.to_string())?;
+                let now_ms = now_utc_ms();
+                let mut cards = Vec::new();
+                for m in unresolved {
+                    let text = m.corrected.trim();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let existing = st
+                        .find_item_by_text(ItemKind::Sentence, text)
+                        .map_err(|e| e.to_string())?;
+                    if let Some(item) = existing {
+                        let existing_cards =
+                            st.list_cards_by_item(item.id).map_err(|e| e.to_string())?;
+                        if let Some(c) = existing_cards.into_iter().next() {
+                            cards.push(c);
+                            continue;
+                        }
+                    }
+                    let item = Item {
+                        id: Uuid::new_v4(),
+                        kind: ItemKind::Sentence,
+                        text: text.to_owned(),
+                        translation: Some(format!("原错表达：{}", m.original)),
+                        note: m.error_type.clone(),
+                        source_material_id: m.material_id,
+                        source_segment_id: None,
+                        tags: Some("mistake-drill".to_owned()),
+                        created_at: now_ms,
+                    };
+                    let card = Card {
+                        id: Uuid::new_v4(),
+                        item_id: item.id,
+                        card_type: CardType::Sentence,
+                        front: format!("纠正并回忆更自然表达：{}", m.original),
+                        back: text.to_owned(),
+                        due: now_ms,
+                        stability: 0.0,
+                        difficulty: 0.0,
+                        reps: 0,
+                        lapses: 0,
+                        last_review: None,
+                        created_at: now_ms,
+                    };
+                    st.insert_item(&item).map_err(|e| e.to_string())?;
+                    st.insert_card(&card).map_err(|e| e.to_string())?;
+                    cards.push(card);
+                }
+                Ok(cards)
+            })
+            .await;
+
+            match res {
+                Ok(Ok(cards)) => {
+                    let _ = tx.send(AppEvent::Review(ReviewEvent::MistakeQueueReady { cards }));
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Review,
+                        message,
+                        retryable: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error {
+                        scope: ErrorScope::Review,
+                        message: e.to_string(),
+                        retryable: true,
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
     }
 }

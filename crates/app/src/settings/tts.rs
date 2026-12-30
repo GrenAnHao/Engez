@@ -128,7 +128,7 @@ impl AppState {
     /// playback falls back immediately to local TTS when fallback is still allowed. Files outside
     /// `cache/tts/` (e.g. user materials or recordings) are NEVER deleted.
     pub fn handle_audio_player_failure(&mut self, failed_path: PathBuf, err_msg: String) {
-        self.listening_is_playing = false;
+        self.practice.listening_is_playing = false;
         let is_tts_cache_file = is_owned_tts_cache_file(&self.paths.tts_cache_dir, &failed_path);
         if is_tts_cache_file {
             if let Ok(mut hybrid) = self.hybrid_audio.lock() {
@@ -282,7 +282,7 @@ impl AppState {
                                 });
                                 self.settings.tts_state.notice = None;
                                 self.settings.tts_state.active_line_idx = line_idx;
-                                self.listening_is_playing = true;
+                                self.practice.listening_is_playing = true;
                             }
                             Err(e) => {
                                 self.settings.active_tts_playback = Some(ActiveTtsPlayback {
@@ -443,7 +443,7 @@ impl AppState {
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             hybrid.pause_for_tts();
         }
-        self.listening_is_playing = false;
+        self.practice.listening_is_playing = false;
         match origin {
             SpeakOrigin::Single
             | SpeakOrigin::OnlineFallback { .. }
@@ -482,7 +482,7 @@ impl AppState {
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             hybrid.pause_for_tts();
         }
-        self.listening_is_playing = false;
+        self.practice.listening_is_playing = false;
         if matches!(origin, SpeakOrigin::Lines) {
             self.settings.tts_state.active_line_idx = Some(0);
         }
@@ -552,7 +552,7 @@ impl AppState {
                 self.settings.tts_state.local_tts_is_active = is_active;
                 self.settings.tts_state.active_word = active_word;
                 self.settings.tts_state.active_sentence = active_sentence;
-                if active_line_idx.is_some() || !self.listening_is_playing {
+                if active_line_idx.is_some() || !self.practice.listening_is_playing {
                     self.settings.tts_state.active_line_idx = active_line_idx;
                 }
             }
@@ -594,7 +594,7 @@ impl AppState {
                         self.settings.tts_state.local_tts_is_active = false;
                         self.settings.tts_state.active_word = None;
                         self.settings.tts_state.active_sentence = None;
-                        if !self.listening_is_playing {
+                        if !self.practice.listening_is_playing {
                             self.settings.tts_state.active_line_idx = None;
                         }
                         if seq < self.settings.local_tts_notice_watermark_seq {
@@ -650,7 +650,7 @@ impl AppState {
                 self.settings.tts_state.local_tts_is_active = false;
                 self.settings.tts_state.active_word = None;
                 self.settings.tts_state.active_sentence = None;
-                if !self.listening_is_playing {
+                if !self.practice.listening_is_playing {
                     self.settings.tts_state.active_line_idx = None;
                 }
                 if seq < self.settings.local_tts_notice_watermark_seq {
@@ -669,7 +669,7 @@ impl AppState {
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             hybrid.stop_all();
         }
-        self.listening_is_playing = false;
+        self.practice.listening_is_playing = false;
         self.settings.active_tts_playback = None;
         self.settings.tts_state.active_line_idx = None;
         self.settings.tts_state.active_word = None;

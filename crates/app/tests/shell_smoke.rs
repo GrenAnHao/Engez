@@ -63,7 +63,7 @@ fn builds_shell_for_every_route_and_inline_panel_state() {
         let _ = build_shell(&state, &ui);
     }
 
-    assert!(!state.listening_is_playing);
+    assert!(!state.practice.listening_is_playing);
     assert!(state.paths.db_path.exists());
     assert!(state.paths.audio_dir.is_dir());
 }
@@ -112,7 +112,7 @@ fn builds_views_with_long_dynamic_copy_and_popover_phrases() {
         created_at: 0,
     };
     state.curriculum.curriculum_units.push(unit.clone());
-    state.graded_reader_unit_id = Some(unit.id.clone());
+    state.practice.graded_reader_unit_id = Some(unit.id.clone());
     state.wordbook.word_states.insert(
         "supercalifragilistic".to_owned(),
         UserWordState {

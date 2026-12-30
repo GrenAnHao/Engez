@@ -39,7 +39,7 @@ fn new_state_with_preset_config(root: &Path) -> AppState {
     }
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     state
 }
 

@@ -116,6 +116,19 @@ impl AppState {
         self.wordbook.word_state(lemma)
     }
 
+    pub(crate) fn apply_wordbook_snapshot_slice(
+        &mut self,
+        wordbooks: Vec<Wordbook>,
+        active_wordbook_progress: Option<WordbookProgress>,
+        active_wordbook_batch: Vec<LexiconEntry>,
+        word_states: HashMap<String, UserWordState>,
+    ) {
+        self.wordbook.wordbooks = wordbooks;
+        self.wordbook.active_wordbook_progress = active_wordbook_progress;
+        self.wordbook.active_wordbook_batch = active_wordbook_batch;
+        self.wordbook.word_states = word_states;
+    }
+
     pub(crate) fn handle_wordbook_event(&mut self, ev: WordbookEvent) {
         match ev {
             WordbookEvent::BatchLoaded {

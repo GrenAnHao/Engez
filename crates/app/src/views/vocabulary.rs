@@ -80,6 +80,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         )
     } else {
         let material_titles: std::collections::HashMap<uuid::Uuid, &str> = s
+            .practice
             .materials
             .iter()
             .map(|m| (m.id, m.title.as_str()))

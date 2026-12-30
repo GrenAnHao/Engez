@@ -132,6 +132,20 @@ impl RoleplayState {
 }
 
 impl AppState {
+    pub(crate) fn apply_roleplay_snapshot_slice(
+        &mut self,
+        dialogue_sessions: Vec<DialogueSession>,
+    ) {
+        self.roleplay.dialogue_sessions = dialogue_sessions;
+    }
+
+    pub(crate) fn handle_roleplay_error(&mut self, message: &str, retryable: bool) {
+        self.roleplay.reply_status = AsyncStatus::Error {
+            message: message.to_owned(),
+            retryable,
+        };
+    }
+
     pub(crate) fn handle_roleplay_event(&mut self, ev: RoleplayEvent) {
         match ev {
             RoleplayEvent::SessionStarted {
@@ -334,6 +348,7 @@ impl AppState {
             .collect();
         let recent_mistakes: Vec<String> = self
             .mistakes
+            .items
             .iter()
             .filter(|m| !m.resolved)
             .take(5)
@@ -510,10 +525,10 @@ impl AppState {
             .await;
             match res {
                 Ok(Ok((mistake_count, card_created))) => {
-                    let _ = tx.send(AppEvent::MistakesSaved {
+                    let _ = tx.send(AppEvent::Mistakes(crate::mistakes::MistakeEvent::Saved {
                         mistake_count,
                         card_created,
-                    });
+                    }));
                 }
                 Ok(Err(message)) => {
                     let _ = tx.send(AppEvent::Roleplay(RoleplayEvent::IssueSaveFailed {
@@ -572,15 +587,15 @@ impl AppState {
     }
 
     pub fn roleplay_toggle_recording(&mut self) {
-        if self.speaking_is_recording {
+        if self.practice.speaking_is_recording {
             let stop_res = self
                 .hybrid_audio
                 .lock()
                 .map_err(|e| e.to_string())
                 .and_then(|mut h| h.audio_mut().stop_recording().map_err(|e| e.to_string()));
             self.recording_owner = None;
-            self.speaking_is_recording = false;
-            self.speaking_recording_elapsed_ms = 0;
+            self.practice.speaking_is_recording = false;
+            self.practice.speaking_recording_elapsed_ms = 0;
             self.recorder_starting = false;
             self.recording_level = 0.0;
             match stop_res {
@@ -605,8 +620,8 @@ impl AppState {
             match start_res {
                 Ok(()) => {
                     self.recording_owner = Some(RecordingOwner::Roleplay);
-                    self.speaking_is_recording = true;
-                    self.speaking_recording_elapsed_ms = 0;
+                    self.practice.speaking_is_recording = true;
+                    self.practice.speaking_recording_elapsed_ms = 0;
                     self.recording_level = 0.0;
                 }
                 Err(e) => {

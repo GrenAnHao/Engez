@@ -21,7 +21,7 @@ fn new_state(root: &std::path::Path) -> AppState {
     let paths = AppPaths::from_root(root.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut s = AppState::new_with_paths(paths, AiConfig::default(), host);
-    s.speaking_seed_attempted = true;
+    s.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut s);
     s
 }
@@ -118,16 +118,18 @@ fn mistakes_refreshed_merges_only_mistake_fields_and_drops_stale_seq() {
     let expected_mistakes = vec![m1.clone(), m2.clone(), m_resolved.clone()];
     state
         .event_tx
-        .send(AppEvent::MistakesRefreshed(Box::new(MistakesSnapshot {
-            refresh_id: 100,
-            mistakes: expected_mistakes.clone(),
-            unresolved_mistakes_by_error_type: fresh_counts.clone(),
-        })))
+        .send(AppEvent::Mistakes(
+            english_app::mistakes::MistakeEvent::Refreshed(Box::new(MistakesSnapshot {
+                refresh_id: 100,
+                mistakes: expected_mistakes.clone(),
+                unresolved_mistakes_by_error_type: fresh_counts.clone(),
+            })),
+        ))
         .unwrap();
     state.drain_events();
 
-    assert_eq!(state.mistakes, expected_mistakes);
-    assert_eq!(state.mistakes.len(), 3);
+    assert_eq!(state.mistakes.items, expected_mistakes);
+    assert_eq!(state.mistakes.items.len(), 3);
     assert_eq!(state.stats.unresolved_mistakes_by_error_type, fresh_counts);
     assert_eq!(
         state.lexicon.items, saved_items,
@@ -152,16 +154,21 @@ fn mistakes_refreshed_merges_only_mistake_fields_and_drops_stale_seq() {
     let stale_mistake = sample_mistake("stale", Some("stale-tag"), false);
     state
         .event_tx
-        .send(AppEvent::MistakesRefreshed(Box::new(MistakesSnapshot {
-            refresh_id: 50,
-            mistakes: vec![stale_mistake],
-            unresolved_mistakes_by_error_type: BTreeMap::from([("stale-tag".to_owned(), 1usize)]),
-        })))
+        .send(AppEvent::Mistakes(
+            english_app::mistakes::MistakeEvent::Refreshed(Box::new(MistakesSnapshot {
+                refresh_id: 50,
+                mistakes: vec![stale_mistake],
+                unresolved_mistakes_by_error_type: BTreeMap::from([(
+                    "stale-tag".to_owned(),
+                    1usize,
+                )]),
+            })),
+        ))
         .unwrap();
     state.drain_events();
 
-    assert_eq!(state.mistakes.len(), 3);
-    assert!(state.mistakes.iter().all(|m| m.original != "stale"));
+    assert_eq!(state.mistakes.items.len(), 3);
+    assert!(state.mistakes.items.iter().all(|m| m.original != "stale"));
     assert_eq!(state.stats.unresolved_mistakes_by_error_type, fresh_counts);
 }
 
@@ -188,17 +195,19 @@ fn mistakes_saved_with_card_created_refreshes_cards_and_fresh_stats() {
 
     state
         .event_tx
-        .send(AppEvent::MistakesSaved {
-            mistake_count: 1,
-            card_created: true,
-        })
+        .send(AppEvent::Mistakes(
+            english_app::mistakes::MistakeEvent::Saved {
+                mistake_count: 1,
+                card_created: true,
+            },
+        ))
         .unwrap();
     state.drain_events();
 
     common::wait_until(&mut state, "cards + mistakes + stats refreshed", |s| {
         s.lexicon.cards.iter().any(|c| c.id == card.id)
             && s.lexicon.items.iter().any(|i| i.id == item.id)
-            && s.mistakes.iter().any(|m| m.id == mistake.id)
+            && s.mistakes.items.iter().any(|m| m.id == mistake.id)
             && s.stats
                 .unresolved_mistakes_by_error_type
                 .get("grammar")
@@ -216,14 +225,16 @@ fn quick_dict_failed_and_close_reset_loading_and_ignore_stale_requests() {
     state.lexicon.quick_dict.loading = true;
     let seq1 = state.lexicon.quick_dict.request_seq;
     state.loading_hint = Some("unrelated hint".to_owned());
-    state.shadowing.analysis_loading = true;
+    state.practice.shadowing.analysis_loading = true;
 
     state
         .event_tx
-        .send(AppEvent::QuickDictFailed {
-            request_seq: seq1,
-            message: "db locked".to_owned(),
-        })
+        .send(AppEvent::Lexicon(
+            english_app::lexicon::LexiconEvent::QuickDictFailed {
+                request_seq: seq1,
+                message: "db locked".to_owned(),
+            },
+        ))
         .unwrap();
     state.drain_events();
 
@@ -241,7 +252,7 @@ fn quick_dict_failed_and_close_reset_loading_and_ignore_stale_requests() {
         "QuickDictFailed must not reuse AppEvent::Error side effects"
     );
     assert!(
-        state.shadowing.analysis_loading,
+        state.practice.shadowing.analysis_loading,
         "QuickDictFailed must not clear unrelated shadowing loading flag"
     );
 
@@ -251,10 +262,12 @@ fn quick_dict_failed_and_close_reset_loading_and_ignore_stale_requests() {
     let last_toast_id = state.messages.items.last().map(|m| m.id);
     state
         .event_tx
-        .send(AppEvent::QuickDictFailed {
-            request_seq: seq1,
-            message: "stale failure".to_owned(),
-        })
+        .send(AppEvent::Lexicon(
+            english_app::lexicon::LexiconEvent::QuickDictFailed {
+                request_seq: seq1,
+                message: "stale failure".to_owned(),
+            },
+        ))
         .unwrap();
     state.drain_events();
     assert!(
@@ -276,10 +289,12 @@ fn quick_dict_failed_and_close_reset_loading_and_ignore_stale_requests() {
 
     state
         .event_tx
-        .send(AppEvent::QuickDictFailed {
-            request_seq: seq_before_close,
-            message: "late after close".to_owned(),
-        })
+        .send(AppEvent::Lexicon(
+            english_app::lexicon::LexiconEvent::QuickDictFailed {
+                request_seq: seq_before_close,
+                message: "late after close".to_owned(),
+            },
+        ))
         .unwrap();
     state.drain_events();
     assert!(!state.lexicon.quick_dict.loading);
@@ -288,18 +303,20 @@ fn quick_dict_failed_and_close_reset_loading_and_ignore_stale_requests() {
     let prior_result = state.lexicon.quick_dict.result.clone();
     state
         .event_tx
-        .send(AppEvent::QuickDictReady {
-            request_seq: seq_before_close,
-            result: QuickDictResult {
-                query: "late-result".to_owned(),
-                entry: None,
-                matched_via_lemma: None,
-                word_state: None,
-                cmu: None,
-                intonation_guide: None,
-                phrases: Vec::new(),
+        .send(AppEvent::Lexicon(
+            english_app::lexicon::LexiconEvent::QuickDictReady {
+                request_seq: seq_before_close,
+                result: Box::new(QuickDictResult {
+                    query: "late-result".to_owned(),
+                    entry: None,
+                    matched_via_lemma: None,
+                    word_state: None,
+                    cmu: None,
+                    intonation_guide: None,
+                    phrases: Vec::new(),
+                }),
             },
-        })
+        ))
         .unwrap();
     state.drain_events();
     assert_eq!(
@@ -319,31 +336,36 @@ fn phonetics_audio_ready_failure_resets_started_flag_and_retry_succeeds() {
     let dir = tempdir().unwrap();
     let mut state = new_state(dir.path());
 
-    state.phonetics.audio_extract_started = true;
-    state.phonetics.audio_ready = false;
+    state.practice.phonetics.audio_extract_started = true;
+    state.practice.phonetics.audio_ready = false;
     state
         .event_tx
-        .send(AppEvent::PhoneticsAudioReady {
-            ready: false,
-            notice: Some("模拟磁盘满".to_owned()),
-        })
+        .send(AppEvent::Practice(
+            english_app::practice::PracticeEvent::PhoneticsAudioReady {
+                ready: false,
+                notice: Some("模拟磁盘满".to_owned()),
+            },
+        ))
         .unwrap();
     state.drain_events();
 
-    assert!(!state.phonetics.audio_extract_started);
-    assert!(!state.phonetics.audio_ready);
-    assert_eq!(state.phonetics.audio_notice.as_deref(), Some("模拟磁盘满"));
+    assert!(!state.practice.phonetics.audio_extract_started);
+    assert!(!state.practice.phonetics.audio_ready);
+    assert_eq!(
+        state.practice.phonetics.audio_notice.as_deref(),
+        Some("模拟磁盘满")
+    );
 
     // Retry must pass the guard, extract real bundled clips, and mark audio_ready=true.
     state.ensure_phonetics_audio_extracted();
     assert!(
-        state.phonetics.audio_extract_started,
+        state.practice.phonetics.audio_extract_started,
         "ensure_phonetics_audio_extracted was blocked by stale started flag"
     );
     common::wait_until(&mut state, "phonetics audio extracted after retry", |s| {
-        s.phonetics.audio_ready
-            && s.phonetics.audio_extract_started
-            && s.phonetics.audio_notice.is_none()
+        s.practice.phonetics.audio_ready
+            && s.practice.phonetics.audio_extract_started
+            && s.practice.phonetics.audio_notice.is_none()
     });
 
     let mp3_count = std::fs::read_dir(&state.paths.phonetics_audio_dir)
@@ -356,26 +378,30 @@ fn phonetics_audio_ready_failure_resets_started_flag_and_retry_succeeds() {
     // A subsequent failure resets the flag again; a success keeps it true.
     state
         .event_tx
-        .send(AppEvent::PhoneticsAudioReady {
-            ready: false,
-            notice: Some("second failure".to_owned()),
-        })
+        .send(AppEvent::Practice(
+            english_app::practice::PracticeEvent::PhoneticsAudioReady {
+                ready: false,
+                notice: Some("second failure".to_owned()),
+            },
+        ))
         .unwrap();
     state.drain_events();
-    assert!(!state.phonetics.audio_extract_started);
-    assert!(!state.phonetics.audio_ready);
+    assert!(!state.practice.phonetics.audio_extract_started);
+    assert!(!state.practice.phonetics.audio_ready);
 
-    state.phonetics.audio_extract_started = true;
+    state.practice.phonetics.audio_extract_started = true;
     state
         .event_tx
-        .send(AppEvent::PhoneticsAudioReady {
-            ready: true,
-            notice: None,
-        })
+        .send(AppEvent::Practice(
+            english_app::practice::PracticeEvent::PhoneticsAudioReady {
+                ready: true,
+                notice: None,
+            },
+        ))
         .unwrap();
     state.drain_events();
-    assert!(state.phonetics.audio_extract_started);
-    assert!(state.phonetics.audio_ready);
+    assert!(state.practice.phonetics.audio_extract_started);
+    assert!(state.practice.phonetics.audio_ready);
 }
 
 fn word_state(lemma: &str, state: WordFamiliarity) -> UserWordState {

@@ -25,7 +25,7 @@ fn new_state(root: &std::path::Path) -> AppState {
     let paths = AppPaths::from_root(root.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut s = AppState::new_with_paths(paths, AiConfig::default(), host);
-    s.speaking_seed_attempted = true;
+    s.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut s);
     s
 }
@@ -232,7 +232,7 @@ fn app_zip_export_import_roundtrip_and_json_pre_import_snapshot() {
     // Import ZIP into a completely separate AppState/user_dir (different machine simulation).
     let dir_b = tempdir().unwrap();
     let mut state_b = new_state(dir_b.path());
-    assert!(state_b.materials.is_empty());
+    assert!(state_b.practice.materials.is_empty());
     state_b.import_backup_zip_from_path(zip_path.clone());
     assert!(matches!(
         state_b.backup.import_status,
@@ -243,7 +243,7 @@ fn app_zip_export_import_roundtrip_and_json_pre_import_snapshot() {
         "ZIP import done and snapshot refreshed",
         |s| {
             matches!(s.backup.import_status, AsyncStatus::Ready(_))
-                && s.materials.iter().any(|m| m.id == mat_id)
+                && s.practice.materials.iter().any(|m| m.id == mat_id)
         },
     );
     if let AsyncStatus::Ready(rep) = &state_b.backup.import_status {

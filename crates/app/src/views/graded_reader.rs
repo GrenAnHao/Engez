@@ -10,6 +10,7 @@ use crate::views::word_lookup::{cefr_tag_color, render_clickable_line};
 pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
     let active_unit = s
+        .practice
         .graded_reader_unit_id
         .as_deref()
         .and_then(|id| s.curriculum.curriculum_units.iter().find(|u| u.id == id))
@@ -44,7 +45,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                 .value(selected_val)
                                 .width(240.0)
                                 .on_choose::<AppState>(|st, val, _| {
-                                    st.graded_reader_unit_id = Some(val.to_owned());
+                                    st.practice.graded_reader_unit_id = Some(val.to_owned());
                                     st.lexicon.reader_lookup_popover = None;
                                     st.stop_all_audio();
                                 })
@@ -91,12 +92,15 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         .center_y()
                         .child(Text::new("显示中文").secondary().build(ui))
                         .child(
-                            Switch::new("gr-trans-switch", s.graded_reader_show_translation)
-                                .on_change(|st: &mut AppState| {
-                                    st.graded_reader_show_translation =
-                                        !st.graded_reader_show_translation;
-                                })
-                                .build(ui),
+                            Switch::new(
+                                "gr-trans-switch",
+                                s.practice.graded_reader_show_translation,
+                            )
+                            .on_change(|st: &mut AppState| {
+                                st.practice.graded_reader_show_translation =
+                                    !st.practice.graded_reader_show_translation;
+                            })
+                            .build(ui),
                         ),
                 ),
         ),
@@ -113,7 +117,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 line,
                 s.lexicon.reader_lookup_popover.as_ref(),
                 "gr",
-                s.graded_reader_show_translation,
+                s.practice.graded_reader_show_translation,
                 s.settings.tts_state.active_line_idx == Some(idx),
             )
         });

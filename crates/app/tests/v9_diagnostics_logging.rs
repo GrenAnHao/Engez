@@ -19,7 +19,7 @@ fn app_startup_and_async_errors_write_redacted_rolling_log_file() {
         AiConfig::default(),
         Rc::new(antd_rune::NoopHost),
     );
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
 
     let log_file = root.join("logs/english-studio.log");

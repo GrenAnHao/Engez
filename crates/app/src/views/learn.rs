@@ -17,7 +17,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let vocab_est = s.estimated_vocab();
     let due_count = s.plan.due_cards.len();
     let completed_count = s.completed_units_count();
-    let unresolved_count = s.mistakes.iter().filter(|m| !m.resolved).count();
+    let unresolved_count = s.mistakes.items.iter().filter(|m| !m.resolved).count();
     let unit_progress_vec: Vec<_> = s.curriculum.unit_progress.values().cloned().collect();
     let word_states_vec: Vec<_> = s.word_states().values().cloned().collect();
     let now_ms = now_utc_ms();
@@ -25,8 +25,8 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         now_ms,
         &s.profile,
         &s.reviews,
-        &s.speaking_sessions,
-        &s.shadowing_attempts,
+        &s.practice.speaking_sessions,
+        &s.practice.shadowing_attempts,
         &unit_progress_vec,
         &word_states_vec,
         s.today_active_study_ms(now_ms),
@@ -34,9 +34,9 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     );
 
     let show_phonetics_kickstart = !s.profile.phonetics_onboarding_done
-        && (s.profile.cefr_level == CefrLevel::A1 || s.phonetics.kickstart_opted_in);
+        && (s.profile.cefr_level == CefrLevel::A1 || s.practice.phonetics.kickstart_opted_in);
     let phonetics_kickstart = show_phonetics_kickstart.then(|| {
-        let mastered = s.phonetics.mastered_count();
+        let mastered = s.practice.phonetics.mastered_count();
         let pct = (mastered as f32 / 48.0 * 100.0).clamp(0.0, 100.0);
         elevated_card_pad(
             Card::new().key("learn-phonetics-kickstart").child(
@@ -198,9 +198,9 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     );
 
     let daily_goal_card = {
-        let mastered_ph = s.phonetics.mastered_count();
+        let mastered_ph = s.practice.phonetics.mastered_count();
         let total_ph = s.phoneme_catalog().len().max(48);
-        let shadow_total = s.shadowing_attempts.len();
+        let shadow_total = s.practice.shadowing_attempts.len();
 
         let status_tag = if goal.goal_reached {
             Tag::new("今日已达标").color(TagColor::Success).build(ui)

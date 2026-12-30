@@ -15,7 +15,7 @@ fn make_state(root: &Path, cfg: AiConfig, sources: english_ai::AiConfigSources) 
     let paths = AppPaths::from_root(root.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut s = AppState::new_with_paths_and_sources(paths, cfg, sources, host);
-    s.speaking_seed_attempted = true;
+    s.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut s);
     s
 }

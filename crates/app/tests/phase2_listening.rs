@@ -58,25 +58,28 @@ fn phase2_listening_import_dictation_and_review_card_playback() {
     let paths = AppPaths::from_root(app_dir.path().to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
 
     // 1. Import 2-minute audio + SRT.
     state.import_audio_and_subtitles("Commute Practice".to_owned(), wav_src, srt_src);
     common::wait_until(
         &mut state,
         "listening material and segments imported",
-        |s| s.listening_segments.len() == 12 && s.materials.iter().any(|m| m.audio_path.is_some()),
+        |s| {
+            s.practice.listening_segments.len() == 12
+                && s.practice.materials.iter().any(|m| m.audio_path.is_some())
+        },
     );
-    assert_eq!(state.listening_segments.len(), 12);
+    assert_eq!(state.practice.listening_segments.len(), 12);
 
-    let mat = state.materials.first().unwrap().clone();
+    let mat = state.practice.materials.first().unwrap().clone();
     let copied_audio = PathBuf::from(mat.audio_path.as_deref().unwrap());
     assert!(copied_audio.starts_with(&state.paths.audio_dir));
     assert!(copied_audio.is_file());
 
     // Selecting a material must NOT autoplay.
     state.select_listening_material(mat.id);
-    assert!(!state.listening_is_playing);
+    assert!(!state.practice.listening_is_playing);
     assert!(!state.hybrid_audio.lock().unwrap().audio().is_playing());
 
     // Rate slider updates AudioController cleanly.
@@ -84,7 +87,7 @@ fn phase2_listening_import_dictation_and_review_card_playback() {
     assert!((state.hybrid_audio.lock().unwrap().audio().rate() - 0.75).abs() < 1e-6);
 
     // 2. Dictate 10 sentences (8 exact, 2 intentionally wrong).
-    let segs = state.listening_segments.clone();
+    let segs = state.practice.listening_segments.clone();
     let mut expected_failed = 0usize;
     for (idx, seg) in segs.iter().take(10).enumerate() {
         let attempt = if idx == 2 || idx == 7 {
@@ -158,10 +161,11 @@ fn phase2_listening_import_dictation_and_review_card_playback() {
     state.route = NavRoute::Practice(english_app::PracticeTab::MyMaterials);
     state.my_materials_tab = english_app::state::MyMaterialsTab::Listening;
     let first_failed_seg = segs[2].id;
-    state.listening_dictating_segment_id = Some(first_failed_seg);
-    state.listening_dictation_edit = rune::TextEdit::new("completely wrong dictation");
+    state.practice.listening_dictating_segment_id = Some(first_failed_seg);
+    state.practice.listening_dictation_edit = rune::TextEdit::new("completely wrong dictation");
     assert_eq!(
         state
+            .practice
             .listening_dictation_last_attempt
             .get(&first_failed_seg)
             .map(String::as_str),
@@ -171,7 +175,10 @@ fn phase2_listening_import_dictation_and_review_card_playback() {
 
     state.override_listening_dictation_passed(first_failed_seg);
     assert!(matches!(
-        state.listening_segment_status.get(&first_failed_seg),
+        state
+            .practice
+            .listening_segment_status
+            .get(&first_failed_seg),
         Some(english_app::state::SegmentPracticeStatus::Passed)
     ));
     let _ = build_shell(&state, &ui);

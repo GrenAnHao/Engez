@@ -18,7 +18,7 @@ fn new_state_with_fake(root: &std::path::Path, fake: &FakeSpeech) -> AppState {
     let paths = AppPaths::from_root(root.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     state.set_tts_engine(TtsEngine::with_speech(Speech::fake(fake)));
     common::refresh_and_wait(&mut state);
     state
@@ -85,11 +85,13 @@ fn rapid_clicks_and_stop_use_sequence_watermark_without_late_overwrite() {
     let spoken_after_stop = fake.spoken().len();
     state
         .event_tx
-        .send(AppEvent::TtsFallbackLocal {
-            text: "Late fallback after stop".to_owned(),
-            reason: "在线请求超时".to_owned(),
-            line_idx: Some(5),
-        })
+        .send(AppEvent::Settings(
+            english_app::settings::SettingsEvent::TtsFallbackLocal {
+                text: "Late fallback after stop".to_owned(),
+                reason: "在线请求超时".to_owned(),
+                line_idx: Some(5),
+            },
+        ))
         .unwrap();
     state.drain_events();
     assert_eq!(state.settings.tts_state.active_line_idx, None);
@@ -211,7 +213,7 @@ fn phonetics_drill_rate_and_tts_rate_are_isolated_in_fake_speech() {
     );
 
     assert!((state.profile.tts_rate - 1.2).abs() < 1e-6);
-    assert!((state.listening_material_rate - 1.0).abs() < 1e-6);
+    assert!((state.practice.listening_material_rate - 1.0).abs() < 1e-6);
 }
 
 #[test]
@@ -234,11 +236,13 @@ fn online_fallback_combines_local_unavailability_notice_asynchronously() {
     state.settings.tts_fallback_allowed = true;
     state
         .event_tx
-        .send(AppEvent::TtsFallbackLocal {
-            text: "Fallback test sentence.".to_owned(),
-            reason: online_reason.clone(),
-            line_idx: Some(1),
-        })
+        .send(AppEvent::Settings(
+            english_app::settings::SettingsEvent::TtsFallbackLocal {
+                text: "Fallback test sentence.".to_owned(),
+                reason: online_reason.clone(),
+                line_idx: Some(1),
+            },
+        ))
         .unwrap();
     state.drain_events();
 
@@ -288,14 +292,17 @@ fn shadowing_ab_compare_and_after_ref_wait_for_local_tts_completion_across_poll(
     let fake_rec = dir.path().join("user_rec.wav");
     std::fs::write(&fake_rec, b"RIFF0000WAVE").unwrap();
     state.profile.tts_mode = TtsMode::Local;
-    state.shadowing.target_text = "Practice makes progress every single day.".to_owned();
-    state.shadowing.ref_audio_path = None;
-    state.shadowing.last_user_audio_path = Some(fake_rec);
+    state.practice.shadowing.target_text = "Practice makes progress every single day.".to_owned();
+    state.practice.shadowing.ref_audio_path = None;
+    state.practice.shadowing.last_user_audio_path = Some(fake_rec);
 
     // 1. A/B compare: immediately after dispatch (before worker thread replies), poll() must keep
     // ShadowingPhase::PlayingRefForAb instead of prematurely jumping to AbGap.
     state.shadowing_start_ab_compare();
-    assert_eq!(state.shadowing.phase, ShadowingPhase::PlayingRefForAb);
+    assert_eq!(
+        state.practice.shadowing.phase,
+        ShadowingPhase::PlayingRefForAb
+    );
     assert!(
         state.settings.tts_state.local_tts_is_active,
         "speak_local_with_origin must optimistically mark local_tts_is_active = true"
@@ -303,7 +310,7 @@ fn shadowing_ab_compare_and_after_ref_wait_for_local_tts_completion_across_poll(
     let mut tx = Tx::default();
     state.poll(0.1, &mut tx);
     assert_eq!(
-        state.shadowing.phase,
+        state.practice.shadowing.phase,
         ShadowingPhase::PlayingRefForAb,
         "poll() before worker reply must not abort A/B reference playback"
     );
@@ -315,7 +322,10 @@ fn shadowing_ab_compare_and_after_ref_wait_for_local_tts_completion_across_poll(
             .any(|u| u.text == "Practice makes progress every single day.")
     });
     state.poll(0.2, &mut tx);
-    assert_eq!(state.shadowing.phase, ShadowingPhase::PlayingRefForAb);
+    assert_eq!(
+        state.practice.shadowing.phase,
+        ShadowingPhase::PlayingRefForAb
+    );
 
     // Completing FakeSpeech transitions to AbGap on next poll().
     assert!(fake.finish_active());
@@ -324,25 +334,25 @@ fn shadowing_ab_compare_and_after_ref_wait_for_local_tts_completion_across_poll(
     });
     state.poll(0.3, &mut tx);
     assert!(
-        matches!(state.shadowing.phase, ShadowingPhase::AbGap { .. }),
+        matches!(state.practice.shadowing.phase, ShadowingPhase::AbGap { .. }),
         "expected AbGap after reference finishes, got {:?}",
-        state.shadowing.phase
+        state.practice.shadowing.phase
     );
 
     // 2. AfterRef shadowing mode: immediately after shadowing_play_reference(), poll() must stay
     // in WaitingRefEndForShadow until local TTS completes.
-    state.shadowing.phase = ShadowingPhase::Idle;
-    state.shadowing.shadow_mode_enabled = true;
-    state.shadowing.shadow_trigger_mode = ShadowingTriggerMode::AfterRef;
+    state.practice.shadowing.phase = ShadowingPhase::Idle;
+    state.practice.shadowing.shadow_mode_enabled = true;
+    state.practice.shadowing.shadow_trigger_mode = ShadowingTriggerMode::AfterRef;
     state.shadowing_play_reference();
     assert_eq!(
-        state.shadowing.phase,
+        state.practice.shadowing.phase,
         ShadowingPhase::WaitingRefEndForShadow
     );
     assert!(state.settings.tts_state.local_tts_is_active);
     state.poll(0.4, &mut tx);
     assert_eq!(
-        state.shadowing.phase,
+        state.practice.shadowing.phase,
         ShadowingPhase::WaitingRefEndForShadow,
         "poll() before worker reply must not prematurely jump to WaitingShadowDelay"
     );
@@ -352,7 +362,7 @@ fn shadowing_ab_compare_and_after_ref_wait_for_local_tts_completion_across_poll(
     });
     state.poll(0.5, &mut tx);
     assert_eq!(
-        state.shadowing.phase,
+        state.practice.shadowing.phase,
         ShadowingPhase::WaitingRefEndForShadow
     );
 
@@ -363,14 +373,14 @@ fn shadowing_ab_compare_and_after_ref_wait_for_local_tts_completion_across_poll(
     state.poll(0.6, &mut tx);
     assert!(
         matches!(
-            state.shadowing.phase,
+            state.practice.shadowing.phase,
             ShadowingPhase::WaitingShadowDelay {
                 mode: ShadowingTriggerMode::AfterRef,
                 ..
             }
         ),
         "expected WaitingShadowDelay(AfterRef) after ref completes, got {:?}",
-        state.shadowing.phase
+        state.practice.shadowing.phase
     );
 }
 
@@ -398,10 +408,12 @@ fn ai_config_saved_suppresses_stale_notice_without_blocking_active_playback_clea
     state.settings.tts_state.notice = Some("旧在线提示".to_owned());
     state
         .event_tx
-        .send(AppEvent::AiConfigSaved {
-            config: AiConfig::default(),
-            sources: AiConfigSources::default(),
-        })
+        .send(AppEvent::Settings(
+            english_app::settings::SettingsEvent::AiConfigSaved {
+                config: Box::new(AiConfig::default()),
+                sources: Box::new(AiConfigSources::default()),
+            },
+        ))
         .unwrap();
     state.drain_events();
     assert_eq!(state.settings.tts_state.notice, None);

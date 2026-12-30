@@ -23,16 +23,20 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         .iter()
         .map(|i| SelectOption::new(i.id.to_string(), truncate(&i.text, 72)))
         .collect();
-    let selected_prompt_val = s.speaking_selected_item_id.map(|id| id.to_string());
+    let selected_prompt_val = s
+        .practice
+        .speaking_selected_item_id
+        .map(|id| id.to_string());
     let selected_translation = s
+        .practice
         .speaking_selected_item_id
         .and_then(|id| s.lexicon.items.iter().find(|i| i.id == id))
         .and_then(|i| i.translation.as_deref())
         .filter(|t| !t.trim().is_empty());
 
     let mut seg_options = Vec::new();
-    for mat in &s.materials {
-        if let Some(segs) = s.segments_by_material.get(&mat.id) {
+    for mat in &s.practice.materials {
+        if let Some(segs) = s.practice.segments_by_material.get(&mat.id) {
             for seg in segs {
                 seg_options.push(SelectOption::new(
                     format!("{}|{}", mat.id, seg.id),
@@ -42,8 +46,8 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         }
     }
 
-    let has_target = !s.speaking_target_text.trim().is_empty();
-    let show_source = !has_target || s.speaking_source_open;
+    let has_target = !s.practice.speaking_target_text.trim().is_empty();
+    let show_source = !has_target || s.practice.speaking_source_open;
 
     let source_picker = show_source.then(|| {
         col()
@@ -61,7 +65,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                             .on_choose::<AppState>(|st, v, _| {
                                 if let Ok(id) = Uuid::parse_str(v) {
                                     st.select_speaking_prompt_item(id);
-                                    st.speaking_source_open = false;
+                                    st.practice.speaking_source_open = false;
                                 }
                             })
                             .build(ui),
@@ -93,21 +97,24 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     .center_y()
                     .child(Text::new("自定义").secondary().build(ui))
                     .child(
-                        Input::new("speaking-custom-input", &s.speaking_custom_prompt_edit)
-                            .placeholder("输入自定义英文目标句")
-                            .width(400.0)
-                            .on_edit(|st: &mut AppState| &mut st.speaking_custom_prompt_edit)
-                            .on_submit(|st: &mut AppState, _| {
-                                let val = st.speaking_custom_prompt_edit.text.clone();
-                                st.add_custom_speaking_prompt(val);
-                            })
-                            .build(ui),
+                        Input::new(
+                            "speaking-custom-input",
+                            &s.practice.speaking_custom_prompt_edit,
+                        )
+                        .placeholder("输入自定义英文目标句")
+                        .width(400.0)
+                        .on_edit(|st: &mut AppState| &mut st.practice.speaking_custom_prompt_edit)
+                        .on_submit(|st: &mut AppState, _| {
+                            let val = st.practice.speaking_custom_prompt_edit.text.clone();
+                            st.add_custom_speaking_prompt(val);
+                        })
+                        .build(ui),
                     )
                     .child(
                         Button::new("设为目标句")
                             .key("speaking-custom-add-btn")
                             .on_press(|st: &mut AppState| {
-                                let val = st.speaking_custom_prompt_edit.text.clone();
+                                let val = st.practice.speaking_custom_prompt_edit.text.clone();
                                 st.add_custom_speaking_prompt(val);
                             })
                             .build(ui),
@@ -116,10 +123,10 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             .child(Divider::new().build(ui))
     });
 
-    let rec_label = if s.speaking_is_recording {
+    let rec_label = if s.practice.speaking_is_recording {
         format!(
             "停止录音 ({})",
-            format_mm_ss(s.speaking_recording_elapsed_ms)
+            format_mm_ss(s.practice.speaking_recording_elapsed_ms)
         )
     } else {
         "开始录音".to_owned()
@@ -129,7 +136,8 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         .last_error
         .as_ref()
         .filter(|(sc, _, _)| {
-            *sc == ErrorScope::Speaking && !matches!(s.speaking_status, AsyncStatus::Error { .. })
+            *sc == ErrorScope::Speaking
+                && !matches!(s.practice.speaking_status, AsyncStatus::Error { .. })
         })
         .map(|(_, msg, _)| {
             Alert::new(msg)
@@ -146,22 +154,22 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 .build(ui)
         });
 
-    let has_status_detail = !matches!(s.speaking_status, AsyncStatus::Idle)
-        || s.speaking_transcript.is_some()
+    let has_status_detail = !matches!(s.practice.speaking_status, AsyncStatus::Idle)
+        || s.practice.speaking_transcript.is_some()
         || misc_error.is_some();
 
     let status_block = if has_status_detail {
         col()
             .gap(12.0)
             .child(Divider::new().build(ui))
-            .children(match &s.speaking_status {
+            .children(match &s.practice.speaking_status {
                 AsyncStatus::Loading(tip) => Some(Spin::new().spinning(true).tip(tip).build(ui)),
                 AsyncStatus::Error { message, retryable } => {
                     let mut alert = Alert::new(message)
                         .key("speaking-error-alert")
                         .alert_type(AlertType::Error)
                         .show_icon(true);
-                    if *retryable && s.pending_speaking_retry.is_some() {
+                    if *retryable && s.practice.pending_speaking_retry.is_some() {
                         alert = alert.action(
                             Button::new("重试")
                                 .key("speaking-retry-btn")
@@ -184,7 +192,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 AsyncStatus::Idle => None,
             })
             .children(misc_error)
-            .children(s.speaking_transcript.as_deref().map(|t| {
+            .children(s.practice.speaking_transcript.as_deref().map(|t| {
                 col()
                     .gap(6.0)
                     .child(Text::new("转写文本").secondary().build(ui))
@@ -222,7 +230,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     .min_w(0.0)
                     .gap(10.0)
                     .child(
-                        text(&s.speaking_target_text)
+                        text(&s.practice.speaking_target_text)
                             .font(TextStyle::new(20.0, 600.0).lh(30.0))
                             .color(theme.color_text)
                             .wrap(),
@@ -254,11 +262,11 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         Button::new(rec_label)
                             .key("speaking-record-toggle-btn")
                             .primary()
-                            .danger(s.speaking_is_recording)
+                            .danger(s.practice.speaking_is_recording)
                             .icon(&icons::AUDIO)
                             .size(ComponentSize::Large)
                             .on_press(|st: &mut AppState| {
-                                if st.speaking_is_recording {
+                                if st.practice.speaking_is_recording {
                                     if let Err(e) = st.stop_speaking_recording() {
                                         st.last_error =
                                             Some((ErrorScope::Speaking, e.clone(), false));
@@ -272,19 +280,23 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                             .build(ui),
                     )
                     .children(
-                        (s.speaking_last_audio_path.is_some() && !s.speaking_is_recording).then(
-                            || {
+                        (s.practice.speaking_last_audio_path.is_some()
+                            && !s.practice.speaking_is_recording)
+                            .then(|| {
                                 Button::new("回放上次录音")
                                     .key("speaking-replay-btn")
                                     .size(ComponentSize::Large)
                                     .on_press(|st: &mut AppState| st.play_last_speaking_recording())
                                     .build(ui)
-                            },
-                        ),
+                            }),
                     ),
             )
-            .children(s.speaking_is_recording.then(|| {
-                render_recording_level_meter(ui, s.recording_level, s.speaking_recording_elapsed_ms)
+            .children(s.practice.speaking_is_recording.then(|| {
+                render_recording_level_meter(
+                    ui,
+                    s.recording_level,
+                    s.practice.speaking_recording_elapsed_ms,
+                )
             }))
             .child(status_block)
     } else {
@@ -302,7 +314,9 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     "更换目标句"
                 })
                 .key("speaking-toggle-source")
-                .on_press(|st: &mut AppState| st.speaking_source_open = !st.speaking_source_open)
+                .on_press(|st: &mut AppState| {
+                    st.practice.speaking_source_open = !st.practice.speaking_source_open
+                })
                 .build(ui),
             )
             .child(col().gap(20.0).children(source_picker).child(target_body)),

@@ -285,7 +285,8 @@ pub fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupSt
             .map(|g| g.unit.payload.key_vocab.as_slice())
             .unwrap_or(&[])
     } else {
-        s.graded_reader_unit_id
+        s.practice
+            .graded_reader_unit_id
             .as_deref()
             .and_then(|id| s.curriculum.curriculum_units.iter().find(|u| u.id == id))
             .or_else(|| s.recommended_unit())
@@ -513,7 +514,8 @@ pub fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupSt
                     .map(|l| l.translation.trim().to_owned())
             })
             .or_else(|| {
-                s.segments_by_material
+                s.practice
+                    .segments_by_material
                     .values()
                     .flat_map(|segs| segs.iter())
                     .find(|seg| {

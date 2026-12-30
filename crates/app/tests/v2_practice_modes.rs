@@ -65,7 +65,7 @@ fn wordbook_graded_reader_listening_and_library_flows() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
 
     let fake = FakeSpeech::new();
     fake.set_voices(vec![
@@ -292,6 +292,7 @@ fn wordbook_graded_reader_listening_and_library_flows() {
     // then resolve it so the library resolution test below isolates m1 and m2.
     common::wait_until(&mut state, "auto-captured listening mistake", |st| {
         st.mistakes
+            .items
             .iter()
             .any(|m| !m.resolved && m.source == Some(MistakeSource::Listening))
     });
@@ -346,19 +347,36 @@ fn wordbook_graded_reader_listening_and_library_flows() {
     }
     state.refresh_all();
     common::wait_until(&mut state, "m1 and m2 loaded into state", |st| {
-        st.mistakes.iter().any(|m| m.id == m1.id && !m.resolved)
-            && st.mistakes.iter().any(|m| m.id == m2.id && !m.resolved)
-            && st.mistakes.iter().filter(|m| !m.resolved).count() == 2
+        st.mistakes
+            .items
+            .iter()
+            .any(|m| m.id == m1.id && !m.resolved)
+            && st
+                .mistakes
+                .items
+                .iter()
+                .any(|m| m.id == m2.id && !m.resolved)
+            && st.mistakes.items.iter().filter(|m| !m.resolved).count() == 2
     });
 
     state.open_library(LibraryTab::Mistakes);
     state.resolve_mistake(m1.id);
     common::wait_until(&mut state, "mistake m1 resolved", |st| {
-        st.mistakes.iter().any(|m| m.id == m1.id && m.resolved)
-            && st.mistakes.iter().any(|m| m.id == m2.id && !m.resolved)
-            && st.mistakes.iter().filter(|m| !m.resolved).count() == 1
+        st.mistakes
+            .items
+            .iter()
+            .any(|m| m.id == m1.id && m.resolved)
+            && st
+                .mistakes
+                .items
+                .iter()
+                .any(|m| m.id == m2.id && !m.resolved)
+            && st.mistakes.items.iter().filter(|m| !m.resolved).count() == 1
     });
-    assert_eq!(state.mistakes.iter().filter(|m| !m.resolved).count(), 1);
+    assert_eq!(
+        state.mistakes.items.iter().filter(|m| !m.resolved).count(),
+        1
+    );
 
     state.launch_mistake_review_queue();
     common::wait_until(&mut state, "mistake review queue ready", |st| {
@@ -378,7 +396,7 @@ fn roleplay_supports_mocked_ai_multiturn_and_offline_no_key_mode() {
         AiConfig::default(),
         Rc::new(antd_rune::NoopHost),
     );
-    off_state.speaking_seed_attempted = true;
+    off_state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut off_state);
 
     let sc_id = off_state.roleplay.scenarios[0].id.clone();
@@ -414,7 +432,7 @@ fn roleplay_supports_mocked_ai_multiturn_and_offline_no_key_mode() {
         },
         Rc::new(antd_rune::NoopHost),
     );
-    ai_state.speaking_seed_attempted = true;
+    ai_state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut ai_state);
 
     ai_state.start_roleplay_scenario(sc_id);
@@ -450,7 +468,7 @@ fn roleplay_supports_mocked_ai_multiturn_and_offline_no_key_mode() {
         &mut ai_state,
         "roleplay mistake saved and speaking card created",
         |s| {
-            s.mistakes.len() == 1
+            s.mistakes.items.len() == 1
                 && s.lexicon
                     .cards
                     .iter()
@@ -458,7 +476,7 @@ fn roleplay_supports_mocked_ai_multiturn_and_offline_no_key_mode() {
         },
     );
 
-    assert_eq!(ai_state.mistakes.len(), 1);
+    assert_eq!(ai_state.mistakes.items.len(), 1);
     assert!(
         ai_state
             .lexicon
@@ -474,7 +492,7 @@ fn graded_listening_choice_shuffle_cloze_dual_match_tts_fallback_and_auto_meanin
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
 
     let fake = FakeSpeech::new();
     fake.set_voices(vec![
@@ -517,27 +535,27 @@ fn graded_listening_choice_shuffle_cloze_dual_match_tts_fallback_and_auto_meanin
         line_text
     );
 
-    state.graded_listening.unit_id = Some(unit.id.clone());
-    state.graded_listening.drill_mode = ListeningDrillKind::Cloze;
-    state.graded_listening.active_line_idx = Some(1);
+    state.practice.graded_listening.unit_id = Some(unit.id.clone());
+    state.practice.graded_listening.drill_mode = ListeningDrillKind::Cloze;
+    state.practice.graded_listening.active_line_idx = Some(1);
     state.submit_graded_listening_attempt(&unit, 1, missing.clone());
     assert!(matches!(
-        state.graded_listening.line_status.get(&1),
+        state.practice.graded_listening.line_status.get(&1),
         Some(SegmentPracticeStatus::Passed)
     ));
     state.submit_graded_listening_attempt(&unit, 1, line_text.clone());
     assert!(matches!(
-        state.graded_listening.line_status.get(&1),
+        state.practice.graded_listening.line_status.get(&1),
         Some(SegmentPracticeStatus::Passed)
     ));
     state.submit_graded_listening_attempt(&unit, 1, "zzz".to_owned());
     assert!(matches!(
-        state.graded_listening.line_status.get(&1),
+        state.practice.graded_listening.line_status.get(&1),
         Some(SegmentPracticeStatus::Failed(_))
     ));
     state.accept_graded_listening_override(1);
     assert!(matches!(
-        state.graded_listening.line_status.get(&1),
+        state.practice.graded_listening.line_status.get(&1),
         Some(SegmentPracticeStatus::Passed)
     ));
 
@@ -555,7 +573,7 @@ fn graded_listening_choice_shuffle_cloze_dual_match_tts_fallback_and_auto_meanin
         ListeningDrillKind::Cloze,
         ListeningDrillKind::ShortDictation,
     ] {
-        state.graded_listening.drill_mode = mode;
+        state.practice.graded_listening.drill_mode = mode;
         let _ = build_shell(&state, &ui);
     }
 
@@ -644,7 +662,7 @@ fn wordbook_quiz_first_choice_spelling_browse_and_shortcuts() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
 
     state.select_wordbook("a1-survival".to_owned());
@@ -720,7 +738,7 @@ fn reader_popover_detects_phrase_collocations_and_guided_speaking_switches_promp
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
 
     // 1. Reader popover detects unit & built-in collocation "pay by card".
@@ -731,7 +749,7 @@ fn reader_popover_detects_phrase_collocations_and_guided_speaking_switches_promp
         .find(|u| u.slug == "a1-first-cafe")
         .unwrap()
         .clone();
-    state.graded_reader_unit_id = Some(cafe.id.clone());
+    state.practice.graded_reader_unit_id = Some(cafe.id.clone());
     state.lexicon.reader_lookup_popover = Some(WordLookupState {
         surface: "card".to_owned(),
         context: "No, thank you. Can I pay by card?".to_owned(),

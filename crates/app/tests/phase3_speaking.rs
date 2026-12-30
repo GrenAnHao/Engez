@@ -133,10 +133,13 @@ fn phase3_speaking_recording_transcribe_correct_mistakes_and_resolve() {
     common::wait_until(
         &mut state,
         "speaking prompts seeded and target selected",
-        |s| !s.speaking_target_text.is_empty() && s.speaking_selected_item_id.is_some(),
+        |s| {
+            !s.practice.speaking_target_text.is_empty()
+                && s.practice.speaking_selected_item_id.is_some()
+        },
     );
-    assert!(!state.speaking_target_text.is_empty());
-    assert!(state.speaking_selected_item_id.is_some());
+    assert!(!state.practice.speaking_target_text.is_empty());
+    assert!(state.practice.speaking_selected_item_id.is_some());
     assert!(!state.hybrid_audio.lock().unwrap().audio().is_playing());
 
     // 2. Record 5 seconds via FakeMicrophone into <app_data_dir>/audio/<uuid>.wav.
@@ -160,18 +163,18 @@ fn phase3_speaking_recording_transcribe_correct_mistakes_and_resolve() {
         &mut state,
         "speaking transcript, feedback and session ready",
         |s| {
-            s.speaking_transcript.as_deref()
+            s.practice.speaking_transcript.as_deref()
                 == Some("Yesterday I go to office and make a big discuss.")
-                && matches!(&s.speaking_status, AsyncStatus::Ready(fb) if fb.issues.len() == 2)
-                && s.speaking_sessions.len() == 1
+                && matches!(&s.practice.speaking_status, AsyncStatus::Ready(fb) if fb.issues.len() == 2)
+                && s.practice.speaking_sessions.len() == 1
         },
     );
     assert_eq!(
-        state.speaking_transcript.as_deref(),
+        state.practice.speaking_transcript.as_deref(),
         Some("Yesterday I go to office and make a big discuss.")
     );
-    assert_eq!(state.speaking_sessions.len(), 1);
-    let issue_count = match &state.speaking_status {
+    assert_eq!(state.practice.speaking_sessions.len(), 1);
+    let issue_count = match &state.practice.speaking_status {
         AsyncStatus::Ready(fb) => {
             let serialized = serde_json::to_string(fb).unwrap();
             assert!(!serialized.to_ascii_lowercase().contains("phoneme"));
@@ -182,10 +185,10 @@ fn phase3_speaking_recording_transcribe_correct_mistakes_and_resolve() {
     assert_eq!(issue_count, 2);
 
     // 4. Save issues to mistakes + optionally create a speaking review card.
-    state.speaking_create_card_with_mistakes = true;
+    state.practice.speaking_create_card_with_mistakes = true;
     state.save_speaking_issues_to_mistakes();
     common::wait_until(&mut state, "speaking mistakes and review card saved", |s| {
-        s.mistakes.len() == 2
+        s.mistakes.items.len() == 2
             && s.lexicon
                 .cards
                 .iter()
@@ -204,7 +207,7 @@ fn phase3_speaking_recording_transcribe_correct_mistakes_and_resolve() {
                 == Some(1)
             && s.stats.speaking_duration_ms_today >= 4_500
     });
-    assert_eq!(state.mistakes.len(), 2);
+    assert_eq!(state.mistakes.items.len(), 2);
     assert_eq!(
         state
             .lexicon
@@ -237,19 +240,20 @@ fn phase3_speaking_recording_transcribe_correct_mistakes_and_resolve() {
     );
 
     // 5. Resolve one mistake and confirm unresolved count decreases.
-    let first_mistake_id = state.mistakes[0].id;
+    let first_mistake_id = state.mistakes.items[0].id;
     state.resolve_mistake(first_mistake_id);
     common::wait_until(
         &mut state,
         "mistake resolved and unresolved count updated",
         |s| {
             s.mistakes
+                .items
                 .iter()
                 .any(|m| m.id == first_mistake_id && m.resolved)
-                && s.mistakes.iter().filter(|m| !m.resolved).count() == 1
+                && s.mistakes.items.iter().filter(|m| !m.resolved).count() == 1
         },
     );
-    let unresolved_count = state.mistakes.iter().filter(|m| !m.resolved).count();
+    let unresolved_count = state.mistakes.items.iter().filter(|m| !m.resolved).count();
     assert_eq!(unresolved_count, 1);
 
     // 6. Render smoke check across Speaking, ReviewQueue (speaking card), Stats, and Mistakes tab.

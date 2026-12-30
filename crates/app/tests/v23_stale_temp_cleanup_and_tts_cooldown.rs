@@ -162,11 +162,11 @@ fn tts_cooldown_only_for_unrecoverable_errors_and_transient_failures_retry_immed
     // Transient timeout fallback: no cooldown, so the next click retries online TTS.
     send_ev(
         &mut state,
-        AppEvent::TtsFallbackLocal {
+        AppEvent::Settings(english_app::settings::SettingsEvent::TtsFallbackLocal {
             text: "hello".to_owned(),
             reason: "在线语音请求超时，已自动回退本地语音".to_owned(),
             line_idx: None,
-        },
+        }),
     );
     assert_eq!(
         state.settings.openai_tts_cooldown_until_ms, 0,
@@ -175,11 +175,11 @@ fn tts_cooldown_only_for_unrecoverable_errors_and_transient_failures_retry_immed
     // 429 fallback: still no cooldown.
     send_ev(
         &mut state,
-        AppEvent::TtsFallbackLocal {
+        AppEvent::Settings(english_app::settings::SettingsEvent::TtsFallbackLocal {
             text: "hello".to_owned(),
             reason: "在线语音请求过于频繁（限流），已自动回退本地语音".to_owned(),
             line_idx: None,
-        },
+        }),
     );
     assert_eq!(state.settings.openai_tts_cooldown_until_ms, 0);
 
@@ -187,11 +187,11 @@ fn tts_cooldown_only_for_unrecoverable_errors_and_transient_failures_retry_immed
     let before = english_app::state::now_utc_ms();
     send_ev(
         &mut state,
-        AppEvent::TtsFallbackLocal {
+        AppEvent::Settings(english_app::settings::SettingsEvent::TtsFallbackLocal {
             text: "hello".to_owned(),
             reason: "当前 AI 接口不支持语音合成（404），已自动改用本地语音；如需在线语音请在「成长与设置」配置支持 TTS 的接口，或将语音模式切为本地".to_owned(),
             line_idx: None,
-        },
+        }),
     );
     assert!(
         state.settings.openai_tts_cooldown_until_ms >= before + 9 * 60 * 1000,
@@ -204,11 +204,11 @@ fn tts_cooldown_only_for_unrecoverable_errors_and_transient_failures_retry_immed
     let before = english_app::state::now_utc_ms();
     send_ev(
         &mut state,
-        AppEvent::TtsFallbackLocal {
+        AppEvent::Settings(english_app::settings::SettingsEvent::TtsFallbackLocal {
             text: "hello".to_owned(),
             reason: "在线语音鉴权失败（请检查 API Key 与 TTS 权限），已自动回退本地语音".to_owned(),
             line_idx: None,
-        },
+        }),
     );
     assert!(
         state.settings.openai_tts_cooldown_until_ms >= before + 9 * 60 * 1000,
@@ -332,12 +332,12 @@ fn refresh_bounds_in_memory_reviews_to_heatmap_window_while_preserving_all_time_
     );
     state.rate_current_card(Rating::Again);
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    while state.stats.reviews_today < 2 || state.mistakes.is_empty() {
+    while state.stats.reviews_today < 2 || state.mistakes.items.is_empty() {
         assert!(
             std::time::Instant::now() < deadline,
             "timed out waiting for merged Again rating + mistake refresh (today={}, mistakes={})",
             state.stats.reviews_today,
-            state.mistakes.len()
+            state.mistakes.items.len()
         );
         state.drain_events();
         std::thread::sleep(Duration::from_millis(10));
@@ -346,7 +346,7 @@ fn refresh_bounds_in_memory_reviews_to_heatmap_window_while_preserving_all_time_
         state.stats.reviews_by_card_type.get(&CardType::Word),
         Some(&3)
     );
-    assert_eq!(state.mistakes.len(), 1);
+    assert_eq!(state.mistakes.items.len(), 1);
 }
 
 #[test]
@@ -568,7 +568,7 @@ fn superseded_memory_only_recordings_are_reclaimed_while_persisted_stay() {
 
     let unreferenced_speaking = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
     std::fs::write(&unreferenced_speaking, b"RIFF-unpersisted").unwrap();
-    state.speaking_last_audio_path = Some(unreferenced_speaking.clone());
+    state.practice.speaking_last_audio_path = Some(unreferenced_speaking.clone());
     state.select_speaking_prompt_item(item_a.id);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while unreferenced_speaking.exists() {
@@ -593,7 +593,7 @@ fn superseded_memory_only_recordings_are_reclaimed_while_persisted_stay() {
         })
         .unwrap();
     }
-    state.speaking_last_audio_path = Some(persisted_speaking.clone());
+    state.practice.speaking_last_audio_path = Some(persisted_speaking.clone());
     state.select_speaking_prompt_item(item_b.id);
     std::thread::sleep(Duration::from_millis(150));
     assert!(
@@ -946,7 +946,7 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     //    unloaded (`current_path() == None`) and reclaimed when the user switches prompt.
     let replayed_wav = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
     std::fs::write(&replayed_wav, b"RIFF-replayed-wav").unwrap();
-    state.speaking_last_audio_path = Some(replayed_wav.clone());
+    state.practice.speaking_last_audio_path = Some(replayed_wav.clone());
     {
         let mut hybrid = state.hybrid_audio.lock().unwrap();
         hybrid.audio_mut().load_audio(&replayed_wav).unwrap();
@@ -1084,12 +1084,14 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     state.review.recall.last_recording_path = Some(wav_2.clone());
     state
         .event_tx
-        .send(AppEvent::ReviewVoiceTranscribed {
-            card_id: review_card.id,
-            audio_path: wav_1.clone(),
-            transcript: "stale transcript".to_owned(),
-            asr_seq: stale_seq,
-        })
+        .send(AppEvent::Review(
+            english_app::review::ReviewEvent::ReviewVoiceTranscribed {
+                card_id: review_card.id,
+                audio_path: wav_1.clone(),
+                transcript: "stale transcript".to_owned(),
+                asr_seq: stale_seq,
+            },
+        ))
         .unwrap();
     state.drain_events();
     assert_eq!(
@@ -1140,12 +1142,14 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
         .voice_audio_path = Some(g_wav_2.clone());
     state
         .event_tx
-        .send(AppEvent::WarmupVoiceTranscribed {
-            card_id: warmup_card_id,
-            audio_path: g_wav_1.clone(),
-            transcript: "stale warmup transcript".to_owned(),
-            asr_seq: stale_g_seq,
-        })
+        .send(AppEvent::Curriculum(
+            english_app::curriculum::CurriculumEvent::WarmupVoiceTranscribed {
+                card_id: warmup_card_id,
+                audio_path: g_wav_1.clone(),
+                transcript: "stale warmup transcript".to_owned(),
+                asr_seq: stale_g_seq,
+            },
+        ))
         .unwrap();
     state.drain_events();
     assert_eq!(
@@ -1179,7 +1183,7 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     //    to SQLite after the WAV is reclaimed.
     let cancelled_wav = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
     std::fs::write(&cancelled_wav, b"RIFF-cancelled-speaking").unwrap();
-    state.speaking_last_audio_path = Some(cancelled_wav.clone());
+    state.practice.speaking_last_audio_path = Some(cancelled_wav.clone());
     state.run_speaking_pipeline(
         Some(item_a.id),
         item_a.text.clone(),
@@ -1223,10 +1227,12 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     // 5. Non-blocking #3: `AppEvent::SpeakingTargetReady` must also reclaim old unreferenced WAV.
     let target_old_wav = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
     std::fs::write(&target_old_wav, b"RIFF-target-old").unwrap();
-    state.speaking_last_audio_path = Some(target_old_wav.clone());
+    state.practice.speaking_last_audio_path = Some(target_old_wav.clone());
     state
         .event_tx
-        .send(AppEvent::SpeakingTargetReady(item_a))
+        .send(AppEvent::Practice(
+            english_app::practice::PracticeEvent::SpeakingTargetReady(Box::new(item_a)),
+        ))
         .unwrap();
     state.drain_events();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

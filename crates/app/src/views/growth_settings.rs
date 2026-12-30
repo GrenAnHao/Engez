@@ -69,9 +69,9 @@ fn render_overview(s: &AppState, ui: &UiCtx) -> El {
     let total_tracked = (known + learning + ignored).max(1);
 
     let total_phonemes = s.phoneme_catalog().len().max(48);
-    let mastered_phonemes = s.phonetics.mastered_count();
-    let practiced_phonemes = s.phonetics.practiced_count();
-    let unresolved_count = s.mistakes.iter().filter(|m| !m.resolved).count();
+    let mastered_phonemes = s.practice.phonetics.mastered_count();
+    let practiced_phonemes = s.practice.phonetics.practiced_count();
+    let unresolved_count = s.mistakes.items.iter().filter(|m| !m.resolved).count();
 
     let unit_progress_vec: Vec<_> = s.curriculum.unit_progress.values().cloned().collect();
     let day_boundary = s.current_day_boundary();
@@ -79,13 +79,16 @@ fn render_overview(s: &AppState, ui: &UiCtx) -> El {
         now_ms,
         12,
         &s.reviews,
-        &s.speaking_sessions,
-        &s.shadowing_attempts,
+        &s.practice.speaking_sessions,
+        &s.practice.shadowing_attempts,
         &unit_progress_vec,
         day_boundary,
     );
-    let shadow_summary =
-        compute_shadowing_summary_with_boundary(now_ms, &s.shadowing_attempts, day_boundary);
+    let shadow_summary = compute_shadowing_summary_with_boundary(
+        now_ms,
+        &s.practice.shadowing_attempts,
+        day_boundary,
+    );
 
     let export_btn = Button::new("导出数据")
         .key("stats-export-btn")
@@ -209,6 +212,7 @@ fn render_overview(s: &AppState, ui: &UiCtx) -> El {
 
     let phoneme_pct = (mastered_phonemes as f32 / total_phonemes as f32 * 100.0).clamp(0.0, 100.0);
     let diag_summary_text = s
+        .practice
         .phonetics
         .diagnostics
         .first()

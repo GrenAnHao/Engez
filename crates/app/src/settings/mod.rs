@@ -325,6 +325,61 @@ fn clean_non_empty(s: &str) -> Option<String> {
 }
 
 impl AppState {
+    pub(crate) fn apply_settings_snapshot_slice(
+        &mut self,
+        ecdict_attached: bool,
+        ecdict_entry_count: Option<usize>,
+        ecdict_notice: Option<String>,
+    ) {
+        self.settings.ecdict_attached = ecdict_attached;
+        self.settings.ecdict_entry_count = ecdict_entry_count;
+        if let Some(note) = ecdict_notice {
+            self.settings.settings_draft.ecdict_notice = Some((false, note));
+        }
+    }
+
+    pub(crate) fn apply_profile_snapshot_slice(&mut self, profile: Option<LearnerProfile>) {
+        if let Some(prof) = profile {
+            // A background snapshot may have read learner_profile before newer async profile
+            // saves committed. Never roll back in-memory profile with an older snapshot row.
+            if prof.updated_at >= self.profile_updated_seq_ms
+                && prof.updated_at >= self.profile.updated_at
+            {
+                self.profile_updated_seq_ms = self.profile_updated_seq_ms.max(prof.updated_at);
+                self.onboarding_completed = prof.onboarding_completed;
+                let stage = english_core::StageProfile::for_level(prof.cefr_level);
+                let level_changed = prof.cefr_level != self.profile.cefr_level;
+                let voice_changed = prof.local_tts_voice != self.profile.local_tts_voice;
+                if self.curriculum.roadmap_cefr_filter.is_none() {
+                    self.curriculum.roadmap_cefr_filter = Some(prof.cefr_level);
+                }
+                let tts_rate = prof.tts_rate.clamp(0.5, 1.5);
+                let material_rate = prof.listening_material_rate.clamp(0.5, 1.5);
+                let tts_rate_changed = (self.profile.tts_rate - tts_rate).abs() > 1e-4;
+                if !self.initial_route_resolved || level_changed {
+                    self.practice.graded_reader_show_translation = stage.show_translation_default;
+                    self.practice.graded_listening.drill_mode = stage.listening_drill;
+                    self.practice.listening_material_rate = material_rate as f32;
+                    if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+                        hybrid.audio_mut().set_rate(material_rate);
+                    }
+                }
+                if !self.initial_route_resolved || tts_rate_changed {
+                    self.settings.local_tts.client().set_rate(tts_rate);
+                }
+                if !self.initial_route_resolved || voice_changed {
+                    self.settings
+                        .local_tts
+                        .client()
+                        .set_voice(prof.local_tts_voice.clone());
+                }
+                self.profile = prof;
+            }
+        } else {
+            self.onboarding_completed = false;
+        }
+    }
+
     pub(crate) fn handle_settings_event(&mut self, ev: SettingsEvent) {
         match ev {
             SettingsEvent::ProfileSaved {
@@ -439,7 +494,7 @@ impl AppState {
                             line_idx,
                             rate,
                         });
-                        self.listening_is_playing = true;
+                        self.practice.listening_is_playing = true;
                         self.settings.tts_state.active_line_idx = line_idx;
                     }
                     Err(err_msg) => {

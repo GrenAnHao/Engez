@@ -52,7 +52,7 @@ fn lexicon_lookup_late_results_never_replace_newer_popover() {
     // Latest (seq2) arrives first and opens popover for banana.
     send_ev(
         &mut state,
-        AppEvent::LexiconLookupReady {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::LexiconLookupReady {
             surface: "banana".to_owned(),
             context: "I eat a banana".to_owned(),
             line_idx: 0,
@@ -60,7 +60,7 @@ fn lexicon_lookup_late_results_never_replace_newer_popover() {
             entry: None,
             state: None,
             request_seq: seq2,
-        },
+        }),
     );
     assert_eq!(
         state
@@ -74,7 +74,7 @@ fn lexicon_lookup_late_results_never_replace_newer_popover() {
     // Stale seq1 arrives afterwards: must NOT overwrite popover.
     send_ev(
         &mut state,
-        AppEvent::LexiconLookupReady {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::LexiconLookupReady {
             surface: "apple".to_owned(),
             context: "I eat an apple".to_owned(),
             line_idx: 0,
@@ -82,7 +82,7 @@ fn lexicon_lookup_late_results_never_replace_newer_popover() {
             entry: None,
             state: None,
             request_seq: seq1,
-        },
+        }),
     );
     assert_eq!(
         state
@@ -133,12 +133,12 @@ fn wordbook_batch_stale_seq_and_pending_known_are_filtered() {
     // Apply newer request seq2 first.
     send_ev(
         &mut state,
-        AppEvent::WordbookBatchLoaded {
+        AppEvent::Wordbook(english_app::wordbook::WordbookEvent::BatchLoaded {
             wordbook_id: "cet4-core".to_owned(),
             progress: progress_b,
             batch: Vec::new(),
             request_seq: s2,
-        },
+        }),
     );
     assert_eq!(
         state
@@ -152,12 +152,12 @@ fn wordbook_batch_stale_seq_and_pending_known_are_filtered() {
     // Late seq1 and different-wordbook events must be ignored.
     send_ev(
         &mut state,
-        AppEvent::WordbookBatchLoaded {
+        AppEvent::Wordbook(english_app::wordbook::WordbookEvent::BatchLoaded {
             wordbook_id: "cet4-core".to_owned(),
             progress: progress_a,
             batch: Vec::new(),
             request_seq: s1,
-        },
+        }),
     );
     assert_eq!(
         state
@@ -248,24 +248,24 @@ fn tts_stop_blocks_late_cached_and_fallback_audio_but_keeps_cooldown_and_notice(
     // Late online cached TTS from old generation must be ignored.
     send_ev(
         &mut state,
-        AppEvent::TtsAudioCached {
+        AppEvent::Settings(english_app::settings::SettingsEvent::TtsAudioCached {
             path: dir.path().join("nonexistent-late.mp3"),
             text: "late online audio".to_owned(),
             line_idx: Some(7),
             play_gen: old_gen,
-        },
+        }),
     );
-    assert!(!state.listening_is_playing);
+    assert!(!state.practice.listening_is_playing);
     assert_eq!(state.settings.tts_state.active_line_idx, None);
 
     // Late fallback after stop updates cooldown & notice but must NOT start local playback.
     send_ev(
         &mut state,
-        AppEvent::TtsFallbackLocal {
+        AppEvent::Settings(english_app::settings::SettingsEvent::TtsFallbackLocal {
             text: "late fallback".to_owned(),
             reason: "请求失败（404）".to_owned(),
             line_idx: None,
-        },
+        }),
     );
     assert!(state.settings.openai_tts_cooldown_until_ms > 1_700_000_000_000_i64);
     assert!(
@@ -277,7 +277,7 @@ fn tts_stop_blocks_late_cached_and_fallback_audio_but_keeps_cooldown_and_notice(
             .is_some_and(|n| n.contains("404"))
     );
     assert!(
-        !state.listening_is_playing,
+        !state.practice.listening_is_playing,
         "stop_all_audio must prevent late fallback from starting local TTS"
     );
     assert_eq!(state.settings.tts_state.active_line_idx, None);
@@ -307,12 +307,12 @@ fn ai_draft_guard_filters_stale_success_and_stale_failure_and_close_invalidate()
     // Current request s2 succeeds first.
     send_ev(
         &mut state,
-        AppEvent::AiWordExplained {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::AiWordExplained {
             word: "newword".to_owned(),
             context: "ctx".to_owned(),
-            result: exp_word("newword"),
+            result: Box::new(exp_word("newword")),
             request_seq: s2,
-        },
+        }),
     );
     assert_eq!(state.lexicon.draft_front_edit.text, "newword");
     assert!(state.lexicon.ai_draft_open);
@@ -321,20 +321,20 @@ fn ai_draft_guard_filters_stale_success_and_stale_failure_and_close_invalidate()
     // Stale s1 success and stale s1 failure arriving later must be ignored.
     send_ev(
         &mut state,
-        AppEvent::AiWordExplained {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::AiWordExplained {
             word: "oldword".to_owned(),
             context: "ctx".to_owned(),
-            result: exp_word("oldword"),
+            result: Box::new(exp_word("oldword")),
             request_seq: s1,
-        },
+        }),
     );
     send_ev(
         &mut state,
-        AppEvent::AiDraftRequestFailed {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::AiDraftRequestFailed {
             request_seq: s1,
             message: "old timeout".to_owned(),
             retryable: true,
-        },
+        }),
     );
     assert_eq!(state.lexicon.draft_front_edit.text, "newword");
     assert_eq!(format!("{:?}", state.lexicon.ai_status), status_after);
@@ -346,12 +346,12 @@ fn ai_draft_guard_filters_stale_success_and_stale_failure_and_close_invalidate()
     assert!(!state.lexicon.ai_draft_open);
     send_ev(
         &mut state,
-        AppEvent::AiWordExplained {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::AiWordExplained {
             word: "reopenword".to_owned(),
             context: "ctx".to_owned(),
-            result: exp_word("reopenword"),
+            result: Box::new(exp_word("reopenword")),
             request_seq: s3,
-        },
+        }),
     );
     assert!(
         !state.lexicon.ai_draft_open,
@@ -364,26 +364,26 @@ fn ai_draft_guard_filters_stale_success_and_stale_failure_and_close_invalidate()
     let new_explain = state.lexicon.ai_draft_guard.begin();
     send_ev(
         &mut state,
-        AppEvent::AiSentenceSplit {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::AiSentenceSplit {
             sentence: "stale sentence".to_owned(),
-            result: SentenceAnalysis {
+            result: Box::new(SentenceAnalysis {
                 original: "stale sentence".to_owned(),
                 clauses: Vec::new(),
                 key_vocab: Vec::new(),
                 translation: "过期句子".to_owned(),
-            },
+            }),
             request_seq: old_split,
-        },
+        }),
     );
     assert_ne!(state.lexicon.draft_front_edit.text, "过期句子");
     send_ev(
         &mut state,
-        AppEvent::AiWordExplained {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::AiWordExplained {
             word: "finalword".to_owned(),
             context: "ctx".to_owned(),
-            result: exp_word("finalword"),
+            result: Box::new(exp_word("finalword")),
             request_seq: new_explain,
-        },
+        }),
     );
     assert_eq!(state.lexicon.draft_front_edit.text, "finalword");
 }
@@ -425,13 +425,13 @@ fn roleplay_turn_and_session_guards_block_reentry_and_stale_replies() {
     let cur_turn_seq = state.roleplay.turn_guard.current();
     send_ev(
         &mut state,
-        AppEvent::RoleplayReplyReady {
+        AppEvent::Roleplay(english_app::roleplay::RoleplayEvent::ReplyReady {
             session_id: wrong_session,
-            user_turn: u_turn.clone(),
-            assistant_turn: a_turn.clone(),
-            reply: reply.clone(),
+            user_turn: Box::new(u_turn.clone()),
+            assistant_turn: Box::new(a_turn.clone()),
+            reply: Box::new(reply.clone()),
             request_seq: cur_turn_seq,
-        },
+        }),
     );
     assert_eq!(state.roleplay.turns.len(), turns_before);
     assert!(
@@ -444,13 +444,13 @@ fn roleplay_turn_and_session_guards_block_reentry_and_stale_replies() {
     state.roleplay.turn_guard.invalidate();
     send_ev(
         &mut state,
-        AppEvent::RoleplayReplyReady {
+        AppEvent::Roleplay(english_app::roleplay::RoleplayEvent::ReplyReady {
             session_id: session.id,
-            user_turn: u_turn,
-            assistant_turn: a_turn,
-            reply,
+            user_turn: Box::new(u_turn),
+            assistant_turn: Box::new(a_turn),
+            reply: Box::new(reply),
             request_seq: old_turn_seq,
-        },
+        }),
     );
     assert_eq!(state.roleplay.turns.len(), turns_before);
     assert!(state.roleplay.reply_status.is_loading());
@@ -473,10 +473,10 @@ fn roleplay_transcribe_stale_seq_ignored_and_fresh_transcribe_releases_loading_t
     state.roleplay.input_edit = rune::TextEdit::new("keep existing");
     send_ev(
         &mut state,
-        AppEvent::RoleplayTranscribed {
+        AppEvent::Roleplay(english_app::roleplay::RoleplayEvent::Transcribed {
             transcript: "stale transcript".to_owned(),
             seq: stale_asr_seq,
-        },
+        }),
     );
     assert_eq!(state.roleplay.input_edit.text, "keep existing");
 
@@ -487,10 +487,10 @@ fn roleplay_transcribe_stale_seq_ignored_and_fresh_transcribe_releases_loading_t
     state.roleplay.reply_status = AsyncStatus::Loading("正在转写口语录音...".to_owned());
     send_ev(
         &mut state,
-        AppEvent::RoleplayTranscribed {
+        AppEvent::Roleplay(english_app::roleplay::RoleplayEvent::Transcribed {
             transcript: "hello fresh voice".to_owned(),
             seq: fresh_seq,
-        },
+        }),
     );
     assert!(
         matches!(state.roleplay.reply_status, AsyncStatus::Error { .. }),
@@ -545,6 +545,7 @@ fn roleplay_issue_save_failure_rolls_back_and_releases_key_for_retry() {
     assert!(
         !state
             .mistakes
+            .items
             .iter()
             .any(|m| m.corrected == issue.corrected)
     );

@@ -15,7 +15,7 @@ fn new_state(root: &std::path::Path) -> AppState {
     let paths = AppPaths::from_root(root.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut s = AppState::new_with_paths(paths, AiConfig::default(), host);
-    s.speaking_seed_attempted = true;
+    s.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut s);
     s
 }
@@ -30,7 +30,7 @@ fn tts_and_material_rates_persist_and_restore_independently_across_app_reload() 
         s1.commit_listening_material_rate_preference(1.30);
         s1.commit_tts_rate_preference(0.80);
         assert!(
-            (s1.listening_material_rate - 1.30).abs() < 1e-6,
+            (s1.practice.listening_material_rate - 1.30).abs() < 1e-6,
             "TTS commit must not change material rate"
         );
         s1.commit_listening_material_rate_preference(1.20);
@@ -59,7 +59,7 @@ fn tts_and_material_rates_persist_and_restore_independently_across_app_reload() 
         |s| {
             (s.profile.tts_rate - 0.80).abs() < 1e-6
                 && (s.profile.listening_material_rate - 1.20).abs() < 1e-6
-                && (s.listening_material_rate - 1.20).abs() < 1e-6
+                && (s.practice.listening_material_rate - 1.20).abs() < 1e-6
         },
     );
     assert!(

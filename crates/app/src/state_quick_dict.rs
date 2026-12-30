@@ -147,7 +147,7 @@ impl AppState {
             .guided
             .as_ref()
             .map(|g| g.unit.id.as_str())
-            .or(self.graded_reader_unit_id.as_deref())
+            .or(self.practice.graded_reader_unit_id.as_deref())
             .or_else(|| self.recommended_unit().map(|u| u.id.as_str()));
         if let Some(aid) = active_unit_id
             && let Some(u) = self

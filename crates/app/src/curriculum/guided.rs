@@ -300,7 +300,7 @@ impl AppState {
     }
 
     pub fn guided_speaking_toggle_recording(&mut self) {
-        let guided_speaking_recording = self.speaking_is_recording
+        let guided_speaking_recording = self.practice.speaking_is_recording
             && self.recording_owner == Some(RecordingOwner::GuidedSpeaking);
         if guided_speaking_recording {
             if let Err(err) = self.guided_speaking_stop_recording() {
@@ -344,8 +344,8 @@ impl AppState {
             res.map_err(|e| format!("启动录音失败：{e}"))?;
         }
         self.recording_owner = Some(RecordingOwner::GuidedSpeaking);
-        self.speaking_is_recording = true;
-        self.speaking_recording_elapsed_ms = 0;
+        self.practice.speaking_is_recording = true;
+        self.practice.speaking_recording_elapsed_ms = 0;
         self.recording_level = 0.0;
         self.curriculum.asr_guided.cancel();
         Ok(out)
@@ -365,8 +365,8 @@ impl AppState {
         if self.recording_owner == Some(RecordingOwner::GuidedSpeaking) {
             self.recording_owner = None;
         }
-        self.speaking_is_recording = false;
-        self.speaking_recording_elapsed_ms = 0;
+        self.practice.speaking_is_recording = false;
+        self.practice.speaking_recording_elapsed_ms = 0;
         self.recording_level = 0.0;
         let path = stop_res?;
         self.finish_guided_speaking_recording(path.clone(), false);
@@ -497,8 +497,8 @@ impl AppState {
                 .ok()
                 .and_then(|mut hybrid| hybrid.audio_mut().stop_recording().ok());
             self.recording_owner = None;
-            self.speaking_is_recording = false;
-            self.speaking_recording_elapsed_ms = 0;
+            self.practice.speaking_is_recording = false;
+            self.practice.speaking_recording_elapsed_ms = 0;
             self.recording_level = 0.0;
             if let Some(path) = abandoned {
                 self.detach_and_reclaim_abandoned_recording(path);

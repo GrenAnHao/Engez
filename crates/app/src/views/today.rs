@@ -231,6 +231,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         let mat_id = seg.material_id;
                         let seg_id = seg.id;
                         let mat_title = s
+                            .practice
                             .materials
                             .iter()
                             .find(|m| m.id == mat_id)

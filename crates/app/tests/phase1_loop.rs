@@ -64,7 +64,7 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
 
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, ai_cfg, host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
 
     // 1. Import ~300-word seed article.
     let article_path = seed_dir().join("sample_article.txt");
@@ -74,11 +74,11 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
 
     state.import_text_file(&article_path);
     common::wait_until(&mut state, "imported text material in state", |s| {
-        s.materials.len() == 1
+        s.practice.materials.len() == 1
     });
-    assert_eq!(state.materials.len(), 1);
-    let mat_id = state.materials[0].id;
-    state.active_material_id = Some(mat_id);
+    assert_eq!(state.practice.materials.len(), 1);
+    let mat_id = state.practice.materials[0].id;
+    state.practice.active_material_id = Some(mat_id);
 
     // 2. AI explain word — MUST NOT auto-create a card before explicit edit-before-save.
     state.set_reader_selection(

@@ -494,12 +494,12 @@ pub fn render_ai_explain_card(s: &AppState, ui: &UiCtx) -> Option<El> {
 
 /// Full-width inline feedback card for speaking recording analysis.
 pub fn render_speaking_feedback_card(s: &AppState, ui: &UiCtx) -> Option<El> {
-    if matches!(s.speaking_status, AsyncStatus::Idle) {
+    if matches!(s.practice.speaking_status, AsyncStatus::Idle) {
         return None;
     }
     let theme = ui.theme();
 
-    let body = match &s.speaking_status {
+    let body = match &s.practice.speaking_status {
         AsyncStatus::Idle => return None,
         AsyncStatus::Loading(tip) => Spin::new().spinning(true).tip(tip).build(ui),
         AsyncStatus::Error { message, retryable } => {
@@ -507,7 +507,7 @@ pub fn render_speaking_feedback_card(s: &AppState, ui: &UiCtx) -> Option<El> {
                 .key("right-speaking-error-alert")
                 .alert_type(AlertType::Error)
                 .show_icon(true);
-            if *retryable && s.pending_speaking_retry.is_some() {
+            if *retryable && s.practice.pending_speaking_retry.is_some() {
                 alert = alert.action(
                     Button::new("重试")
                         .key("right-speaking-retry-btn")
@@ -586,12 +586,12 @@ pub fn render_speaking_feedback_card(s: &AppState, ui: &UiCtx) -> Option<El> {
                         .child(
                             Checkbox::new(
                                 "speaking-gen-card-chk",
-                                s.speaking_create_card_with_mistakes,
+                                s.practice.speaking_create_card_with_mistakes,
                             )
                             .label("同步生成 speaking 复习卡片")
                             .on_change(|st: &mut AppState| {
-                                st.speaking_create_card_with_mistakes =
-                                    !st.speaking_create_card_with_mistakes;
+                                st.practice.speaking_create_card_with_mistakes =
+                                    !st.practice.speaking_create_card_with_mistakes;
                             })
                             .build(ui),
                         )

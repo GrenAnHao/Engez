@@ -1,15 +1,75 @@
 pub mod executor;
 pub mod recall;
+pub mod standalone;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
-use english_core::{DailyPlan, WarmupChallenge};
+use english_core::{Card, DailyPlan, Mistake, WarmupChallenge};
+use uuid::Uuid;
 
 pub use executor::PersistRatingOutcome;
 pub use recall::{
     DistractorPolicy, PendingRating, PromptSnapshot, RatingAdvanceTiming, RatingPersistJob,
     RecallContext, RecallEffect, RecallHost, RecallPolicy, RecallSession,
 };
+
+use crate::state::{AppState, NavRoute};
+
+/// Domain-owned events for active-recall rating settlement, voice transcription, and mistake queues.
+#[derive(Debug, Clone)]
+pub enum ReviewEvent {
+    CardRated {
+        card_id: Uuid,
+        next_due_ms: i64,
+        requeue_card: Option<Card>,
+        from_review_queue: bool,
+        captured_mistake: Option<Mistake>,
+    },
+    CardRatingFailed {
+        card_id: Uuid,
+        message: String,
+    },
+    RatingSettled {
+        host: RecallHost,
+        card_id: Uuid,
+        session_epoch: u64,
+        attempt_id: u64,
+        applied_optimistically: bool,
+        captured_mistake: Option<Mistake>,
+        result: Result<i64, String>,
+    },
+    RecallVoiceTranscribed {
+        host: RecallHost,
+        session_epoch: u64,
+        seq: u64,
+        card_id: Uuid,
+        audio_path: PathBuf,
+        transcript: String,
+    },
+    RecallAsrCancelled {
+        host: RecallHost,
+        session_epoch: u64,
+        seq: u64,
+    },
+    RecallVoiceTranscribeFailed {
+        host: RecallHost,
+        session_epoch: u64,
+        seq: u64,
+        card_id: Uuid,
+        message: String,
+        retryable: bool,
+    },
+    MistakeQueueReady {
+        cards: Vec<Card>,
+    },
+    ReviewVoiceTranscribed {
+        card_id: Uuid,
+        audio_path: PathBuf,
+        transcript: String,
+        asr_seq: u64,
+    },
+}
 
 /// Domain-owned state for standalone active-recall review (daily queue & mistake-focused queue).
 #[derive(Debug, Clone)]
@@ -57,6 +117,107 @@ impl ReviewDomainState {
         }
         effects.extend(self.recall.prune_to_existing_cards(ctx));
         effects
+    }
+}
+
+impl AppState {
+    pub(crate) fn handle_review_event(&mut self, event: ReviewEvent) {
+        match event {
+            ReviewEvent::CardRated {
+                card_id,
+                next_due_ms,
+                requeue_card,
+                from_review_queue,
+                captured_mistake,
+            } => {
+                self.apply_legacy_card_rated(
+                    card_id,
+                    next_due_ms,
+                    requeue_card,
+                    from_review_queue,
+                    captured_mistake,
+                );
+            }
+            ReviewEvent::CardRatingFailed { card_id, message } => {
+                self.apply_legacy_card_rating_failed(card_id, message);
+            }
+            ReviewEvent::RatingSettled {
+                host,
+                card_id,
+                session_epoch,
+                attempt_id,
+                applied_optimistically: _,
+                captured_mistake,
+                result,
+            } => {
+                self.apply_recall_rating_settled(
+                    host,
+                    card_id,
+                    session_epoch,
+                    attempt_id,
+                    captured_mistake,
+                    result,
+                );
+            }
+            ReviewEvent::RecallVoiceTranscribed {
+                host,
+                session_epoch,
+                seq,
+                card_id,
+                audio_path,
+                transcript,
+            } => {
+                self.apply_recall_voice_transcribed(
+                    host,
+                    session_epoch,
+                    seq,
+                    card_id,
+                    audio_path,
+                    transcript,
+                );
+            }
+            ReviewEvent::RecallAsrCancelled {
+                host,
+                session_epoch,
+                seq,
+            } => {
+                self.apply_recall_asr_cancelled(host, session_epoch, seq);
+            }
+            ReviewEvent::RecallVoiceTranscribeFailed {
+                host,
+                session_epoch,
+                seq,
+                card_id,
+                message,
+                retryable,
+            } => {
+                self.apply_recall_voice_failed(
+                    host,
+                    session_epoch,
+                    seq,
+                    card_id,
+                    message,
+                    retryable,
+                );
+            }
+            ReviewEvent::MistakeQueueReady { cards } => {
+                self.set_standalone_review_queue(cards);
+                self.navigate(NavRoute::ReviewQueue);
+                self.messages.success("已加载未解决错题专项复习队列");
+            }
+            ReviewEvent::ReviewVoiceTranscribed {
+                card_id,
+                audio_path,
+                transcript,
+                asr_seq,
+            } => {
+                if !self.review.recall.voice_slot.is_active(asr_seq) {
+                    self.reclaim_unreferenced_owned_recordings([audio_path]);
+                    return;
+                }
+                self.apply_review_voice_transcript(card_id, audio_path, transcript);
+            }
+        }
     }
 }
 

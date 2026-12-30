@@ -21,7 +21,7 @@ fn new_state(root: &std::path::Path) -> AppState {
     let paths = AppPaths::from_root(root.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut s = AppState::new_with_paths(paths, AiConfig::default(), host);
-    s.speaking_seed_attempted = true;
+    s.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut s);
     s
 }
@@ -63,11 +63,13 @@ fn stale_profile_saved_and_stale_snapshots_cannot_roll_back_newer_in_memory_stat
     // Inject a LATE-arriving ProfileSaved from an older save (smaller updated_at, model = tts-1).
     state
         .event_tx
-        .send(AppEvent::ProfileSaved {
-            profile: stale_profile,
-            toast: Some("旧保存提示".to_owned()),
-            refresh: false,
-        })
+        .send(AppEvent::Settings(
+            english_app::settings::SettingsEvent::ProfileSaved {
+                profile: Box::new(stale_profile),
+                toast: Some("旧保存提示".to_owned()),
+                refresh: false,
+            },
+        ))
         .unwrap();
     state.drain_events();
     assert_eq!(
@@ -194,11 +196,13 @@ fn mistakes_refreshed_never_overwrites_newer_cards_plan_or_recall_draft() {
     let counts_new = BTreeMap::from([("grammar".to_owned(), 1usize)]);
     state
         .event_tx
-        .send(AppEvent::MistakesRefreshed(Box::new(MistakesSnapshot {
-            refresh_id: 201,
-            mistakes: vec![m_new.clone()],
-            unresolved_mistakes_by_error_type: counts_new.clone(),
-        })))
+        .send(AppEvent::Mistakes(
+            english_app::mistakes::MistakeEvent::Refreshed(Box::new(MistakesSnapshot {
+                refresh_id: 201,
+                mistakes: vec![m_new.clone()],
+                unresolved_mistakes_by_error_type: counts_new.clone(),
+            })),
+        ))
         .unwrap();
     // Follow immediately with a stale lower-refresh_id MistakesRefreshed (#50).
     let m_stale = english_app::state_mistakes::new_mistake(
@@ -214,16 +218,21 @@ fn mistakes_refreshed_never_overwrites_newer_cards_plan_or_recall_draft() {
     );
     state
         .event_tx
-        .send(AppEvent::MistakesRefreshed(Box::new(MistakesSnapshot {
-            refresh_id: 50,
-            mistakes: vec![m_stale],
-            unresolved_mistakes_by_error_type: BTreeMap::from([("spelling".to_owned(), 9usize)]),
-        })))
+        .send(AppEvent::Mistakes(
+            english_app::mistakes::MistakeEvent::Refreshed(Box::new(MistakesSnapshot {
+                refresh_id: 50,
+                mistakes: vec![m_stale],
+                unresolved_mistakes_by_error_type: BTreeMap::from([(
+                    "spelling".to_owned(),
+                    9usize,
+                )]),
+            })),
+        ))
         .unwrap();
     state.drain_events();
 
     // Mistakes updated from #201 (ignoring stale #50).
-    assert_eq!(state.mistakes, vec![m_new]);
+    assert_eq!(state.mistakes.items, vec![m_new]);
     assert_eq!(state.stats.unresolved_mistakes_by_error_type, counts_new);
 
     // Cards, plan, review stats, standalone queue, and active recall draft untouched.
@@ -445,5 +454,95 @@ fn deleted_card_not_resurrected_by_stale_snapshot_or_optimistic_rollback() {
             .map(|c| c.id)
             .collect::<Vec<_>>(),
         vec![c2.id]
+    );
+}
+
+#[test]
+fn domain_consolidation_guards_state_v2_review_engine_apply_event_and_app_event() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    // 1. Version-bucketed `state_v2.rs` must contain zero `impl AppState` blocks (only compat re-exports).
+    let state_v2 = std::fs::read_to_string(manifest_dir.join("src/state_v2.rs")).unwrap();
+    assert!(
+        !state_v2.contains("impl AppState"),
+        "src/state_v2.rs must not contain impl AppState blocks after ARCH-1 domain consolidation"
+    );
+
+    // 2. Legacy `review_engine.rs` has been removed and folded into `src/review/standalone.rs`.
+    assert!(
+        !manifest_dir.join("src/review_engine.rs").exists(),
+        "src/review_engine.rs should be removed (migrated to src/review/standalone.rs)"
+    );
+    assert!(manifest_dir.join("src/review/standalone.rs").is_file());
+
+    // 3. `AppState::apply_event` stays a concise top-level router (< 150 lines).
+    let state_rs = std::fs::read_to_string(manifest_dir.join("src/state.rs")).unwrap();
+    let apply_start = state_rs
+        .lines()
+        .position(|l| l.trim_start().starts_with("fn apply_event("))
+        .expect("fn apply_event must exist in src/state.rs");
+    let mut brace_depth = 0usize;
+    let mut seen_open = false;
+    let mut apply_lines = 0usize;
+    for line in state_rs.lines().skip(apply_start) {
+        apply_lines += 1;
+        for ch in line.chars() {
+            if ch == '{' {
+                brace_depth += 1;
+                seen_open = true;
+            } else if ch == '}' {
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+        }
+        if seen_open && brace_depth == 0 {
+            break;
+        }
+    }
+    assert!(
+        apply_lines < 150,
+        "AppState::apply_event must remain < 150 lines, got {apply_lines}"
+    );
+
+    // 4. Top-level `AppEvent` converges to 9 domain sub-events + shell/lifecycle variants (<= 20).
+    let events_rs = std::fs::read_to_string(manifest_dir.join("src/events.rs")).unwrap();
+    let enum_start = events_rs
+        .find("pub enum AppEvent {")
+        .expect("pub enum AppEvent must exist in src/events.rs");
+    let enum_body = &events_rs[enum_start..];
+    let enum_end = enum_body
+        .find("\n}\n")
+        .expect("AppEvent enum closing brace");
+    let enum_block = &enum_body[..enum_end];
+    for domain_variant in [
+        "Review(ReviewEvent)",
+        "Curriculum(CurriculumEvent)",
+        "Mistakes(MistakeEvent)",
+        "Wordbook(WordbookEvent)",
+        "Lexicon(LexiconEvent)",
+        "Roleplay(RoleplayEvent)",
+        "Practice(PracticeEvent)",
+        "Backup(BackupEvent)",
+        "Settings(SettingsEvent)",
+    ] {
+        assert!(
+            enum_block.contains(domain_variant),
+            "AppEvent missing domain sub-event wrapper: {domain_variant}"
+        );
+    }
+    let top_level_variants = enum_block
+        .lines()
+        .skip(1)
+        .filter(|line| {
+            let trimmed = line.trim();
+            line.starts_with("    ")
+                && !line.starts_with("        ")
+                && !trimmed.is_empty()
+                && !trimmed.starts_with("//")
+                && !trimmed.starts_with('}')
+        })
+        .count();
+    assert!(
+        top_level_variants <= 20,
+        "AppEvent must stay converged to 9 domain + shell variants, got {top_level_variants}"
     );
 }

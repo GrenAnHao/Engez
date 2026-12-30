@@ -12,7 +12,7 @@ Status: implemented
 ## Decision
 
 1. **画像单调时间戳水位线 + 乐观同步镜像 + 双入口时间戳围栏**：
-   - `save_learner_profile_opts`（`crates/app/src/state_v2.rs`）在计算 `ts = max(now_utc_ms(), profile_updated_seq_ms + 1)` 后，立即 `self.profile = profile.clone()` 把带该单调时间戳的最新画像镜像到内存（所有偏好 setter 本就同步改单字段，这一行让 `self.profile` 与在途最新写库对象完全一致，也把 `self.profile.updated_at` 同步推到 T4；`go_learn` 只负责切路由，不受影响）。
+   - `save_learner_profile_opts`（`crates/app/src/settings/mod.rs`）在计算 `ts = max(now_utc_ms(), profile_updated_seq_ms + 1)` 后，立即 `self.profile = profile.clone()` 把带该单调时间戳的最新画像镜像到内存（所有偏好 setter 本就同步改单字段，这一行让 `self.profile` 与在途最新写库对象完全一致，也把 `self.profile.updated_at` 同步推到 T4；`go_learn` 只负责切路由，不受影响）。
    - `ProfileSaved` 守卫恢复使用单比较 `profile.updated_at >= self.profile.updated_at`：由于 `self.profile.updated_at` 已在派发时推进到 T4，任何旧 T1–T3 的 `ProfileSaved` 都只跳过**画像字段覆盖**（`self.profile`/`onboarding_completed`/`roadmap_cefr_filter`/`v1_upgrade_banner` 不动），而其 `toast_keyed("profile-saved", ...)` 原地更新同 key toast（绝不堆叠）与 `if refresh { self.refresh_all(); }` **照常执行**——保持既有「快速连续切 CEFR 也完成两次刷新且 toast 只有一条」的契约。
    - `SnapshotLoaded` 中的画像块加外层条件 `prof.updated_at >= self.profile_updated_seq_ms && prof.updated_at >= self.profile.updated_at`：只有快照里读出的画像不比任何已派发保存或内存画像旧时才覆盖画像与联动引擎参数；若快照是旧的就保留内存新画像，且不回退 `profile_updated_seq_ms`（材料、卡片等其他非画像快照字段照常刷新）。
 2. **三个后台列表刷新通道各自独立单调 `refresh_id`**：

@@ -21,7 +21,7 @@ fn renders_all_48_vocal_tract_diagrams_and_all_phonetics_sub_views() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
 
     let theme = state.theme();
@@ -48,22 +48,23 @@ fn renders_all_48_vocal_tract_diagrams_and_all_phonetics_sub_views() {
 
     // Chart view (monophthongs, diphthongs, consonants, CN priority highlight).
     state.route = NavRoute::Practice(PracticeTab::Phonetics);
-    state.phonetics.sub_tab = PhoneticsSubTab::Chart;
-    state.phonetics.chart_tab = PhonemeChartTab::Vowels;
-    state.phonetics.vowel_mode = VowelChartMode::Monophthongs;
+    state.practice.phonetics.sub_tab = PhoneticsSubTab::Chart;
+    state.practice.phonetics.chart_tab = PhonemeChartTab::Vowels;
+    state.practice.phonetics.vowel_mode = VowelChartMode::Monophthongs;
     let _ = build_shell(&state, &ui);
-    state.phonetics.vowel_mode = VowelChartMode::Diphthongs;
-    state.phonetics.selected_phoneme_id = "ey".to_owned();
+    state.practice.phonetics.vowel_mode = VowelChartMode::Diphthongs;
+    state.practice.phonetics.selected_phoneme_id = "ey".to_owned();
     let _ = build_shell(&state, &ui);
-    state.phonetics.chart_tab = PhonemeChartTab::Consonants;
-    state.phonetics.cn_priority_only = true;
-    state.phonetics.selected_phoneme_id = "th".to_owned();
+    state.practice.phonetics.chart_tab = PhonemeChartTab::Consonants;
+    state.practice.phonetics.cn_priority_only = true;
+    state.practice.phonetics.selected_phoneme_id = "th".to_owned();
     let _ = build_shell(&state, &ui);
 
     // Minimal pairs: curated packs, wrong-answer side-by-side contrast, custom pair, weak review.
     state.start_minimal_pair_pack("cn-dental-fricative");
     let _ = build_shell(&state, &ui);
     let expected = state
+        .practice
         .phonetics
         .session
         .as_ref()
@@ -73,41 +74,43 @@ fn renders_all_48_vocal_tract_diagrams_and_all_phonetics_sub_views() {
         .correct_choice;
     state.submit_minimal_pair_choice(1 - expected); // intentional wrong answer
     common::wait_until(&mut state, "confusion recorded", |s| {
-        !s.phonetics.confusions.is_empty()
+        !s.practice.phonetics.confusions.is_empty()
     });
     let _ = build_shell(&state, &ui);
-    assert!(!state.phonetics.confusions.is_empty());
+    assert!(!state.practice.phonetics.confusions.is_empty());
 
     // Custom pair mode (real CMUdict pairs + empty notice fallback).
     state.start_custom_minimal_pairs("ih", "iy");
-    assert!(state.phonetics.session.is_some());
-    assert!(state.phonetics.custom_empty_notice.is_none());
+    assert!(state.practice.phonetics.session.is_some());
+    assert!(state.practice.phonetics.custom_empty_notice.is_none());
     let _ = build_shell(&state, &ui);
     state.start_custom_minimal_pairs("ih", "ih");
-    assert!(state.phonetics.custom_empty_notice.is_some());
+    assert!(state.practice.phonetics.custom_empty_notice.is_some());
     let _ = build_shell(&state, &ui);
 
     // Weak review mode picks up the wrong answer recorded above.
-    state.phonetics.pair_source_tab = MinimalPairSourceTab::WeakReview;
+    state.practice.phonetics.pair_source_tab = MinimalPairSourceTab::WeakReview;
     state.start_weak_confusion_review();
-    assert!(state.phonetics.session.is_some());
+    assert!(state.practice.phonetics.session.is_some());
     let _ = build_shell(&state, &ui);
 
     // Diagnostic start, in-progress question, and finished result report.
-    state.phonetics.sub_tab = PhoneticsSubTab::Diagnostic;
-    state.phonetics.diagnostic_engine = None;
-    state.phonetics.diagnostic_summary = None;
+    state.practice.phonetics.sub_tab = PhoneticsSubTab::Diagnostic;
+    state.practice.phonetics.diagnostic_engine = None;
+    state.practice.phonetics.diagnostic_summary = None;
     let _ = build_shell(&state, &ui);
 
     state.start_phonetics_diagnostic(false);
     let _ = build_shell(&state, &ui);
     while state
+        .practice
         .phonetics
         .diagnostic_engine
         .as_ref()
         .is_some_and(|e| !e.is_finished())
     {
         let target = state
+            .practice
             .phonetics
             .diagnostic_engine
             .as_ref()
@@ -118,10 +121,10 @@ fn renders_all_48_vocal_tract_diagrams_and_all_phonetics_sub_views() {
         state.submit_diagnostic_choice(target);
     }
     common::wait_until(&mut state, "diagnostic saved", |s| {
-        s.phonetics.diagnostics.len() == 1
+        s.practice.phonetics.diagnostics.len() == 1
     });
-    assert!(state.phonetics.diagnostic_summary.is_some());
-    assert_eq!(state.phonetics.diagnostics.len(), 1);
+    assert!(state.practice.phonetics.diagnostic_summary.is_some());
+    assert_eq!(state.practice.phonetics.diagnostics.len(), 1);
     let _ = build_shell(&state, &ui);
 }
 
@@ -131,7 +134,7 @@ fn phonetics_shortcuts_and_beginner_onboarding_behave_cleanly() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
 
     // A1 onboarding enables kickstart card and persists dismissal.
@@ -139,7 +142,7 @@ fn phonetics_shortcuts_and_beginner_onboarding_behave_cleanly() {
     state.onboarding.start_with_phonetics = true;
     common::complete_onboarding_and_wait(&mut state);
     assert!(!state.profile.phonetics_onboarding_done);
-    assert!(state.phonetics.kickstart_opted_in);
+    assert!(state.practice.phonetics.kickstart_opted_in);
 
     let theme = state.theme();
     let ui = UiCtx::new(
@@ -166,7 +169,7 @@ fn phonetics_shortcuts_and_beginner_onboarding_behave_cleanly() {
                 .any(|m| m.key.as_deref() == Some("profile-saved"))
     });
     assert!(state.profile.phonetics_onboarding_done);
-    assert!(!state.phonetics.kickstart_opted_in);
+    assert!(!state.practice.phonetics.kickstart_opted_in);
 
     // Upgraded A2-C1 user without opt-in gets phonetics_onboarding_done = true.
     state.onboarding.selected_cefr = CefrLevel::B1;
@@ -177,7 +180,7 @@ fn phonetics_shortcuts_and_beginner_onboarding_behave_cleanly() {
     // Manual phoneme mastery status update persists.
     state.set_phoneme_mastery_status("v", PhonemeMasteryStatus::Mastered);
     common::wait_until(&mut state, "phoneme mastery status updated", |s| {
-        s.phonetics.status_of("v") == PhonemeMasteryStatus::Mastered
+        s.practice.phonetics.status_of("v") == PhonemeMasteryStatus::Mastered
     });
 
     // Keyboard shortcuts on Minimal Pairs: Space, 1/2, R, Enter.
@@ -192,6 +195,7 @@ fn phonetics_shortcuts_and_beginner_onboarding_behave_cleanly() {
     assert!(state.handle_global_key(&ev(Key::Text("1".to_owned())), &mut tx));
     assert!(
         state
+            .practice
             .phonetics
             .session
             .as_ref()
@@ -202,7 +206,16 @@ fn phonetics_shortcuts_and_beginner_onboarding_behave_cleanly() {
     assert!(!state.handle_global_key(&ev(Key::Text("2".to_owned())), &mut tx));
     assert!(state.handle_global_key(&ev(Key::Text("r".to_owned())), &mut tx));
     assert!(state.handle_global_key(&ev(Key::Enter), &mut tx));
-    assert_eq!(state.phonetics.session.as_ref().unwrap().current_index(), 1);
+    assert_eq!(
+        state
+            .practice
+            .phonetics
+            .session
+            .as_ref()
+            .unwrap()
+            .current_index(),
+        1
+    );
 
     // Shortcuts on Diagnostic: Space and 1/2.
     state.start_phonetics_diagnostic(false);
@@ -210,6 +223,7 @@ fn phonetics_shortcuts_and_beginner_onboarding_behave_cleanly() {
     assert!(state.handle_global_key(&ev(Key::Text("2".to_owned())), &mut tx));
     assert_eq!(
         state
+            .practice
             .phonetics
             .diagnostic_engine
             .as_ref()

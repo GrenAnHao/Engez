@@ -208,12 +208,15 @@ fn render_listen_read(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                                 .build(ui),
                         )
                         .child(
-                            text(format!("材料语速 {:.2}×", s.listening_material_rate))
-                                .font(theme.font_sm())
-                                .color(theme.color_text_secondary),
+                            text(format!(
+                                "材料语速 {:.2}×",
+                                s.practice.listening_material_rate
+                            ))
+                            .font(theme.font_sm())
+                            .color(theme.color_text_secondary),
                         )
                         .child(
-                            Slider::new("guided-rate-slider", s.listening_material_rate)
+                            Slider::new("guided-rate-slider", s.practice.listening_material_rate)
                                 .range(0.5, 1.5)
                                 .step(0.05)
                                 .width(120.0)
@@ -817,7 +820,7 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                         .build(ui),
                 )
                 .child({
-                    let speaking_recording = s.speaking_is_recording
+                    let speaking_recording = s.practice.speaking_is_recording
                         && s.recording_owner == Some(crate::state::RecordingOwner::GuidedSpeaking);
                     let mut rec_btn = Button::new(if speaking_recording {
                         "停止录音"
@@ -851,7 +854,7 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                                 );
                             match play_res {
                                 Ok(()) => {
-                                    st.listening_is_playing = true;
+                                    st.practice.listening_is_playing = true;
                                 }
                                 Err(err) => {
                                     st.messages.error(format!("回放录音失败：{err}"));
@@ -862,10 +865,14 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                 })),
         )
         .children(
-            (s.speaking_is_recording
+            (s.practice.speaking_is_recording
                 && s.recording_owner == Some(crate::state::RecordingOwner::GuidedSpeaking))
             .then(|| {
-                render_recording_level_meter(ui, s.recording_level, s.speaking_recording_elapsed_ms)
+                render_recording_level_meter(
+                    ui,
+                    s.recording_level,
+                    s.practice.speaking_recording_elapsed_ms,
+                )
             }),
         )
         .children(match &gs.speaking_asr_status {

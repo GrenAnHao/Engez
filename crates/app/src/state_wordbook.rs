@@ -424,11 +424,13 @@ mod tests {
         // Stale req_seq = 1 failure must NOT clear applying or roll back newer optimistic value.
         state
             .event_tx
-            .send(AppEvent::ExamWordbookScopeApplied {
-                req_seq: 1,
-                slug: "cet4-core".to_owned(),
-                result: Err("stale error".to_owned()),
-            })
+            .send(AppEvent::Wordbook(
+                crate::wordbook::WordbookEvent::ExamScopeApplied {
+                    req_seq: 1,
+                    slug: "cet4-core".to_owned(),
+                    result: Err("stale error".to_owned()),
+                },
+            ))
             .unwrap();
         state.drain_events();
         assert!(state.wordbook.wordbook_scope_applying);
@@ -440,11 +442,13 @@ mod tests {
         // Current req_seq = 2 error rolls back to applied_exam_wordbook_scopes (Core).
         state
             .event_tx
-            .send(AppEvent::ExamWordbookScopeApplied {
-                req_seq: 2,
-                slug: "cet4-core".to_owned(),
-                result: Err("config corrupt".to_owned()),
-            })
+            .send(AppEvent::Wordbook(
+                crate::wordbook::WordbookEvent::ExamScopeApplied {
+                    req_seq: 2,
+                    slug: "cet4-core".to_owned(),
+                    result: Err("config corrupt".to_owned()),
+                },
+            ))
             .unwrap();
         state.drain_events();
         assert!(!state.wordbook.wordbook_scope_applying);
@@ -480,16 +484,18 @@ mod tests {
         applied_scopes.insert("cet4-core".to_owned(), ExamWordbookScope::Full);
         state
             .event_tx
-            .send(AppEvent::ExamWordbookScopeApplied {
-                req_seq: 3,
-                slug: "cet4-core".to_owned(),
-                result: Ok(ExamWordbookScopeAppliedPayload {
-                    scope: ExamWordbookScope::Full,
-                    applied_scopes,
-                    wordbooks: vec![updated_wb],
-                    active_batch: None,
-                }),
-            })
+            .send(AppEvent::Wordbook(
+                crate::wordbook::WordbookEvent::ExamScopeApplied {
+                    req_seq: 3,
+                    slug: "cet4-core".to_owned(),
+                    result: Ok(ExamWordbookScopeAppliedPayload {
+                        scope: ExamWordbookScope::Full,
+                        applied_scopes,
+                        wordbooks: vec![updated_wb],
+                        active_batch: None,
+                    }),
+                },
+            ))
             .unwrap();
         state.drain_events();
         assert!(!state.wordbook.wordbook_scope_applying);
@@ -601,26 +607,28 @@ mod tests {
 
         state
             .event_tx
-            .send(AppEvent::ExamWordbookScopeApplied {
-                req_seq: 1,
-                slug: "cet4-core".to_owned(),
-                result: Ok(ExamWordbookScopeAppliedPayload {
-                    scope: ExamWordbookScope::Full,
-                    applied_scopes,
-                    wordbooks: Vec::new(),
-                    active_batch: Some((
-                        WordbookProgress {
-                            wordbook_id: "cet4-core".to_owned(),
-                            total: 3846,
-                            known: 1,
-                            learning: 0,
-                            ignored: 0,
-                            remaining: 3845,
-                        },
-                        vec![mk_entry("abandon"), mk_entry("ability")],
-                    )),
-                }),
-            })
+            .send(AppEvent::Wordbook(
+                crate::wordbook::WordbookEvent::ExamScopeApplied {
+                    req_seq: 1,
+                    slug: "cet4-core".to_owned(),
+                    result: Ok(ExamWordbookScopeAppliedPayload {
+                        scope: ExamWordbookScope::Full,
+                        applied_scopes,
+                        wordbooks: Vec::new(),
+                        active_batch: Some((
+                            WordbookProgress {
+                                wordbook_id: "cet4-core".to_owned(),
+                                total: 3846,
+                                known: 1,
+                                learning: 0,
+                                ignored: 0,
+                                remaining: 3845,
+                            },
+                            vec![mk_entry("abandon"), mk_entry("ability")],
+                        )),
+                    }),
+                },
+            ))
             .unwrap();
         state.drain_events();
 
@@ -640,19 +648,21 @@ mod tests {
         // Stale WordbookBatchLoaded from `old_batch_seq` (2,000 total) MUST be rejected by watermark!
         state
             .event_tx
-            .send(AppEvent::WordbookBatchLoaded {
-                request_seq: old_batch_seq,
-                wordbook_id: "cet4-core".to_owned(),
-                progress: WordbookProgress {
+            .send(AppEvent::Wordbook(
+                crate::wordbook::WordbookEvent::BatchLoaded {
+                    request_seq: old_batch_seq,
                     wordbook_id: "cet4-core".to_owned(),
-                    total: 2000,
-                    known: 0,
-                    learning: 0,
-                    ignored: 0,
-                    remaining: 2000,
+                    progress: WordbookProgress {
+                        wordbook_id: "cet4-core".to_owned(),
+                        total: 2000,
+                        known: 0,
+                        learning: 0,
+                        ignored: 0,
+                        remaining: 2000,
+                    },
+                    batch: vec![mk_entry("abandon")],
                 },
-                batch: vec![mk_entry("abandon")],
-            })
+            ))
             .unwrap();
         state.drain_events();
         assert_eq!(

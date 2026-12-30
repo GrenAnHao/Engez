@@ -186,6 +186,30 @@ impl AppState {
         &self.lexicon.card_counts_by_item
     }
 
+    pub(crate) fn apply_lexicon_snapshot_slice(
+        &mut self,
+        items: Vec<Item>,
+        cards: Vec<Card>,
+        card_counts_by_item: HashMap<Uuid, usize>,
+        lexicon_count: usize,
+    ) {
+        self.lexicon.items = items;
+        self.lexicon.cards = cards;
+        self.lexicon.card_counts_by_item = card_counts_by_item;
+        self.lexicon.lexicon_count = lexicon_count;
+    }
+
+    pub(crate) fn apply_lexicon_cards_snapshot_slice(
+        &mut self,
+        items: Vec<Item>,
+        cards: Vec<Card>,
+        card_counts_by_item: HashMap<Uuid, usize>,
+    ) {
+        self.lexicon.items = items;
+        self.lexicon.cards = cards;
+        self.lexicon.card_counts_by_item = card_counts_by_item;
+    }
+
     pub(crate) fn handle_lexicon_event(&mut self, event: LexiconEvent) {
         match event {
             LexiconEvent::AiWordExplained {
@@ -361,7 +385,7 @@ impl AppState {
     }
 
     pub fn add_selected_to_vocab(&mut self) {
-        let text = self.selected_text.trim().to_owned();
+        let text = self.practice.selected_text.trim().to_owned();
         if text.is_empty() {
             return;
         }
@@ -375,8 +399,8 @@ impl AppState {
             kind,
             text,
             translation: None,
-            note: Some(self.selected_context.clone()).filter(|s| !s.is_empty()),
-            source_material_id: self.active_material_id,
+            note: Some(self.practice.selected_context.clone()).filter(|s| !s.is_empty()),
+            source_material_id: self.practice.active_material_id,
             source_segment_id: None,
             tags: Some("reader".to_owned()),
             created_at: now_utc_ms(),
@@ -384,7 +408,7 @@ impl AppState {
         let storage = Arc::clone(&self.storage);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
-        self.selection_popover_open = false;
+        self.practice.selection_popover_open = false;
 
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<Item, String> {
@@ -422,13 +446,13 @@ impl AppState {
     }
 
     pub fn prepare_draft_from_selection(&mut self) {
-        let text = self.selected_text.trim().to_owned();
+        let text = self.practice.selected_text.trim().to_owned();
         if text.is_empty() {
             return;
         }
         let ct = infer_card_type(&text);
         self.lexicon.draft_card_type = ct;
-        self.lexicon.draft_source_material_id = self.active_material_id;
+        self.lexicon.draft_source_material_id = self.practice.active_material_id;
         match ct {
             CardType::Word => {
                 self.lexicon.draft_front_edit = TextEdit::new(&text);
@@ -440,9 +464,9 @@ impl AppState {
             }
         }
         self.lexicon.draft_translation_edit = TextEdit::default();
-        self.lexicon.draft_note_edit = TextEdit::new(&self.selected_context);
+        self.lexicon.draft_note_edit = TextEdit::new(&self.practice.selected_context);
         self.lexicon.ai_draft_open = true;
-        self.selection_popover_open = false;
+        self.practice.selection_popover_open = false;
     }
 
     pub fn close_ai_explain_panel(&mut self) {
@@ -453,17 +477,17 @@ impl AppState {
     }
 
     pub fn request_ai_for_selection(&mut self) {
-        let text = self.selected_text.trim().to_owned();
+        let text = self.practice.selected_text.trim().to_owned();
         if text.is_empty() {
             return;
         }
-        let ctx = if self.selected_context.trim().is_empty() {
+        let ctx = if self.practice.selected_context.trim().is_empty() {
             text.clone()
         } else {
-            self.selected_context.trim().to_owned()
+            self.practice.selected_context.trim().to_owned()
         };
         let is_word = infer_card_type(&text) == CardType::Word;
-        self.selection_popover_open = false;
+        self.practice.selection_popover_open = false;
         if is_word {
             self.request_ai_explain_word(text, ctx);
         } else {
@@ -568,8 +592,8 @@ impl AppState {
             let n = self.lexicon.draft_note_edit.text.trim();
             (!n.is_empty()).then(|| n.to_owned())
         };
-        let item_text = if !self.selected_text.trim().is_empty() {
-            self.selected_text.trim().to_owned()
+        let item_text = if !self.practice.selected_text.trim().is_empty() {
+            self.practice.selected_text.trim().to_owned()
         } else if !front.is_empty() {
             front.clone()
         } else {
@@ -596,7 +620,7 @@ impl AppState {
             source_material_id: self
                 .lexicon
                 .draft_source_material_id
-                .or(self.active_material_id),
+                .or(self.practice.active_material_id),
             source_segment_id: None,
             tags: Some("reader".to_owned()),
             created_at: now_ms,
@@ -827,16 +851,16 @@ impl AppState {
     // ─── Offline Lexicon & Popover Lookup ─────────────────────────────────
 
     pub fn lookup_selected_text_offline(&mut self) {
-        let selected = self.selected_text.trim().to_owned();
+        let selected = self.practice.selected_text.trim().to_owned();
         if selected.is_empty() {
             return;
         }
-        let context = if self.selected_context.trim().is_empty() {
+        let context = if self.practice.selected_context.trim().is_empty() {
             selected.clone()
         } else {
-            self.selected_context.trim().to_owned()
+            self.practice.selected_context.trim().to_owned()
         };
-        self.selection_popover_open = false;
+        self.practice.selection_popover_open = false;
 
         let sel_tokens = english_core::tokenize_for_reading(&selected);
         let word_tokens: Vec<String> = sel_tokens

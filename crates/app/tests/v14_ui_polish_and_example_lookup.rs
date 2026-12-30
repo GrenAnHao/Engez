@@ -25,7 +25,7 @@ fn make_state(root: &std::path::Path) -> AppState {
         AiConfig::default(),
         Rc::new(antd_rune::NoopHost),
     );
-    s.speaking_seed_attempted = true;
+    s.practice.speaking_seed_attempted = true;
     s
 }
 
@@ -455,11 +455,13 @@ fn tts_fallback_hides_raw_json_and_sets_cooldown_cleared_by_config_save() {
 
     state
         .event_tx
-        .send(AppEvent::TtsFallbackLocal {
-            text: "hello".to_owned(),
-            reason: reason.clone(),
-            line_idx: None,
-        })
+        .send(AppEvent::Settings(
+            english_app::settings::SettingsEvent::TtsFallbackLocal {
+                text: "hello".to_owned(),
+                reason: reason.clone(),
+                line_idx: None,
+            },
+        ))
         .unwrap();
     state.drain_events();
     assert!(state.settings.openai_tts_cooldown_until_ms > 1_700_000_000_000_i64);
@@ -482,10 +484,12 @@ fn tts_fallback_hides_raw_json_and_sets_cooldown_cleared_by_config_save() {
     let sources = state.settings.ai_config_sources.clone();
     state
         .event_tx
-        .send(AppEvent::AiConfigSaved {
-            config: cfg,
-            sources,
-        })
+        .send(AppEvent::Settings(
+            english_app::settings::SettingsEvent::AiConfigSaved {
+                config: Box::new(cfg),
+                sources: Box::new(sources),
+            },
+        ))
         .unwrap();
     state.drain_events();
     assert_eq!(
@@ -520,7 +524,7 @@ fn long_mistake_text_wraps_inside_compact_row_without_horizontal_overflow() {
         1_000,
     );
     let mid = m1.id;
-    state.mistakes = vec![m1];
+    state.mistakes.items = vec![m1];
 
     let mut rt = rune::Runtime::new(
         state,

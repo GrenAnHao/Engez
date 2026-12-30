@@ -14,7 +14,7 @@ fn make_wordbook_state(root: &std::path::Path) -> AppState {
         AiConfig::default(),
         Rc::new(antd_rune::NoopHost),
     );
-    s.speaking_seed_attempted = true;
+    s.practice.speaking_seed_attempted = true;
     s
 }
 

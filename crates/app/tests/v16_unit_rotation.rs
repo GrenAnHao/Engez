@@ -15,7 +15,7 @@ fn app_recommended_unit_rotates_all_26_completed_and_preserves_in_progress_rules
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
 
     common::refresh_and_wait(&mut state);
     state.toggle_onboarding_goal(LearnerGoal::Career);

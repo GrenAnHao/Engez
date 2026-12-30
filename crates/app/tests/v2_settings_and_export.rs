@@ -69,7 +69,7 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
 
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths_and_sources(paths, AiConfig::default(), sources, host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
 
     // 0. Default AI config points to DeepSeek, and presets populate draft fields cleanly.
@@ -111,7 +111,7 @@ fn settings_config_persistence_env_badge_ecdict_and_v2_export() {
         s.snapshot_seq > before_seq && s.profile.cefr_level == CefrLevel::C1
     });
     assert_eq!(state.profile.cefr_level, CefrLevel::C1);
-    assert!(state.listening_material_rate >= 1.1);
+    assert!(state.practice.listening_material_rate >= 1.1);
     assert!(state.profile.tts_rate >= 1.1);
 
     // 2. Save config.toml with custom chat_path & test connection.
@@ -221,15 +221,15 @@ fn tts_slider_drag_does_not_spam_toasts_and_profile_toasts_deduplicate() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
 
     // Simulating rapid slider drag (on_change) must produce zero toasts and zero DB spam.
-    let material_before = state.listening_material_rate;
+    let material_before = state.practice.listening_material_rate;
     for i in 0..10 {
         state.set_tts_rate(0.5 + i as f32 * 0.05);
     }
-    assert!((state.listening_material_rate - material_before).abs() < 1e-6);
+    assert!((state.practice.listening_material_rate - material_before).abs() < 1e-6);
     assert!(
         state.messages.items.is_empty(),
         "live slider drag must not emit toast messages"
@@ -360,7 +360,7 @@ fn ecdict_one_click_download_extracts_validates_and_attaches() {
     let paths = AppPaths::from_root(app_dir.path().to_path_buf());
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
     assert!(state.lexicon.lexicon_count >= 25_000);
     assert!(
@@ -436,7 +436,7 @@ fn deepseek_reports_no_remote_asr_and_settings_saves_whisper_cpp_model() {
         },
         Rc::new(antd_rune::NoopHost),
     );
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     assert!(!state.warmup_asr_available());
 
     state.settings.settings_draft.whisper_cpp_bin_edit = TextEdit::new("C:/tools/whisper-cli.exe");
@@ -468,7 +468,7 @@ fn daily_goals_persist_and_ecdict_download_cancels_cleanly() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
 
     // 1. Daily goal updates persist and clamp.
@@ -566,7 +566,7 @@ fn backup_import_restores_exported_json_into_fresh_app_state() {
     let src_paths = AppPaths::from_root(src_dir.path().to_path_buf());
     let mut src =
         AppState::new_with_paths(src_paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    src.speaking_seed_attempted = true;
+    src.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut src);
     let before_seq = src.snapshot_seq;
     src.switch_cefr_level(CefrLevel::B1);
@@ -605,7 +605,7 @@ fn backup_import_restores_exported_json_into_fresh_app_state() {
     let dst_paths = AppPaths::from_root(dst_dir.path().to_path_buf());
     let mut dst =
         AppState::new_with_paths(dst_paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    dst.speaking_seed_attempted = true;
+    dst.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut dst);
     assert_eq!(dst.lexicon.cards.len(), 0);
 
@@ -695,7 +695,7 @@ fn user_data_paths_are_separated_legacy_migrates_and_tts_cache_clears_safely() {
         },
         Rc::new(antd_rune::NoopHost),
     );
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
     state.add_word_to_review("serene".to_owned(), "平静的".to_owned(), None, None);
     common::wait_until(&mut state, "serene card enrolled", |s| {

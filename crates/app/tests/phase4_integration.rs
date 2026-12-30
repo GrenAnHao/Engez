@@ -239,8 +239,8 @@ fn phase4_today_plan_streak_export_and_error_states() {
         state.route,
         NavRoute::Practice(english_app::PracticeTab::MyMaterials)
     );
-    assert_eq!(state.listening_material_id, Some(audio_mat_id));
-    assert_eq!(state.listening_active_segment_id, Some(seg_id));
+    assert_eq!(state.practice.listening_material_id, Some(audio_mat_id));
+    assert_eq!(state.practice.listening_active_segment_id, Some(seg_id));
     assert!(!state.hybrid_audio.lock().unwrap().audio().is_playing());
 
     state.open_speaking_from_plan(pending_prompt_id);
@@ -248,7 +248,10 @@ fn phase4_today_plan_streak_export_and_error_states() {
         state.route,
         NavRoute::Practice(english_app::PracticeTab::Speaking)
     );
-    assert_eq!(state.speaking_selected_item_id, Some(pending_prompt_id));
+    assert_eq!(
+        state.practice.speaking_selected_item_id,
+        Some(pending_prompt_id)
+    );
     assert!(!state.hybrid_audio.lock().unwrap().audio().is_playing());
 
     // 3. Export all 7 tables to JSON and verify validity + no leaked API key.
@@ -288,7 +291,7 @@ fn phase4_today_plan_streak_export_and_error_states() {
         message: "AI 请求超时".to_owned(),
         retryable: true,
     };
-    state.speaking_status = AsyncStatus::Loading("正在转写...".to_owned());
+    state.practice.speaking_status = AsyncStatus::Loading("正在转写...".to_owned());
     let theme = state.theme();
     let ui = UiCtx::new(
         theme,

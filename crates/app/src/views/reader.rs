@@ -13,6 +13,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
 
     let article_materials: Vec<_> = s
+        .practice
         .materials
         .iter()
         .filter(|m| m.raw_text.is_some())
@@ -23,7 +24,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             .iter()
             .map(|m| SelectOption::new(m.id.to_string(), m.title.clone()))
             .collect();
-        let active_val = s.active_material_id.map(|id| id.to_string());
+        let active_val = s.practice.active_material_id.map(|id| id.to_string());
         row()
             .gap(10.0)
             .center_y()
@@ -33,14 +34,14 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     .width(260.0)
                     .on_choose::<AppState>(|st, val, _| {
                         if let Ok(id) = Uuid::parse_str(val) {
-                            st.active_material_id = Some(id);
-                            st.selection_popover_open = false;
+                            st.practice.active_material_id = Some(id);
+                            st.practice.selection_popover_open = false;
                             st.lexicon.reader_lookup_popover = None;
                         }
                     })
                     .build(ui),
             )
-            .children(s.active_material_id.into_iter().map(|mid| {
+            .children(s.practice.active_material_id.into_iter().map(|mid| {
                 antd_rune::feedback::Popconfirm::uncontrolled(
                     format!("reader-delete-material-pop-{}", mid),
                     "删除当前阅读材料？",
@@ -62,7 +63,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 .build(ui)
             }))
             .child(
-                Button::new(if s.reader_import_open {
+                Button::new(if s.practice.reader_import_open {
                     "收起新建"
                 } else {
                     "新建材料"
@@ -70,12 +71,14 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 .key("reader-toggle-import")
                 .primary()
                 .icon(&icons::PLUS)
-                .on_press(|st: &mut AppState| st.reader_import_open = !st.reader_import_open)
+                .on_press(|st: &mut AppState| {
+                    st.practice.reader_import_open = !st.practice.reader_import_open
+                })
                 .build(ui),
             )
     });
 
-    let show_import = article_materials.is_empty() || s.reader_import_open;
+    let show_import = article_materials.is_empty() || s.practice.reader_import_open;
     let import_card = show_import.then(|| {
         elevated_card(
             Card::new()
@@ -89,11 +92,16 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                 .gap(10.0)
                                 .center_y()
                                 .child(
-                                    Input::new("reader-title-input", &s.material_title_edit)
-                                        .placeholder("材料标题（可选）")
-                                        .width(260.0)
-                                        .on_edit(|st: &mut AppState| &mut st.material_title_edit)
-                                        .build(ui),
+                                    Input::new(
+                                        "reader-title-input",
+                                        &s.practice.material_title_edit,
+                                    )
+                                    .placeholder("材料标题（可选）")
+                                    .width(260.0)
+                                    .on_edit(|st: &mut AppState| {
+                                        &mut st.practice.material_title_edit
+                                    })
+                                    .build(ui),
                                 )
                                 .child(
                                     FilePicker::new("reader-file-picker")
@@ -117,18 +125,19 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                         .key("reader-create-btn")
                                         .primary()
                                         .on_press(|st: &mut AppState| {
-                                            let title = st.material_title_edit.text.clone();
-                                            let body = st.material_paste_edit.text.clone();
+                                            let title =
+                                                st.practice.material_title_edit.text.clone();
+                                            let body = st.practice.material_paste_edit.text.clone();
                                             st.create_text_material(title, body);
                                         })
                                         .build(ui),
                                 ),
                         )
                         .child(
-                            TextArea::new("reader-paste-area", &s.material_paste_edit)
+                            TextArea::new("reader-paste-area", &s.practice.material_paste_edit)
                                 .rows(6)
                                 .placeholder("在此粘贴英文文章正文（支持约 300 词及以上长文）")
-                                .on_edit(|st: &mut AppState| &mut st.material_paste_edit)
+                                .on_edit(|st: &mut AppState| &mut st.practice.material_paste_edit)
                                 .build(ui),
                         ),
                 ),
@@ -156,8 +165,9 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         });
 
     let active_mat = s
+        .practice
         .active_material_id
-        .and_then(|id| s.materials.iter().find(|m| m.id == id))
+        .and_then(|id| s.practice.materials.iter().find(|m| m.id == id))
         .and_then(|m| m.raw_text.as_deref().map(|t| (m.title.as_str(), t)));
 
     let content = if article_materials.is_empty() {
@@ -171,9 +181,12 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         let action_bar_content = col()
             .gap(8.0)
             .child(
-                text(format!("已选：{}", truncate_preview(&s.selected_text, 48)))
-                    .font(theme.font_sm())
-                    .color(theme.color_text_secondary),
+                text(format!(
+                    "已选：{}",
+                    truncate_preview(&s.practice.selected_text, 48)
+                ))
+                .font(theme.font_sm())
+                .color(theme.color_text_secondary),
             )
             .child(
                 row()
@@ -210,10 +223,10 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     ),
             );
 
-        let anchor_label = if s.selected_text.is_empty() {
+        let anchor_label = if s.practice.selected_text.is_empty() {
             "划词或点击下方句子打开操作栏".to_owned()
         } else {
-            format!("已选：{}", truncate_preview(&s.selected_text, 28))
+            format!("已选：{}", truncate_preview(&s.practice.selected_text, 28))
         };
 
         let selection_bar = Popover::new(
@@ -221,10 +234,10 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             Button::new(anchor_label)
                 .key("reader-selection-trigger")
                 .size(ComponentSize::Small)
-                .disabled(s.selected_text.is_empty())
+                .disabled(s.practice.selected_text.is_empty())
                 .on_press(|st: &mut AppState| {
-                    if !st.selected_text.is_empty() {
-                        st.selection_popover_open = !st.selection_popover_open;
+                    if !st.practice.selected_text.is_empty() {
+                        st.practice.selection_popover_open = !st.practice.selection_popover_open;
                     }
                 })
                 .build(ui),
@@ -232,9 +245,9 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         )
         .width(400.0)
         .placement(Placement::Bottom)
-        .open(s.selection_popover_open && !s.selected_text.is_empty())
-        .on_open_change::<AppState>(|st, open, _| st.selection_popover_open = open)
-        .on_close(|st: &mut AppState, _| st.selection_popover_open = false)
+        .open(s.practice.selection_popover_open && !s.practice.selected_text.is_empty())
+        .on_open_change::<AppState>(|st, open, _| st.practice.selection_popover_open = open)
+        .on_close(|st: &mut AppState, _| st.practice.selection_popover_open = false)
         .build(ui);
 
         let raw_owned = raw_text.to_owned();

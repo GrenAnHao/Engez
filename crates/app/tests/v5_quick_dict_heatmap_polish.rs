@@ -27,7 +27,7 @@ fn new_test_state(dir: &std::path::Path) -> AppState {
     let paths = AppPaths::from_root(dir.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
     state
 }
@@ -265,8 +265,8 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
     state.quick_dict_send_to_shadowing("pay by card".to_owned(), Some("刷卡付款".to_owned()));
     assert!(!state.lexicon.quick_dict.open);
     assert_eq!(state.route, NavRoute::Practice(PracticeTab::Phonetics));
-    assert_eq!(state.phonetics.sub_tab, PhoneticsSubTab::Shadowing);
-    assert_eq!(state.shadowing.target_text, "pay by card");
+    assert_eq!(state.practice.phonetics.sub_tab, PhoneticsSubTab::Shadowing);
+    assert_eq!(state.practice.shadowing.target_text, "pay by card");
 }
 
 #[test]
@@ -283,7 +283,7 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
         reviewed_at: now_ms,
         elapsed_ms: Some(20_000),
     });
-    state.speaking_sessions.push(SpeakingSession {
+    state.practice.speaking_sessions.push(SpeakingSession {
         id: Uuid::new_v4(),
         item_id: Uuid::new_v4(),
         audio_path: "a.wav".to_owned(),
@@ -291,7 +291,7 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
         feedback_json: None,
         created_at: now_ms,
     });
-    state.shadowing_attempts.push(ShadowingAttempt {
+    state.practice.shadowing_attempts.push(ShadowingAttempt {
         id: Uuid::new_v4(),
         source_kind: ShadowingSourceKind::Unit,
         target_text: "Good morning.".to_owned(),
@@ -317,7 +317,7 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
             updated_at: now_ms,
         },
     );
-    state.mistakes.push(Mistake {
+    state.mistakes.items.push(Mistake {
         id: Uuid::new_v4(),
         original: "he go".to_owned(),
         corrected: "he goes".to_owned(),
@@ -342,8 +342,8 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
         now_ms,
         12,
         &state.reviews,
-        &state.speaking_sessions,
-        &state.shadowing_attempts,
+        &state.practice.speaking_sessions,
+        &state.practice.shadowing_attempts,
         &unit_prog_vec,
     );
     let today = utc_date_from_ms(now_ms).unwrap();
@@ -456,13 +456,13 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
     let _ = build_shell(&state, &light_ui);
 
     state.route = NavRoute::Practice(PracticeTab::Phonetics);
-    state.phonetics.sub_tab = PhoneticsSubTab::Chart;
-    state.phonetics.chart_tab = PhonemeChartTab::Vowels;
-    state.phonetics.cn_priority_only = false;
+    state.practice.phonetics.sub_tab = PhoneticsSubTab::Chart;
+    state.practice.phonetics.chart_tab = PhonemeChartTab::Vowels;
+    state.practice.phonetics.cn_priority_only = false;
     let _ = build_shell(&state, &light_ui);
-    state.phonetics.cn_priority_only = true;
+    state.practice.phonetics.cn_priority_only = true;
     let _ = build_shell(&state, &light_ui);
-    state.phonetics.sub_tab = PhoneticsSubTab::Shadowing;
+    state.practice.phonetics.sub_tab = PhoneticsSubTab::Shadowing;
     let _ = build_shell(&state, &light_ui);
 }
 

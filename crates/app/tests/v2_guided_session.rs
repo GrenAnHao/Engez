@@ -26,7 +26,7 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
 
     common::refresh_and_wait(&mut state);
 
@@ -210,7 +210,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
 
     let now_ms = Utc::now().timestamp_millis();
     let word_item_id = Uuid::new_v4();
@@ -587,7 +587,7 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
 
     let now_ms = Utc::now().timestamp_millis();
     {
@@ -823,7 +823,7 @@ fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     let now_ms = Utc::now().timestamp_millis();
 
     let c1_item = Uuid::new_v4();
@@ -1018,7 +1018,7 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     let now_ms = Utc::now().timestamp_millis();
 
     let item_id = Uuid::new_v4();
@@ -1236,7 +1236,7 @@ fn batch_enroll_unit_key_vocab_deduplicates_and_renders_in_guided_and_reader() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
 
     let unit = state
@@ -1286,7 +1286,7 @@ fn batch_enroll_unit_key_vocab_deduplicates_and_renders_in_guided_and_reader() {
     }
     let _ = build_shell(&state, &ui);
 
-    state.graded_reader_unit_id = Some(unit.id);
+    state.practice.graded_reader_unit_id = Some(unit.id);
     state.open_practice(english_app::PracticeTab::GradedReader);
     let _ = build_shell(&state, &ui);
 }

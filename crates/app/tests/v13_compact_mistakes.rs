@@ -27,7 +27,7 @@ fn unresolved_mistake_rows_are_dense_chinese_labeled_and_keep_resolve_buttons() 
         AiConfig::default(),
         Rc::new(antd_rune::NoopHost),
     );
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
 
     let m1 = new_mistake(
         "conj. 和, 与; [计] 与".to_owned(),
@@ -74,7 +74,7 @@ fn unresolved_mistake_rows_are_dense_chinese_labeled_and_keep_resolve_buttons() 
         4_000,
     );
     let ids = [m1.id, m2.id, m3.id, m4.id];
-    state.mistakes = vec![m1, m2, m3, m4];
+    state.mistakes.items = vec![m1, m2, m3, m4];
 
     let mut rt = rune::Runtime::new(state, card_root, (1440.0, 900.0), rune::Env::default());
     rt.frame(0.0);
