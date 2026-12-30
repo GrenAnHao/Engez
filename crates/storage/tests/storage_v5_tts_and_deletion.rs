@@ -9,15 +9,15 @@ fn seed_profile(st: &Storage, prof: &LearnerProfile) {
 }
 
 #[test]
-fn fresh_v5_has_20_tables_and_openai_tts_columns() {
+fn fresh_v5_has_21_tables_and_openai_tts_columns() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("user-data.db");
     let st = Storage::open(&db_path).unwrap();
     st.migrate().unwrap();
-    assert_eq!(SCHEMA_VERSION, 6);
-    assert_eq!(st.schema_version().unwrap(), 6);
+    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
     st.migrate().unwrap();
-    assert_eq!(st.schema_version().unwrap(), 6);
+    assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
 
     let conn = Connection::open(&db_path).unwrap();
     let table_count: i64 = conn
@@ -27,7 +27,7 @@ fn fresh_v5_has_20_tables_and_openai_tts_columns() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(table_count, 20);
+    assert_eq!(table_count, 21);
 
     let prof = LearnerProfile {
         tts_mode: TtsMode::OpenAi,
@@ -73,9 +73,10 @@ fn v4_to_v5_creates_v4_bak_normalizes_edge_and_preserves_local_voice() {
 
     let st = Storage::open(&db_path).unwrap();
     st.migrate().unwrap();
-    assert_eq!(st.schema_version().unwrap(), 6);
+    assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
     let bak = dir.path().join("user-data.db.v4.bak");
     assert!(bak.is_file() && bak.metadata().unwrap().len() > 0);
+    assert!(!dir.path().join("user-data.db.v6.bak").exists());
     let bak_bytes = std::fs::read(&bak).unwrap();
 
     let prof = st.get_learner_profile().unwrap().unwrap();
@@ -104,9 +105,10 @@ fn v3_direct_to_v5_uses_v3_bak_and_legacy_v4_json_import_maps_tts_voice() {
     }
     let st = Storage::open(&db_path).unwrap();
     st.migrate().unwrap();
-    assert_eq!(st.schema_version().unwrap(), 6);
+    assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
     assert!(dir.path().join("user-data.db.v3.bak").is_file());
     assert!(!dir.path().join("user-data.db.v4.bak").exists());
+    assert!(!dir.path().join("user-data.db.v6.bak").exists());
 
     let legacy_prof = LearnerProfile {
         local_tts_voice: Some("Microsoft David Desktop".to_owned()),

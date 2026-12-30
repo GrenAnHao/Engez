@@ -15,7 +15,7 @@ pub fn render_export_feedback(s: &AppState, ui: &UiCtx) -> Option<El> {
         AsyncStatus::Loading(tip) => Some(Spin::new().spinning(true).tip(tip).build(ui)),
         AsyncStatus::Ready(path) => Some(
             Alert::new(format!(
-                "已成功导出完整 v{} JSON 备份（20 张表）：{}",
+                "已成功导出完整 v{} JSON 备份（21 张表）：{}",
                 english_storage::SCHEMA_VERSION,
                 path.display()
             ))

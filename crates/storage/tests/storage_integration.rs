@@ -122,10 +122,13 @@ fn schema_has_v2_tables_index_and_idempotent_migrate() {
         "phonetics_diagnostics",
         // 1 additive v4 shadowing table
         "shadowing_attempts",
+        // 1 additive v7 foreground active study time table
+        "study_active_days",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect();
+    assert_eq!(tables.len(), 21);
     assert_eq!(tables, expected);
 
     let has_idx: i64 = raw

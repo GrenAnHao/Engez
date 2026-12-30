@@ -77,6 +77,7 @@ pub struct ImportBackupReport {
     pub phoneme_confusions: usize,
     pub phonetics_diagnostics: usize,
     pub shadowing_attempts: usize,
+    pub study_active_days: usize,
 }
 
 impl ImportBackupReport {
@@ -97,6 +98,7 @@ impl ImportBackupReport {
             + self.phoneme_confusions
             + self.phonetics_diagnostics
             + self.shadowing_attempts
+            + self.study_active_days
             + usize::from(self.profile_restored)
     }
 
@@ -128,6 +130,9 @@ impl ImportBackupReport {
         }
         if self.shadowing_attempts > 0 {
             parts.push(format!("{} 条跟读记录", self.shadowing_attempts));
+        }
+        if self.study_active_days > 0 {
+            parts.push(format!("{} 天活跃时长", self.study_active_days));
         }
         if self.profile_restored {
             parts.push("学习画像已恢复".to_owned());

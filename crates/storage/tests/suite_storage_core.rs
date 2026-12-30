@@ -18,3 +18,5 @@ mod storage_v4_mistakes_shadowing;
 mod storage_v5_tts_and_deletion;
 #[path = "storage_v6_preferences.rs"]
 mod storage_v6_preferences;
+#[path = "storage_v7_study_time.rs"]
+mod storage_v7_study_time;

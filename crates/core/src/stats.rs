@@ -450,7 +450,7 @@ pub struct DailyGoalProgress {
     pub reviews_today: usize,
     pub speaking_today: usize,
     pub units_touched_today: usize,
-    pub estimated_minutes_today: f32,
+    pub active_minutes_today: f32,
     pub target_minutes: u32,
     pub minutes_pct: f32,
     pub words_practiced_today: usize,
@@ -460,9 +460,9 @@ pub struct DailyGoalProgress {
     pub goal_reached: bool,
 }
 
-/// Computes today's UTC goal progress comparing user targets against reviews, speaking/shadowing,
-/// curriculum unit progress, and updated word states.
-#[allow(clippy::too_many_arguments)]
+/// Computes today's UTC goal progress comparing user targets against real foreground active time,
+/// reviews, speaking/shadowing, curriculum unit progress, and updated word states.
+#[allow(clippy::too_many_arguments)] // Pure aggregation over independent domain slices plus foreground active ms.
 pub fn compute_daily_goal_progress(
     now_ms: i64,
     profile: &LearnerProfile,
@@ -471,6 +471,7 @@ pub fn compute_daily_goal_progress(
     shadowing_attempts: &[ShadowingAttempt],
     unit_progress: &[UnitProgress],
     word_states: &[UserWordState],
+    active_ms_today_ms: i64,
 ) -> DailyGoalProgress {
     compute_daily_goal_progress_with_boundary(
         now_ms,
@@ -480,11 +481,12 @@ pub fn compute_daily_goal_progress(
         shadowing_attempts,
         unit_progress,
         word_states,
+        active_ms_today_ms,
         DayBoundary::UTC,
     )
 }
 
-#[allow(clippy::too_many_arguments)] // Pure aggregation over independent domain slices plus DayBoundary config.
+#[allow(clippy::too_many_arguments)] // Pure aggregation over independent domain slices plus foreground active ms and DayBoundary.
 pub fn compute_daily_goal_progress_with_boundary(
     now_ms: i64,
     profile: &LearnerProfile,
@@ -493,7 +495,7 @@ pub fn compute_daily_goal_progress_with_boundary(
     shadowing_attempts: &[ShadowingAttempt],
     unit_progress: &[UnitProgress],
     word_states: &[UserWordState],
-
+    active_ms_today_ms: i64,
     boundary: DayBoundary,
 ) -> DailyGoalProgress {
     let today = boundary
@@ -501,14 +503,7 @@ pub fn compute_daily_goal_progress_with_boundary(
         .unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
     let is_today = |ts_ms: i64| ts_ms > 0 && boundary.date_from_ms(ts_ms) == Some(today);
 
-    let mut reviews_today = 0usize;
-    let mut review_ms_sum = 0i64;
-    for r in reviews {
-        if is_today(r.reviewed_at) {
-            reviews_today += 1;
-            review_ms_sum += r.elapsed_ms.unwrap_or(15_000).clamp(3_000, 120_000);
-        }
-    }
+    let reviews_today = reviews.iter().filter(|r| is_today(r.reviewed_at)).count();
 
     let speaking_sessions_today = speaking_sessions
         .iter()
@@ -531,15 +526,10 @@ pub fn compute_daily_goal_progress_with_boundary(
     }
     let units_touched_today = completed_units_today + in_progress_units_today;
 
-    let total_est_ms = review_ms_sum
-        + (speaking_sessions_today as i64) * 45_000
-        + (shadowing_attempts_today as i64) * 30_000
-        + (completed_units_today as i64) * 300_000
-        + (in_progress_units_today as i64) * 120_000;
-    let estimated_minutes_today = (total_est_ms as f32) / 60_000.0;
+    let active_minutes_today = (active_ms_today_ms.max(0) as f32) / 60_000.0;
 
     let target_minutes = profile.daily_minutes.max(1) as u32;
-    let minutes_pct = (estimated_minutes_today / target_minutes as f32 * 100.0).clamp(0.0, 100.0);
+    let minutes_pct = (active_minutes_today / target_minutes as f32 * 100.0).clamp(0.0, 100.0);
 
     let words_practiced_today = word_states
         .iter()
@@ -556,7 +546,7 @@ pub fn compute_daily_goal_progress_with_boundary(
         reviews_today,
         speaking_today,
         units_touched_today,
-        estimated_minutes_today,
+        active_minutes_today,
         target_minutes,
         minutes_pct,
         words_practiced_today,
@@ -971,14 +961,150 @@ mod tests {
             &attempts,
             &units,
             &word_states,
+            300_000,
         );
         assert_eq!(goal.reviews_today, 1);
         assert_eq!(goal.speaking_today, 1);
         assert_eq!(goal.units_touched_today, 1);
         assert_eq!(goal.words_practiced_today, 2);
+        assert!((goal.active_minutes_today - 5.0).abs() < 0.001);
         assert_eq!(goal.minutes_pct, 100.0);
         assert_eq!(goal.words_pct, 100.0);
         assert_eq!(goal.overall_pct, 100.0);
         assert!(goal.goal_reached);
+    }
+
+    #[test]
+    fn daily_goal_minutes_ignore_reviews_heuristic_and_use_real_active_ms() {
+        let tz = 28_800;
+        let boundary = DayBoundary::new(tz, 4);
+        let today_ms = ts_utc(2026, 12, 28, 10);
+        let yesterday_ms = ts_utc(2026, 12, 27, 10);
+
+        let profile = LearnerProfile {
+            daily_minutes: 20,
+            daily_new_words: 10,
+            ..LearnerProfile::default()
+        };
+        let mut reviews = Vec::new();
+        for _ in 0..4 {
+            reviews.push(Review {
+                id: Uuid::new_v4(),
+                card_id: Uuid::new_v4(),
+                rating: Rating::Good,
+                reviewed_at: today_ms,
+                elapsed_ms: Some(60_000),
+            });
+        }
+        for _ in 0..5 {
+            reviews.push(Review {
+                id: Uuid::new_v4(),
+                card_id: Uuid::new_v4(),
+                rating: Rating::Good,
+                reviewed_at: yesterday_ms,
+                elapsed_ms: Some(60_000),
+            });
+        }
+        let speaking = vec![SpeakingSession {
+            id: Uuid::new_v4(),
+            item_id: Uuid::new_v4(),
+            audio_path: "spk.wav".to_owned(),
+            transcript: None,
+            feedback_json: None,
+            created_at: today_ms,
+        }];
+        let shadowing = vec![ShadowingAttempt {
+            id: Uuid::new_v4(),
+            source_kind: crate::model::ShadowingSourceKind::Unit,
+            target_text: "Hello".to_owned(),
+            ref_audio_path: None,
+            ref_start_ms: None,
+            ref_end_ms: None,
+            user_audio_path: "shd.wav".to_owned(),
+            contour_score: None,
+            duration_ratio: None,
+            voiced_ratio: None,
+            transcript: None,
+            missed_words: Vec::new(),
+            created_at: today_ms,
+        }];
+        let units = vec![UnitProgress {
+            unit_id: "u1".to_owned(),
+            stage: UnitStage::Completed,
+            best_score: Some(95),
+            last_step_idx: 5,
+            completed_at: Some(today_ms),
+            updated_at: today_ms,
+        }];
+        let words: Vec<UserWordState> = (0..5)
+            .map(|i| UserWordState {
+                lemma: format!("w{i}"),
+                surface_sample: None,
+                state: WordFamiliarity::Learning,
+                seen_count: 1,
+                lookup_count: 0,
+                updated_at: today_ms,
+            })
+            .collect();
+
+        // 0 or negative active ms -> 0.0 active minutes, 0% minutes progress, NOT reached,
+        // while real auxiliary counts still reflect today only.
+        for zero_or_neg in [0_i64, -50_000_i64] {
+            let g0 = compute_daily_goal_progress_with_boundary(
+                today_ms,
+                &profile,
+                &reviews,
+                &speaking,
+                &shadowing,
+                &units,
+                &words,
+                zero_or_neg,
+                boundary,
+            );
+            assert_eq!(g0.active_minutes_today, 0.0);
+            assert_eq!(g0.minutes_pct, 0.0);
+            assert!(!g0.goal_reached);
+            assert_eq!(g0.reviews_today, 4);
+            assert_eq!(g0.speaking_today, 2);
+            assert_eq!(g0.units_touched_today, 1);
+            assert_eq!(g0.words_practiced_today, 5);
+        }
+
+        // 600_000ms (10 min) against 20-min target + 5/10 words -> 50% minutes, 50% words, 50% overall.
+        let g_half = compute_daily_goal_progress_with_boundary(
+            today_ms, &profile, &reviews, &speaking, &shadowing, &units, &words, 600_000, boundary,
+        );
+        assert!((g_half.active_minutes_today - 10.0).abs() < 0.001);
+        assert!((g_half.minutes_pct - 50.0).abs() < 0.001);
+        assert!((g_half.words_pct - 50.0).abs() < 0.001);
+        assert!((g_half.overall_pct - 50.0).abs() < 0.001);
+        assert!(!g_half.goal_reached);
+
+        // Both >= 100% -> goal_reached == true.
+        let words_full: Vec<UserWordState> = (0..10)
+            .map(|i| UserWordState {
+                lemma: format!("f{i}"),
+                surface_sample: None,
+                state: WordFamiliarity::Known,
+                seen_count: 1,
+                lookup_count: 0,
+                updated_at: today_ms,
+            })
+            .collect();
+        let g_full = compute_daily_goal_progress_with_boundary(
+            today_ms,
+            &profile,
+            &reviews,
+            &speaking,
+            &shadowing,
+            &units,
+            &words_full,
+            1_200_000,
+            boundary,
+        );
+        assert_eq!(g_full.minutes_pct, 100.0);
+        assert_eq!(g_full.words_pct, 100.0);
+        assert_eq!(g_full.overall_pct, 100.0);
+        assert!(g_full.goal_reached);
     }
 }

@@ -56,7 +56,11 @@ pub fn root_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .render(ui, |st: &mut AppState, id| st.notifications.dismiss(id));
 
     let shell = build_shell_with_width(s, ui, win_w);
-    AntApp::new(shell).build(ui)
+    AntApp::new(shell).build(ui).on_window_focus(
+        |st: &mut AppState, focused: bool, tx: &mut rune::Tx| {
+            st.set_active_study_focus_with_tx(focused, crate::state::now_utc_ms(), tx);
+        },
+    )
 }
 
 /// Builds the desktop shell with default window metrics (used by headless tests).

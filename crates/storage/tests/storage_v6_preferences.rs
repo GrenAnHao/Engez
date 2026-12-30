@@ -9,10 +9,10 @@ fn fresh_v6_has_three_preference_columns_defaults_and_is_idempotent() {
     let db = dir.path().join("user-data.db");
     let st = Storage::open(&db).unwrap();
     st.migrate().unwrap();
-    assert_eq!(SCHEMA_VERSION, 6);
-    assert_eq!(st.schema_version().unwrap(), 6);
+    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
     st.migrate().unwrap();
-    assert_eq!(st.schema_version().unwrap(), 6);
+    assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
 
     let conn = Connection::open(&db).unwrap();
     let tables: i64 = conn
@@ -22,7 +22,7 @@ fn fresh_v6_has_three_preference_columns_defaults_and_is_idempotent() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(tables, 20);
+    assert_eq!(tables, 21);
     let mut stmt2 = conn.prepare("PRAGMA table_info(learner_profile)").unwrap();
     let mut found: Vec<(String, String)> = Vec::new();
     {
@@ -56,7 +56,11 @@ fn fresh_v6_has_three_preference_columns_defaults_and_is_idempotent() {
     assert_eq!(p.listening_material_rate, 1.0);
     assert!(
         !dir.path().join("user-data.db.v5.bak").exists(),
-        "fresh v6 install does not create .v5.bak"
+        "fresh install does not create .v5.bak"
+    );
+    assert!(
+        !dir.path().join("user-data.db.v6.bak").exists(),
+        "fresh install does not create .v6.bak"
     );
 }
 
@@ -116,7 +120,7 @@ fn true_v5_schema_migrates_with_v5_bak_and_preserves_existing_values() {
 
     let st = Storage::open(&db).unwrap();
     st.migrate().unwrap();
-    assert_eq!(st.schema_version().unwrap(), 6);
+    assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
 
     let bak_path = dir.path().join("user-data.db.v5.bak");
     assert!(
@@ -163,7 +167,7 @@ fn true_v5_schema_migrates_with_v5_bak_and_preserves_existing_values() {
 
     // User export JSON contains all three fields.
     let export = st.export_user_data(50_000).unwrap();
-    assert_eq!(export.schema_version, 6);
+    assert_eq!(export.schema_version, SCHEMA_VERSION);
     let pj = serde_json::to_value(export.learner_profile.unwrap()).unwrap();
     assert_eq!(pj["day_rollover_hour"], serde_json::json!(6));
 }

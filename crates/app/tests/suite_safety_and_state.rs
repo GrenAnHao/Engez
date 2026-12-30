@@ -2,6 +2,8 @@ mod common;
 
 #[path = "v12_state_consistency_races.rs"]
 mod v12_state_consistency_races;
+#[path = "v16_active_foreground_time.rs"]
+mod v16_active_foreground_time;
 #[path = "v16_batch1_optimizations.rs"]
 mod v16_batch1_optimizations;
 #[path = "v17_config_atomic_safety.rs"]
