@@ -35,8 +35,11 @@ pub use asr_install::{
     official_bin_bundle_for_current_platform, prepare_whisper_bundle_from_archive,
 };
 pub use backup::{
-    PreparedZipImport, ZipBackupLimits, ZipExportReport, ZipImportReport, ZipTransferProgress,
+    EXTERNAL_AUDIO_MANIFEST_VERSION, ExternalAudioBundleEntry, ExternalAudioManifest,
+    ExternalAudioRef, ExternalAudioRefField, PreparedZipImport, RawExternalAudioRef,
+    ZipBackupLimits, ZipExportReport, ZipImportReport, ZipTransferProgress,
     parse_backup_json_from_reader, prepare_backup_zip_import, write_user_data_zip_from_export,
+    write_user_data_zip_from_export_with_options,
 };
 pub use ecdict::{
     ECDICT_MAX_UNCOMPRESSED_BYTES, ECDICT_MAX_ZIP_BYTES, ECDICT_MIN_ENTRIES,
@@ -276,6 +279,8 @@ pub struct DatabaseExport {
     pub phonetics_diagnostics: Vec<PhoneticsDiagnosticRecord>,
     #[serde(default)]
     pub shadowing_attempts: Vec<ShadowingAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_audio: Option<ExternalAudioManifest>,
 }
 
 /// Synchronous SQLite repository. Callers on async UI runtimes wrap calls in `spawn_blocking`.
@@ -1459,6 +1464,7 @@ impl Storage {
             phoneme_confusion_stats,
             phonetics_diagnostics,
             shadowing_attempts,
+            external_audio: None,
         })
     }
 
@@ -1519,6 +1525,7 @@ impl Storage {
                 phoneme_confusion_stats,
                 phonetics_diagnostics,
                 shadowing_attempts,
+                external_audio: None,
             },
         ))
     }

@@ -1,6 +1,8 @@
 //! Portable audio path encoding, sanitized user export, safe backup merge with pre-import
 //! snapshot, and streaming ZIP backup/restore including personal audio files.
 
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +11,8 @@ use english_core::{
     Card, DialogueTurn, ListeningCardFront, Material, ShadowingAttempt, SpeakingSession,
 };
 use rusqlite::{Connection, OptionalExtension as _, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 
@@ -16,6 +20,48 @@ use crate::{
     DatabaseExport, ImportBackupReport, SCHEMA_VERSION, Storage, StorageError, mistakes_v4,
     phonetics, v2,
 };
+
+pub const EXTERNAL_AUDIO_MANIFEST_VERSION: u32 = 1;
+
+/// Personal audio reference column targeted by an `ExternalAudioManifest` binding.
+/// Intentionally matches the exact 5 columns checked by `is_audio_path_referenced`
+/// (excluding `shadowing_attempts.ref_audio_path` and `materials.source_uri`) so restored
+/// UUID-owned audio files obey reference-counted deletion reclamation without orphans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalAudioRefField {
+    MaterialAudio,
+    SpeakingSessionAudio,
+    DialogueTurnAudio,
+    ShadowingUserAudio,
+    CardFrontAudio,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ExternalAudioRef {
+    pub field: ExternalAudioRefField,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalAudioBundleEntry {
+    pub entry: String,
+    pub refs: Vec<ExternalAudioRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalAudioManifest {
+    pub version: u32,
+    pub files: Vec<ExternalAudioBundleEntry>,
+}
+
+/// Unsanitized external audio reference collected during Phase 1 (short SQLite read) for
+/// lock-free Phase 2 ZIP bundling. Never serialized into backups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawExternalAudioRef {
+    pub raw_path: String,
+    pub target: ExternalAudioRef,
+}
 
 pub(crate) fn is_safe_relative_audio_key(raw: &str) -> bool {
     let norm = raw.replace('\\', "/");
@@ -215,6 +261,7 @@ pub(crate) fn sanitize_user_export(user_dir: &Path, mut export: DatabaseExport) 
     if let Some(p) = export.learner_profile.as_mut() {
         p.external_ecdict_path = None;
     }
+    export.external_audio = None;
     export
 }
 
@@ -394,13 +441,124 @@ impl Storage {
         Ok(report)
     }
 
+    /// Collects unsanitized absolute external audio references from the 5 user-owned personal
+    /// audio columns (excluding `<user_dir>/audio` managed files, relative keys, and `ref_audio_path`).
+    /// Performs only SQLite reads so callers can run filesystem stat/hashing lock-free.
+    pub fn collect_raw_external_audio_refs(&self) -> crate::Result<Vec<RawExternalAudioRef>> {
+        let audio_root = normalize_lexical(&self.user_dir).join("audio");
+        let mut out = Vec::new();
+
+        let mut push_if_external = |raw: &str, field: ExternalAudioRefField, id: String| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || is_safe_relative_audio_key(trimmed)
+                || !is_filesystem_absolute_path(trimmed)
+            {
+                return;
+            }
+            if is_direct_child_of_audio_dir(Path::new(trimmed), &audio_root) {
+                return;
+            }
+            out.push(RawExternalAudioRef {
+                raw_path: trimmed.to_owned(),
+                target: ExternalAudioRef { field, id },
+            });
+        };
+
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, audio_path FROM materials WHERE audio_path IS NOT NULL")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, raw) = row?;
+                push_if_external(&raw, ExternalAudioRefField::MaterialAudio, id);
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, audio_path FROM speaking_sessions")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, raw) = row?;
+                push_if_external(&raw, ExternalAudioRefField::SpeakingSessionAudio, id);
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, audio_path FROM dialogue_turns WHERE audio_path IS NOT NULL",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, raw) = row?;
+                push_if_external(&raw, ExternalAudioRefField::DialogueTurnAudio, id);
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, user_audio_path FROM shadowing_attempts")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, raw) = row?;
+                push_if_external(&raw, ExternalAudioRefField::ShadowingUserAudio, id);
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare("SELECT id, front FROM cards")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, front) = row?;
+                if let Ok(slice) = ListeningCardFront::from_json(&front) {
+                    push_if_external(&slice.audio_path, ExternalAudioRefField::CardFrontAudio, id);
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
     pub fn export_user_data_zip(
         &self,
         zip_out: &Path,
         exported_at_ms: i64,
     ) -> crate::Result<ZipExportReport> {
+        self.export_user_data_zip_with_options(
+            zip_out,
+            exported_at_ms,
+            false,
+            &ZipBackupLimits::default(),
+        )
+    }
+
+    pub fn export_user_data_zip_with_options(
+        &self,
+        zip_out: &Path,
+        exported_at_ms: i64,
+        include_external_audio: bool,
+        limits: &ZipBackupLimits,
+    ) -> crate::Result<ZipExportReport> {
         let export = self.export_user_data(exported_at_ms)?;
-        write_user_data_zip_from_export(&export, &self.user_dir, zip_out, None, |_| {})
+        let external_refs = if include_external_audio {
+            self.collect_raw_external_audio_refs()?
+        } else {
+            Vec::new()
+        };
+        write_user_data_zip_from_export_with_options(
+            &export,
+            &self.user_dir,
+            zip_out,
+            &external_refs,
+            limits,
+            None,
+            |_| {},
+        )
     }
 
     pub fn import_backup_zip(&self, zip_path: &Path) -> crate::Result<ZipImportReport> {
@@ -418,9 +576,10 @@ impl Storage {
 
     /// Phase 2 (short-lock commit) of two-phase ZIP backup restore:
     /// 1. Creates `<db>.pre-import.bak` via `VACUUM INTO` before any mutation.
-    /// 2. Promotes newly staged audio files into `<user_dir>/audio/` (never overwriting any
-    ///    existing file or symlink).
-    /// 3. Merges database rows in a single SQLite transaction.
+    /// 2. Promotes newly staged audio and external audio files into `<user_dir>/audio/`
+    ///    (never overwriting any existing file or symlink).
+    /// 3. Pre-maps manifest-bound external audio references into `audio/<uuid>.<ext>` and merges
+    ///    database rows in a single SQLite transaction.
     ///
     /// On ANY error during promotion or SQLite commit, every newly promoted audio file from this
     /// import is removed automatically so failed restores never leave orphan audio files behind,
@@ -434,7 +593,7 @@ impl Storage {
         self.create_pre_import_backup()?;
 
         let audio_dir = self.user_dir.join("audio");
-        if !prepared.staged_files.is_empty() {
+        if !prepared.staged_files.is_empty() || !prepared.staged_external_files.is_empty() {
             std::fs::create_dir_all(&audio_dir)?;
         }
 
@@ -455,9 +614,58 @@ impl Storage {
             extracted_new += 1;
         }
 
+        let mut extracted_external = 0usize;
+        let mut skipped_existing_external = 0usize;
+        let mut external_stored_map: HashMap<String, String> =
+            HashMap::with_capacity(prepared.staged_external_files.len());
+
+        for ext_item in prepared.staged_external_files.drain(..) {
+            let target = audio_dir.join(&ext_item.preferred_name);
+            let final_name = match std::fs::symlink_metadata(&target) {
+                Ok(meta)
+                    if !meta.file_type().is_symlink()
+                        && meta.file_type().is_file()
+                        && meta.len() == ext_item.declared_size =>
+                {
+                    let _ = std::fs::remove_file(&ext_item.staged_path);
+                    skipped_existing_external += 1;
+                    ext_item.preferred_name
+                }
+                Ok(_) => {
+                    // Existing file has different size or is a symlink/non-regular file:
+                    // never overwrite and never bind to a suspicious path; allocate fresh UUID.
+                    let mut fallback_name = format!("{}.{}", Uuid::new_v4(), ext_item.ext);
+                    while std::fs::symlink_metadata(audio_dir.join(&fallback_name)).is_ok() {
+                        fallback_name = format!("{}.{}", Uuid::new_v4(), ext_item.ext);
+                    }
+                    let fallback_target = audio_dir.join(&fallback_name);
+                    std::fs::rename(&ext_item.staged_path, &fallback_target)?;
+                    rollback.track(fallback_target);
+                    extracted_external += 1;
+                    fallback_name
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    std::fs::rename(&ext_item.staged_path, &target)?;
+                    rollback.track(target);
+                    extracted_external += 1;
+                    ext_item.preferred_name
+                }
+                Err(e) => return Err(e.into()),
+            };
+            external_stored_map.insert(ext_item.entry_name, format!("audio/{final_name}"));
+        }
+
+        let export_for_tx: Cow<'_, DatabaseExport> = if !external_stored_map.is_empty() {
+            let mut mapped = prepared.export.clone();
+            apply_external_audio_mapping(&mut mapped, &external_stored_map)?;
+            Cow::Owned(mapped)
+        } else {
+            Cow::Borrowed(&prepared.export)
+        };
+
         let mut report = ImportBackupReport::default();
         let tx = self.conn.unchecked_transaction()?;
-        import_rows_in_tx(&tx, &self.user_dir, &prepared.export, &mut report)?;
+        import_rows_in_tx(&tx, &self.user_dir, &export_for_tx, &mut report)?;
         tx.commit()?;
 
         // DB commit succeeded: keep newly promoted audio files and remove the empty staging dir.
@@ -468,6 +676,8 @@ impl Storage {
             records: report,
             extracted_audio_files: extracted_new,
             skipped_existing_audio_files: skipped_existing,
+            extracted_external_audio_files: extracted_external,
+            skipped_existing_external_audio_files: skipped_existing_external,
         })
     }
 }
@@ -481,6 +691,14 @@ pub struct ZipTransferProgress {
     pub bytes_total: u64,
 }
 
+struct StagedExternalAudio {
+    entry_name: String,
+    preferred_name: String,
+    ext: String,
+    declared_size: u64,
+    staged_path: PathBuf,
+}
+
 /// Result of Phase 1 (lock-free) ZIP backup preparation: validated JSON payload plus newly
 /// extracted audio files staged inside `<user_dir>/audio/.zip-import-<uuid>/`.
 ///
@@ -490,12 +708,17 @@ pub struct PreparedZipImport {
     pub export: DatabaseExport,
     staging_dir: Option<PathBuf>,
     staged_files: Vec<(String, PathBuf)>,
+    staged_external_files: Vec<StagedExternalAudio>,
     skipped_existing: usize,
 }
 
 impl PreparedZipImport {
     pub fn staged_audio_count(&self) -> usize {
         self.staged_files.len()
+    }
+
+    pub fn staged_external_audio_count(&self) -> usize {
+        self.staged_external_files.len()
     }
 
     pub fn skipped_existing_count(&self) -> usize {
@@ -686,9 +909,10 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
-fn copy_with_cancel<R: Read, W: Write, F: FnMut(u64)>(
+fn copy_with_cancel_and_hash<R: Read, W: Write, F: FnMut(u64)>(
     reader: &mut R,
     writer: &mut W,
+    mut hasher: Option<&mut Sha256>,
     cancel: Option<&AtomicBool>,
     mut on_chunk: F,
 ) -> crate::Result<u64> {
@@ -705,11 +929,346 @@ fn copy_with_cancel<R: Read, W: Write, F: FnMut(u64)>(
         if is_cancelled(cancel) {
             return Err(StorageError::Cancelled);
         }
+        if let Some(h) = hasher.as_deref_mut() {
+            h.update(&buf[..n]);
+        }
         writer.write_all(&buf[..n])?;
         total = total.saturating_add(n as u64);
         on_chunk(n as u64);
     }
     Ok(total)
+}
+
+fn copy_with_cancel<R: Read, W: Write, F: FnMut(u64)>(
+    reader: &mut R,
+    writer: &mut W,
+    cancel: Option<&AtomicBool>,
+    on_chunk: F,
+) -> crate::Result<u64> {
+    copy_with_cancel_and_hash(reader, writer, None, cancel, on_chunk)
+}
+
+fn is_direct_child_of_audio_dir(path: &Path, normalized_audio_root: &Path) -> bool {
+    let p = normalize_lexical(path);
+    p.strip_prefix(normalized_audio_root)
+        .is_ok_and(|rel| rel.components().count() == 1)
+}
+
+fn sanitize_audio_extension(path: &Path) -> String {
+    if let Some(ext) = path.extension() {
+        let lower = ext.to_string_lossy().to_ascii_lowercase();
+        if (1..=8).contains(&lower.len()) && lower.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return lower;
+        }
+    }
+    "audio".to_owned()
+}
+
+pub(crate) fn sanitize_external_audio_filename(seq_1based: usize, path: &Path) -> String {
+    let raw_stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stripped = raw_stem.trim_start_matches('.');
+    let mut cleaned = String::with_capacity(stripped.len().min(40));
+    let mut prev_underscore = false;
+    for ch in stripped.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            cleaned.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore {
+            cleaned.push('_');
+            prev_underscore = true;
+        }
+    }
+    let trimmed = cleaned.trim_matches('_');
+    let stem = if trimmed.is_empty() {
+        "audio"
+    } else if trimmed.len() > 40 {
+        &trimmed[..40]
+    } else {
+        trimmed
+    };
+    let ext = sanitize_audio_extension(path);
+    format!("{seq_1based:04}-{stem}.{ext}")
+}
+
+fn derive_content_uuid(digest: &[u8]) -> Uuid {
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest[..16]);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(b)
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedExternalCandidate {
+    canonical_path: PathBuf,
+    size: u64,
+    refs: Vec<ExternalAudioRef>,
+}
+
+fn resolve_external_audio_candidates(
+    user_dir: &Path,
+    raw_refs: &[RawExternalAudioRef],
+) -> (Vec<ResolvedExternalCandidate>, usize) {
+    let lexical_audio_root = normalize_lexical(user_dir).join("audio");
+    let canonical_audio_dir = std::fs::canonicalize(user_dir.join("audio")).ok();
+
+    let mut grouped: BTreeMap<PathBuf, (u64, Vec<ExternalAudioRef>)> = BTreeMap::new();
+    let mut skipped_paths: HashSet<PathBuf> = HashSet::new();
+
+    for item in raw_refs {
+        let trimmed = item.raw_path.trim();
+        if trimmed.is_empty()
+            || is_safe_relative_audio_key(trimmed)
+            || !is_filesystem_absolute_path(trimmed)
+        {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        if !path.is_absolute() || is_direct_child_of_audio_dir(path, &lexical_audio_root) {
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(_) => {
+                skipped_paths.insert(normalize_lexical(path));
+                continue;
+            }
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() || !ft.is_file() {
+            skipped_paths.insert(normalize_lexical(path));
+            continue;
+        }
+        let canon = match std::fs::canonicalize(path) {
+            Ok(c) => c,
+            Err(_) => {
+                skipped_paths.insert(normalize_lexical(path));
+                continue;
+            }
+        };
+        if canonical_audio_dir
+            .as_ref()
+            .is_some_and(|ad| canon.parent() == Some(ad.as_path()))
+        {
+            continue;
+        }
+        let size = match std::fs::metadata(&canon) {
+            Ok(m) if m.is_file() => m.len(),
+            _ => {
+                skipped_paths.insert(normalize_lexical(path));
+                continue;
+            }
+        };
+        grouped
+            .entry(canon)
+            .and_modify(|(_, refs)| refs.push(item.target.clone()))
+            .or_insert_with(|| (size, vec![item.target.clone()]));
+    }
+
+    let candidates = grouped
+        .into_iter()
+        .map(|(canonical_path, (size, mut refs))| {
+            refs.sort();
+            refs.dedup();
+            ResolvedExternalCandidate {
+                canonical_path,
+                size,
+                refs,
+            }
+        })
+        .collect();
+
+    (candidates, skipped_paths.len())
+}
+
+fn validate_external_manifest(
+    export: &DatabaseExport,
+    external_indices: &[(usize, String, String, u64)],
+    limits: &ZipBackupLimits,
+) -> crate::Result<()> {
+    if external_indices.is_empty() {
+        if export.external_audio.is_some() {
+            return Err(StorageError::InvalidBackup(
+                "backup.json 包含 external_audio 清单，但 ZIP 中没有对应的 external_audio/ 条目"
+                    .to_owned(),
+            ));
+        }
+        return Ok(());
+    }
+
+    let Some(manifest) = export.external_audio.as_ref() else {
+        return Err(StorageError::InvalidBackup(
+            "ZIP 包含 external_audio/ 条目，但 backup.json 缺少 external_audio 对照清单".to_owned(),
+        ));
+    };
+    if manifest.version != EXTERNAL_AUDIO_MANIFEST_VERSION {
+        return Err(StorageError::InvalidBackup(format!(
+            "不支持的 external_audio 清单版本：{}（仅支持 {}）",
+            manifest.version, EXTERNAL_AUDIO_MANIFEST_VERSION
+        )));
+    }
+    if manifest.files.len() > limits.max_external_audio_files {
+        return Err(StorageError::InvalidBackup(
+            "external_audio 清单条目数量超过上限".to_owned(),
+        ));
+    }
+    if manifest.files.len() != external_indices.len() {
+        return Err(StorageError::InvalidBackup(format!(
+            "external_audio 清单条目数（{}）与 ZIP 内实际外部音频条目数（{}）不一致",
+            manifest.files.len(),
+            external_indices.len()
+        )));
+    }
+
+    let zip_entries: HashSet<&str> = external_indices
+        .iter()
+        .map(|(_, full_name, _, _)| full_name.as_str())
+        .collect();
+
+    let mut valid_targets: HashSet<(ExternalAudioRefField, String)> = HashSet::new();
+    for m in &export.materials {
+        valid_targets.insert((ExternalAudioRefField::MaterialAudio, m.id.to_string()));
+    }
+    for s in &export.speaking_sessions {
+        valid_targets.insert((
+            ExternalAudioRefField::SpeakingSessionAudio,
+            s.id.to_string(),
+        ));
+    }
+    for t in &export.dialogue_turns {
+        valid_targets.insert((ExternalAudioRefField::DialogueTurnAudio, t.id.to_string()));
+    }
+    for a in &export.shadowing_attempts {
+        valid_targets.insert((ExternalAudioRefField::ShadowingUserAudio, a.id.to_string()));
+    }
+    for c in &export.cards {
+        if ListeningCardFront::from_json(&c.front).is_ok() {
+            valid_targets.insert((ExternalAudioRefField::CardFrontAudio, c.id.to_string()));
+        }
+    }
+
+    let mut seen_entries: HashSet<&str> = HashSet::with_capacity(manifest.files.len());
+    let mut seen_refs: HashSet<(ExternalAudioRefField, &str)> = HashSet::new();
+
+    for bundle in &manifest.files {
+        if !seen_entries.insert(bundle.entry.as_str()) {
+            return Err(StorageError::InvalidBackup(format!(
+                "external_audio 清单存在重复条目：{}",
+                bundle.entry
+            )));
+        }
+        if !zip_entries.contains(bundle.entry.as_str()) {
+            return Err(StorageError::InvalidBackup(format!(
+                "external_audio 清单引用了 ZIP 中不存在的条目：{}",
+                bundle.entry
+            )));
+        }
+        if bundle.refs.is_empty() {
+            return Err(StorageError::InvalidBackup(format!(
+                "external_audio 清单条目 {} 的 refs 列表为空",
+                bundle.entry
+            )));
+        }
+        for r in &bundle.refs {
+            if !seen_refs.insert((r.field, r.id.as_str())) {
+                return Err(StorageError::InvalidBackup(format!(
+                    "external_audio 清单存在重复目标引用：{:?}/{}",
+                    r.field, r.id
+                )));
+            }
+            if !valid_targets.contains(&(r.field, r.id.clone())) {
+                return Err(StorageError::InvalidBackup(format!(
+                    "external_audio 清单引用了 backup.json 中不存在或不可映射的记录：{:?}/{}",
+                    r.field, r.id
+                )));
+            }
+        }
+    }
+
+    if seen_entries.len() != zip_entries.len() {
+        return Err(StorageError::InvalidBackup(
+            "ZIP 中存在未在 external_audio 清单声明的外部音频条目".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn apply_external_audio_mapping(
+    export: &mut DatabaseExport,
+    stored_map: &HashMap<String, String>,
+) -> crate::Result<()> {
+    let Some(manifest) = export.external_audio.as_ref() else {
+        return Ok(());
+    };
+    let mut mat_map: HashMap<String, String> = HashMap::new();
+    let mut spk_map: HashMap<String, String> = HashMap::new();
+    let mut dlg_map: HashMap<String, String> = HashMap::new();
+    let mut shd_map: HashMap<String, String> = HashMap::new();
+    let mut card_map: HashMap<String, String> = HashMap::new();
+
+    for bundle in &manifest.files {
+        let Some(rel_key) = stored_map.get(&bundle.entry) else {
+            return Err(StorageError::InvalidBackup(format!(
+                "缺少外部音频落盘映射：{}",
+                bundle.entry
+            )));
+        };
+        for r in &bundle.refs {
+            match r.field {
+                ExternalAudioRefField::MaterialAudio => {
+                    mat_map.insert(r.id.clone(), rel_key.clone());
+                }
+                ExternalAudioRefField::SpeakingSessionAudio => {
+                    spk_map.insert(r.id.clone(), rel_key.clone());
+                }
+                ExternalAudioRefField::DialogueTurnAudio => {
+                    dlg_map.insert(r.id.clone(), rel_key.clone());
+                }
+                ExternalAudioRefField::ShadowingUserAudio => {
+                    shd_map.insert(r.id.clone(), rel_key.clone());
+                }
+                ExternalAudioRefField::CardFrontAudio => {
+                    card_map.insert(r.id.clone(), rel_key.clone());
+                }
+            }
+        }
+    }
+
+    for m in &mut export.materials {
+        if let Some(rel) = mat_map.get(&m.id.to_string()) {
+            m.audio_path = Some(rel.clone());
+        }
+    }
+    for s in &mut export.speaking_sessions {
+        if let Some(rel) = spk_map.get(&s.id.to_string()) {
+            s.audio_path = rel.clone();
+        }
+    }
+    for t in &mut export.dialogue_turns {
+        if let Some(rel) = dlg_map.get(&t.id.to_string()) {
+            t.audio_path = Some(rel.clone());
+        }
+    }
+    for a in &mut export.shadowing_attempts {
+        if let Some(rel) = shd_map.get(&a.id.to_string()) {
+            a.user_audio_path = rel.clone();
+        }
+    }
+    for c in &mut export.cards {
+        if let Some(rel) = card_map.get(&c.id.to_string()) {
+            let mut slice = ListeningCardFront::from_json(&c.front).map_err(|e| {
+                StorageError::InvalidBackup(format!("映射听力卡音频路径失败（{}）：{e}", c.id))
+            })?;
+            slice.audio_path = rel.clone();
+            c.front = slice.to_json().map_err(|e| {
+                StorageError::InvalidBackup(format!("序列化听力卡音频路径失败（{}）：{e}", c.id))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Uses `Stored` (zero re-compression overhead) for already-compressed audio formats and
@@ -735,6 +1294,32 @@ pub fn write_user_data_zip_from_export<F>(
     user_dir: &Path,
     zip_out: &Path,
     cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> crate::Result<ZipExportReport>
+where
+    F: FnMut(ZipTransferProgress),
+{
+    write_user_data_zip_from_export_with_options(
+        export,
+        user_dir,
+        zip_out,
+        &[],
+        &ZipBackupLimits::default(),
+        cancel,
+        on_progress,
+    )
+}
+
+/// Phase 2 (lock-free) ZIP backup writer with optional external audio bundling and explicit budgets.
+/// When `raw_external_refs` is empty (default-off), produces the exact legacy ZIP layout and
+/// `backup.json` shape (no `external_audio/` entries, no `external_audio` JSON key).
+pub fn write_user_data_zip_from_export_with_options<F>(
+    export: &DatabaseExport,
+    user_dir: &Path,
+    zip_out: &Path,
+    raw_external_refs: &[RawExternalAudioRef],
+    limits: &ZipBackupLimits,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> crate::Result<ZipExportReport>
 where
@@ -754,7 +1339,7 @@ where
     let mut tmp_guard = TempFileGuard::new(tmp_zip.clone());
 
     let mut audio_entries: Vec<(String, PathBuf, u64)> = Vec::new();
-    let mut bytes_total = 0u64;
+    let mut audio_bytes_planned = 0u64;
     if audio_dir.is_dir() {
         let mut entries: Vec<std::fs::DirEntry> =
             std::fs::read_dir(&audio_dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
@@ -775,11 +1360,70 @@ where
                 continue;
             }
             let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            bytes_total = bytes_total.saturating_add(len);
+            audio_bytes_planned = audio_bytes_planned.saturating_add(len);
             audio_entries.push((fname, entry.path(), len));
         }
     }
-    let files_total = audio_entries.len();
+
+    let mut accepted_external: Vec<(String, String, PathBuf, u64)> = Vec::new();
+    let mut manifest_files: Vec<ExternalAudioBundleEntry> = Vec::new();
+    let mut ext_bytes_planned = 0u64;
+    let mut skipped_external_audio_files = 0usize;
+
+    if !raw_external_refs.is_empty() {
+        let (candidates, pre_skipped) =
+            resolve_external_audio_candidates(user_dir, raw_external_refs);
+        skipped_external_audio_files = skipped_external_audio_files.saturating_add(pre_skipped);
+        let single_cap = limits
+            .max_single_external_audio_bytes
+            .min(limits.max_single_audio_bytes);
+
+        for cand in candidates {
+            let count_ok = accepted_external.len() < limits.max_external_audio_files;
+            let single_ok = cand.size <= single_cap;
+            let ext_total_ok = ext_bytes_planned
+                .checked_add(cand.size)
+                .is_some_and(|sum| sum <= limits.max_total_external_audio_bytes);
+            let combined_total_ok = audio_bytes_planned
+                .checked_add(ext_bytes_planned)
+                .and_then(|sum| sum.checked_add(cand.size))
+                .is_some_and(|sum| sum <= limits.max_total_audio_bytes);
+
+            if count_ok && single_ok && ext_total_ok && combined_total_ok {
+                let seq = accepted_external.len() + 1;
+                let file_part = sanitize_external_audio_filename(seq, &cand.canonical_path);
+                let full_entry = format!("external_audio/{file_part}");
+                ext_bytes_planned = ext_bytes_planned.saturating_add(cand.size);
+                manifest_files.push(ExternalAudioBundleEntry {
+                    entry: full_entry.clone(),
+                    refs: cand.refs,
+                });
+                accepted_external.push((full_entry, file_part, cand.canonical_path, cand.size));
+            } else {
+                skipped_external_audio_files = skipped_external_audio_files.saturating_add(1);
+            }
+        }
+    }
+
+    let export_to_write: Cow<'_, DatabaseExport> = if manifest_files.is_empty() {
+        if export.external_audio.is_some() {
+            let mut clean = export.clone();
+            clean.external_audio = None;
+            Cow::Owned(clean)
+        } else {
+            Cow::Borrowed(export)
+        }
+    } else {
+        let mut with_manifest = export.clone();
+        with_manifest.external_audio = Some(ExternalAudioManifest {
+            version: EXTERNAL_AUDIO_MANIFEST_VERSION,
+            files: manifest_files,
+        });
+        Cow::Owned(with_manifest)
+    };
+
+    let files_total = audio_entries.len().saturating_add(accepted_external.len());
+    let bytes_total = audio_bytes_planned.saturating_add(ext_bytes_planned);
 
     let deflated_opts =
         SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -787,10 +1431,12 @@ where
     let mut zw = zip::ZipWriter::new(file);
     zw.start_file("backup.json", deflated_opts)
         .map_err(zip_to_storage_err)?;
-    serde_json::to_writer(&mut zw, export)?;
+    serde_json::to_writer(&mut zw, export_to_write.as_ref())?;
 
     let mut audio_files = 0usize;
     let mut audio_bytes = 0u64;
+    let mut files_done = 0usize;
+    let mut bytes_done = 0u64;
     on_progress(ZipTransferProgress {
         files_done: 0,
         files_total,
@@ -809,20 +1455,58 @@ where
             .map_err(zip_to_storage_err)?;
         let mut f = std::fs::File::open(&path)?;
         let copied = copy_with_cancel(&mut f, &mut zw, cancel, |chunk_bytes| {
-            audio_bytes = audio_bytes.saturating_add(chunk_bytes);
+            bytes_done = bytes_done.saturating_add(chunk_bytes);
             on_progress(ZipTransferProgress {
-                files_done: audio_files,
+                files_done,
                 files_total,
-                bytes_done: audio_bytes,
+                bytes_done,
                 bytes_total,
             });
         })?;
-        let _ = copied;
+        audio_bytes = audio_bytes.saturating_add(copied);
         audio_files += 1;
+        files_done += 1;
         on_progress(ZipTransferProgress {
-            files_done: audio_files,
+            files_done,
             files_total,
-            bytes_done: audio_bytes,
+            bytes_done,
+            bytes_total,
+        });
+    }
+
+    let mut external_audio_files = 0usize;
+    let mut external_audio_bytes = 0u64;
+    for (full_entry, file_part, src_path, declared_size) in accepted_external {
+        if is_cancelled(cancel) {
+            return Err(StorageError::Cancelled);
+        }
+        let entry_opts = SimpleFileOptions::default()
+            .compression_method(compression_method_for_audio(&file_part));
+        zw.start_file(&full_entry, entry_opts)
+            .map_err(zip_to_storage_err)?;
+        let f = std::fs::File::open(&src_path)?;
+        let mut limited = f.take(declared_size.saturating_add(1));
+        let copied = copy_with_cancel(&mut limited, &mut zw, cancel, |chunk_bytes| {
+            bytes_done = bytes_done.saturating_add(chunk_bytes);
+            on_progress(ZipTransferProgress {
+                files_done,
+                files_total,
+                bytes_done,
+                bytes_total,
+            });
+        })?;
+        if copied != declared_size {
+            return Err(StorageError::InvalidBackup(format!(
+                "外部音频在导出期间大小发生变化（预期 {declared_size} 字节，实际读取 {copied} 字节），已中止本次导出"
+            )));
+        }
+        external_audio_bytes = external_audio_bytes.saturating_add(copied);
+        external_audio_files += 1;
+        files_done += 1;
+        on_progress(ZipTransferProgress {
+            files_done,
+            files_total,
+            bytes_done,
             bytes_total,
         });
     }
@@ -851,12 +1535,16 @@ where
         zip_bytes,
         audio_files,
         audio_bytes,
+        external_audio_files,
+        external_audio_bytes,
+        skipped_external_audio_files,
     })
 }
 
 /// Phase 1 (lock-free) ZIP backup preparation: validates every entry (symlinks, ZipSlip, size
-/// limits, unexpected files), streams & parses `backup.json`, and extracts only non-existing
-/// audio files into `<user_dir>/audio/.zip-import-<uuid>/`.
+/// limits, unexpected files, external audio manifest bidirectional consistency), streams & parses
+/// `backup.json`, and extracts only non-existing `audio/` files plus `external_audio/` files into
+/// `<user_dir>/audio/.zip-import-<uuid>/`.
 ///
 /// Never acquires `storage.lock()` and never modifies `<user_dir>/audio/<file>` directly; any
 /// failure or cancellation cleans up the entire staging directory automatically.
@@ -878,7 +1566,13 @@ where
 
     let mut json_idx: Option<usize> = None;
     let mut audio_indices: Vec<(usize, String, u64)> = Vec::new();
+    let mut external_indices: Vec<(usize, String, String, u64)> = Vec::new();
+    let mut seen_external_names: HashSet<String> = HashSet::new();
     let mut total_audio_bytes: u64 = 0;
+    let mut total_external_audio_bytes: u64 = 0;
+    let single_external_cap = limits
+        .max_single_external_audio_bytes
+        .min(limits.max_single_audio_bytes);
 
     for i in 0..archive.len() {
         if is_cancelled(cancel) {
@@ -891,11 +1585,9 @@ where
                 "ZIP 备份包含符号链接条目，已拒绝".to_owned(),
             ));
         }
-        if entry.is_dir() {
-            continue;
-        }
-        let raw_name = entry.name().map_err(zip_to_storage_err)?;
-        if entry.enclosed_name().is_none()
+        let raw_name = entry.name().map_err(zip_to_storage_err)?.into_owned();
+        if raw_name.contains('\0')
+            || entry.enclosed_name().is_none()
             || raw_name.contains('\\')
             || raw_name.contains(':')
             || raw_name.starts_with('/')
@@ -903,6 +1595,15 @@ where
             return Err(StorageError::InvalidBackup(format!(
                 "ZIP 包含不安全或绝对路径条目：{raw_name}"
             )));
+        }
+        if entry.is_dir() {
+            let trimmed_dir = raw_name.trim_end_matches('/');
+            if trimmed_dir == "external_audio" || trimmed_dir.starts_with("external_audio/") {
+                return Err(StorageError::InvalidBackup(format!(
+                    "ZIP 外部音频命名空间不允许目录条目：{raw_name}"
+                )));
+            }
+            continue;
         }
 
         if raw_name == "backup.json" {
@@ -935,13 +1636,56 @@ where
                     "ZIP 音频条目 {file_part} 超过单文件大小上限"
                 )));
             }
-            total_audio_bytes = total_audio_bytes.saturating_add(sz);
-            if total_audio_bytes > limits.max_total_audio_bytes {
+            total_audio_bytes = total_audio_bytes
+                .checked_add(sz)
+                .filter(|&sum| sum <= limits.max_total_audio_bytes)
+                .ok_or_else(|| {
+                    StorageError::InvalidBackup("ZIP 音频总解压字节超过预算上限".to_owned())
+                })?;
+            audio_indices.push((i, file_part.to_owned(), sz));
+        } else if let Some(file_part) = raw_name.strip_prefix("external_audio/") {
+            if file_part.is_empty()
+                || file_part.contains('/')
+                || file_part == "."
+                || file_part == ".."
+                || file_part.starts_with('.')
+                || file_part.starts_with(".import-")
+                || file_part.starts_with(".zip-import-")
+            {
+                return Err(StorageError::InvalidBackup(format!(
+                    "ZIP 外部音频条目路径不合法：{raw_name}"
+                )));
+            }
+            if !seen_external_names.insert(raw_name.clone()) {
+                return Err(StorageError::InvalidBackup(format!(
+                    "ZIP 包含重复的外部音频条目：{raw_name}"
+                )));
+            }
+            if external_indices.len() >= limits.max_external_audio_files {
                 return Err(StorageError::InvalidBackup(
-                    "ZIP 音频总解压字节超过预算上限".to_owned(),
+                    "ZIP 外部音频条目数量超过预算上限".to_owned(),
                 ));
             }
-            audio_indices.push((i, file_part.to_owned(), sz));
+            let sz = entry.size();
+            if sz > single_external_cap {
+                return Err(StorageError::InvalidBackup(format!(
+                    "ZIP 外部音频条目 {file_part} 超过单文件大小上限"
+                )));
+            }
+            total_external_audio_bytes = total_external_audio_bytes
+                .checked_add(sz)
+                .filter(|&sum| sum <= limits.max_total_external_audio_bytes)
+                .ok_or_else(|| {
+                    StorageError::InvalidBackup("ZIP 外部音频总解压字节超过预算上限".to_owned())
+                })?;
+            total_audio_bytes = total_audio_bytes
+                .checked_add(sz)
+                .filter(|&sum| sum <= limits.max_total_audio_bytes)
+                .ok_or_else(|| {
+                    StorageError::InvalidBackup("ZIP 音频总解压字节超过预算上限".to_owned())
+                })?;
+            let file_part_owned = file_part.to_owned();
+            external_indices.push((i, raw_name, file_part_owned, sz));
         } else {
             return Err(StorageError::InvalidBackup(format!(
                 "ZIP 包含非预期的文件条目：{raw_name}"
@@ -962,6 +1706,7 @@ where
         let entry = archive.by_index(j_idx).map_err(zip_to_storage_err)?;
         parse_backup_json_from_reader(entry, limits.max_json_bytes)?
     };
+    validate_external_manifest(&export, &external_indices, limits)?;
 
     let audio_dir = user_dir.join("audio");
     let mut to_extract: Vec<(usize, String, u64)> = Vec::new();
@@ -977,12 +1722,16 @@ where
         extract_bytes_total = extract_bytes_total.saturating_add(declared_size);
         to_extract.push((idx, fname, declared_size));
     }
+    for (_, _, _, declared_size) in &external_indices {
+        extract_bytes_total = extract_bytes_total.saturating_add(*declared_size);
+    }
 
-    let files_total = to_extract.len();
+    let files_total = to_extract.len().saturating_add(external_indices.len());
     let mut prepared = PreparedZipImport {
         export,
         staging_dir: None,
-        staged_files: Vec::with_capacity(files_total),
+        staged_files: Vec::with_capacity(to_extract.len()),
+        staged_external_files: Vec::with_capacity(external_indices.len()),
         skipped_existing,
     };
 
@@ -993,14 +1742,15 @@ where
         bytes_total: extract_bytes_total,
     });
 
-    if !to_extract.is_empty() {
+    if !to_extract.is_empty() || !external_indices.is_empty() {
         std::fs::create_dir_all(&audio_dir)?;
         let staging_dir = audio_dir.join(format!(".zip-import-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&staging_dir)?;
         prepared.staging_dir = Some(staging_dir.clone());
 
+        let mut files_done = 0usize;
         let mut bytes_done = 0u64;
-        for (files_done, (idx, fname, declared_size)) in to_extract.into_iter().enumerate() {
+        for (idx, fname, declared_size) in to_extract {
             if is_cancelled(cancel) {
                 return Err(StorageError::Cancelled);
             }
@@ -1027,8 +1777,64 @@ where
                 )));
             }
             prepared.staged_files.push((fname, staged_path));
+            files_done += 1;
             on_progress(ZipTransferProgress {
-                files_done: files_done + 1,
+                files_done,
+                files_total,
+                bytes_done,
+                bytes_total: extract_bytes_total,
+            });
+        }
+
+        for (ext_seq, (idx, full_entry, file_part, declared_size)) in
+            external_indices.into_iter().enumerate()
+        {
+            if is_cancelled(cancel) {
+                return Err(StorageError::Cancelled);
+            }
+            let staged_path = staging_dir.join(format!("ext-{ext_seq:04}-{}.tmp", Uuid::new_v4()));
+            let mut hasher = Sha256::new();
+            let copied = {
+                let entry = archive.by_index(idx).map_err(zip_to_storage_err)?;
+                let mut limited = entry.take(declared_size.saturating_add(1));
+                let mut out = std::fs::File::create(&staged_path)?;
+                let copied = copy_with_cancel_and_hash(
+                    &mut limited,
+                    &mut out,
+                    Some(&mut hasher),
+                    cancel,
+                    |chunk_bytes| {
+                        bytes_done = bytes_done.saturating_add(chunk_bytes);
+                        on_progress(ZipTransferProgress {
+                            files_done,
+                            files_total,
+                            bytes_done,
+                            bytes_total: extract_bytes_total,
+                        });
+                    },
+                )?;
+                Write::flush(&mut out)?;
+                copied
+            };
+            if copied != declared_size || copied > single_external_cap {
+                return Err(StorageError::InvalidBackup(format!(
+                    "ZIP 外部音频 {file_part} 解压字节不符（声明 {declared_size}，实际 {copied}）"
+                )));
+            }
+            let digest = hasher.finalize();
+            let uuid = derive_content_uuid(&digest);
+            let ext = sanitize_audio_extension(Path::new(&file_part));
+            let preferred_name = format!("{uuid}.{ext}");
+            prepared.staged_external_files.push(StagedExternalAudio {
+                entry_name: full_entry,
+                preferred_name,
+                ext,
+                declared_size,
+                staged_path,
+            });
+            files_done += 1;
+            on_progress(ZipTransferProgress {
+                files_done,
                 files_total,
                 bytes_done,
                 bytes_total: extract_bytes_total,
@@ -1089,6 +1895,9 @@ pub struct ZipBackupLimits {
     pub max_json_bytes: u64,
     pub max_single_audio_bytes: u64,
     pub max_total_audio_bytes: u64,
+    pub max_external_audio_files: usize,
+    pub max_single_external_audio_bytes: u64,
+    pub max_total_external_audio_bytes: u64,
 }
 
 impl Default for ZipBackupLimits {
@@ -1097,6 +1906,9 @@ impl Default for ZipBackupLimits {
             max_json_bytes: 256 * 1024 * 1024,
             max_single_audio_bytes: 4 * 1024 * 1024 * 1024,
             max_total_audio_bytes: 50 * 1024 * 1024 * 1024,
+            max_external_audio_files: 512,
+            max_single_external_audio_bytes: 4 * 1024 * 1024 * 1024,
+            max_total_external_audio_bytes: 20 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -1106,6 +1918,9 @@ pub struct ZipExportReport {
     pub zip_bytes: u64,
     pub audio_files: usize,
     pub audio_bytes: u64,
+    pub external_audio_files: usize,
+    pub external_audio_bytes: u64,
+    pub skipped_external_audio_files: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1113,6 +1928,8 @@ pub struct ZipImportReport {
     pub records: ImportBackupReport,
     pub extracted_audio_files: usize,
     pub skipped_existing_audio_files: usize,
+    pub extracted_external_audio_files: usize,
+    pub skipped_existing_external_audio_files: usize,
 }
 
 pub(crate) fn import_rows_in_tx(
@@ -1440,4 +2257,134 @@ pub(crate) fn import_rows_in_tx(
     mistakes_v4::upsert_shadowing_backup_rows(tx, user_dir, &export.shadowing_attempts, report)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod external_audio_unit_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn database_export_external_audio_serde_default_and_skip_none() {
+        let dir = tempdir().unwrap();
+        let st = Storage::open(&dir.path().join("u.db")).unwrap();
+        st.migrate().unwrap();
+
+        let export = st.export_user_data(1_000).unwrap();
+        assert!(export.external_audio.is_none());
+        let json = st.export_user_data_json(1_000).unwrap();
+        assert!(
+            !json.contains("external_audio"),
+            "None external_audio must be omitted from JSON"
+        );
+        let parsed: DatabaseExport = serde_json::from_str(&json).unwrap();
+        assert!(parsed.external_audio.is_none());
+    }
+
+    #[test]
+    fn external_candidate_filter_dedups_canonical_and_sanitizes_names() {
+        let dir = tempdir().unwrap();
+        let user_dir = dir.path().join("user");
+        let audio_dir = user_dir.join("audio");
+        let ext_dir = dir.path().join("external");
+        std::fs::create_dir_all(&audio_dir).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        let f_cn = ext_dir.join("听力 课 (1) \"a..b\".MP3");
+        std::fs::write(&f_cn, b"CN-AUDIO").unwrap();
+        let f_dots = ext_dir.join("...weird..name.wav");
+        std::fs::write(&f_dots, b"DOTS-AUDIO").unwrap();
+        let f_managed = audio_dir.join("already.wav");
+        std::fs::write(&f_managed, b"MANAGED").unwrap();
+
+        let mut raw_refs = vec![
+            RawExternalAudioRef {
+                raw_path: f_cn.to_string_lossy().into_owned(),
+                target: ExternalAudioRef {
+                    field: ExternalAudioRefField::MaterialAudio,
+                    id: "mat-1".to_owned(),
+                },
+            },
+            RawExternalAudioRef {
+                raw_path: f_cn.to_string_lossy().into_owned(),
+                target: ExternalAudioRef {
+                    field: ExternalAudioRefField::CardFrontAudio,
+                    id: "card-1".to_owned(),
+                },
+            },
+            RawExternalAudioRef {
+                raw_path: f_dots.to_string_lossy().into_owned(),
+                target: ExternalAudioRef {
+                    field: ExternalAudioRefField::SpeakingSessionAudio,
+                    id: "spk-1".to_owned(),
+                },
+            },
+            RawExternalAudioRef {
+                raw_path: f_managed.to_string_lossy().into_owned(),
+                target: ExternalAudioRef {
+                    field: ExternalAudioRefField::DialogueTurnAudio,
+                    id: "turn-1".to_owned(),
+                },
+            },
+            RawExternalAudioRef {
+                raw_path: ext_dir.join("missing.mp3").to_string_lossy().into_owned(),
+                target: ExternalAudioRef {
+                    field: ExternalAudioRefField::ShadowingUserAudio,
+                    id: "shd-missing".to_owned(),
+                },
+            },
+        ];
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let sym_path = ext_dir.join("link.mp3");
+            std::os::unix::fs::symlink(&f_cn, &sym_path).unwrap();
+            raw_refs.push(RawExternalAudioRef {
+                raw_path: sym_path.to_string_lossy().into_owned(),
+                target: ExternalAudioRef {
+                    field: ExternalAudioRefField::MaterialAudio,
+                    id: "mat-sym".to_owned(),
+                },
+            });
+
+            // Non-UTF-8 filename must still sanitize to pure ASCII safe entry name.
+            let bad_utf8 = OsStr::from_bytes(b"\xff\xfe..bad name.mp3");
+            let bad_path = ext_dir.join(bad_utf8);
+            let sanitized = sanitize_external_audio_filename(7, &bad_path);
+            assert!(sanitized.is_ascii());
+            assert!(sanitized.starts_with("0007-"));
+            assert!(sanitized.ends_with(".mp3"));
+            assert!(!sanitized.contains(".."));
+            assert!(!sanitized.contains('/'));
+        }
+
+        let (cands, skipped) = resolve_external_audio_candidates(&user_dir, &raw_refs);
+        assert_eq!(cands.len(), 2, "two unique real external files");
+        #[cfg(unix)]
+        assert_eq!(skipped, 2, "missing file + symlink skipped");
+        #[cfg(not(unix))]
+        assert_eq!(skipped, 1, "missing file skipped");
+
+        let cn_canon = std::fs::canonicalize(&f_cn).unwrap();
+        let cn_cand = cands.iter().find(|c| c.canonical_path == cn_canon).unwrap();
+        assert_eq!(cn_cand.refs.len(), 2, "merged material + card refs");
+        let sanitized_cn = sanitize_external_audio_filename(1, &cn_cand.canonical_path);
+        assert!(sanitized_cn.is_ascii());
+        assert!(sanitized_cn.starts_with("0001-"));
+        assert!(sanitized_cn.ends_with(".mp3"));
+        assert!(!sanitized_cn.contains(".."));
+        assert!(!sanitized_cn.contains(' '));
+        assert!(!sanitized_cn.contains('"'));
+
+        let dots_canon = std::fs::canonicalize(&f_dots).unwrap();
+        let dots_cand = cands
+            .iter()
+            .find(|c| c.canonical_path == dots_canon)
+            .unwrap();
+        let sanitized_dots = sanitize_external_audio_filename(2, &dots_cand.canonical_path);
+        assert!(sanitized_dots.is_ascii());
+        assert_eq!(sanitized_dots, "0002-weird_name.wav");
+    }
 }

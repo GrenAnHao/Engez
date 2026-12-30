@@ -5,7 +5,11 @@ use english_core::{
     MaterialSourceType, ShadowingAttempt, ShadowingSourceKind, SpeakingSession, UnitOrigin,
     UnitPayload, UnitProgress, UnitStage, UserWordState, WordFamiliarity,
 };
-use english_storage::{BackupScope, DatabaseExport, SCHEMA_VERSION, Storage, ZipBackupLimits};
+use english_storage::{
+    BackupScope, DatabaseExport, EXTERNAL_AUDIO_MANIFEST_VERSION, ExternalAudioBundleEntry,
+    ExternalAudioManifest, ExternalAudioRef, ExternalAudioRefField, SCHEMA_VERSION, Storage,
+    ZipBackupLimits,
+};
 use rusqlite::{Connection, params};
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -714,4 +718,916 @@ fn write_test_zip(
     zw.start_file(extra_name, opts).unwrap();
     zw.write_all(extra_bytes).unwrap();
     zw.finish().unwrap();
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct LegacyDatabaseExportMirror {
+    schema_version: u32,
+    exported_at_ms: i64,
+    #[serde(default)]
+    backup_scope: serde_json::Value,
+    materials: Vec<serde_json::Value>,
+    segments: Vec<serde_json::Value>,
+    items: Vec<serde_json::Value>,
+    cards: Vec<serde_json::Value>,
+    reviews: Vec<serde_json::Value>,
+    mistakes: Vec<serde_json::Value>,
+    speaking_sessions: Vec<serde_json::Value>,
+    #[serde(default)]
+    learner_profile: Option<serde_json::Value>,
+    #[serde(default)]
+    lexicon_entries: Vec<serde_json::Value>,
+    #[serde(default)]
+    user_word_states: Vec<serde_json::Value>,
+    #[serde(default)]
+    wordbooks: Vec<serde_json::Value>,
+    #[serde(default)]
+    wordbook_words: Vec<serde_json::Value>,
+    #[serde(default)]
+    curriculum_units: Vec<serde_json::Value>,
+    #[serde(default)]
+    unit_progress: Vec<serde_json::Value>,
+    #[serde(default)]
+    dialogue_sessions: Vec<serde_json::Value>,
+    #[serde(default)]
+    dialogue_turns: Vec<serde_json::Value>,
+    #[serde(default)]
+    phoneme_progress: Vec<serde_json::Value>,
+    #[serde(default)]
+    phoneme_confusion_stats: Vec<serde_json::Value>,
+    #[serde(default)]
+    phonetics_diagnostics: Vec<serde_json::Value>,
+    #[serde(default)]
+    shadowing_attempts: Vec<serde_json::Value>,
+}
+
+fn read_zip_entries_and_json(path: &std::path::Path) -> (Vec<String>, String) {
+    let f = std::fs::File::open(path).unwrap();
+    let mut z = zip::ZipArchive::new(f).unwrap();
+    let mut names = Vec::new();
+    for i in 0..z.len() {
+        let e = z.by_index(i).unwrap();
+        names.push(e.name().unwrap().into_owned());
+    }
+    let mut json = String::new();
+    z.by_name("backup.json")
+        .unwrap()
+        .read_to_string(&mut json)
+        .unwrap();
+    (names, json)
+}
+
+#[test]
+fn switch_off_zip_layout_and_json_bytes_match_legacy_shape() {
+    let dir = tempdir().unwrap();
+    let user_a = dir.path().join("userA");
+    let ext_dir = dir.path().join("ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let st = open_at(&user_a);
+
+    let managed = user_a.join("audio/rec-owned.wav");
+    std::fs::write(&managed, b"MANAGED-AUDIO").unwrap();
+    let ext_file = ext_dir.join("external-source.mp3");
+    std::fs::write(&ext_file, b"EXTERNAL-MP3-DATA").unwrap();
+
+    st.insert_material(&Material {
+        id: Uuid::new_v4(),
+        title: "Owned".to_owned(),
+        source_type: MaterialSourceType::Audio,
+        source_uri: None,
+        raw_text: Some("hello".to_owned()),
+        audio_path: Some(managed.to_string_lossy().into_owned()),
+        duration_ms: Some(1_000),
+        created_at: 1_000,
+        updated_at: 1_000,
+    })
+    .unwrap();
+    st.insert_material(&Material {
+        id: Uuid::new_v4(),
+        title: "External".to_owned(),
+        source_type: MaterialSourceType::Audio,
+        source_uri: Some(ext_file.to_string_lossy().into_owned()),
+        raw_text: Some("world".to_owned()),
+        audio_path: Some(ext_file.to_string_lossy().into_owned()),
+        duration_ms: Some(2_000),
+        created_at: 1_001,
+        updated_at: 1_001,
+    })
+    .unwrap();
+
+    let zip_default = dir.path().join("default.zip");
+    let zip_off = dir.path().join("explicit-off.zip");
+    let r1 = st.export_user_data_zip(&zip_default, 5_000).unwrap();
+    let r2 = st
+        .export_user_data_zip_with_options(&zip_off, 5_000, false, &ZipBackupLimits::default())
+        .unwrap();
+
+    assert_eq!(r1.audio_files, 1);
+    assert_eq!(r1.external_audio_files, 0);
+    assert_eq!(r1.external_audio_bytes, 0);
+    assert_eq!(r1.skipped_external_audio_files, 0);
+    assert_eq!(r2.audio_files, r1.audio_files);
+    assert_eq!(r2.external_audio_files, 0);
+    assert_eq!(r2.skipped_external_audio_files, 0);
+
+    let (names1, json1) = read_zip_entries_and_json(&zip_default);
+    let (names2, json2) = read_zip_entries_and_json(&zip_off);
+    assert_eq!(names1, names2);
+    assert_eq!(names1, vec!["backup.json", "audio/rec-owned.wav"]);
+    assert_eq!(json1, json2);
+    assert!(!json1.contains("external_audio"));
+    assert!(!json1.contains(&ext_dir.to_string_lossy().to_string()));
+
+    // Legacy strict mirror (with deny_unknown_fields and NO external_audio field) accepts it.
+    let parsed: LegacyDatabaseExportMirror = serde_json::from_str(&json1).unwrap();
+    assert_eq!(parsed.schema_version, SCHEMA_VERSION);
+}
+
+#[test]
+fn external_zip_export_dedups_skips_overruns_and_preserves_sources() {
+    let dir = tempdir().unwrap();
+    let user_a = dir.path().join("userA");
+    let ext_a = dir.path().join("extA");
+    let ext_b = dir.path().join("extB");
+    std::fs::create_dir_all(&ext_a).unwrap();
+    std::fs::create_dir_all(&ext_b).unwrap();
+    let st = open_at(&user_a);
+
+    let managed = user_a.join("audio/managed.wav");
+    std::fs::write(&managed, b"MANAGED-1234").unwrap();
+
+    // Same basename `lesson.mp3` in two directories with different bytes.
+    let shared_x = ext_a.join("lesson.mp3");
+    let other_y = ext_b.join("lesson.mp3");
+    let oversize_z = ext_b.join("huge.mp3");
+    std::fs::write(&shared_x, b"SHARED-X-CONTENT-16").unwrap();
+    std::fs::write(&other_y, b"OTHER-Y-CONTENT-15").unwrap();
+    std::fs::write(&oversize_z, vec![b'Z'; 400]).unwrap();
+    let mtime_x = std::fs::metadata(&shared_x).unwrap().modified().unwrap();
+
+    let mat_x = Uuid::new_v4();
+    let mat_y = Uuid::new_v4();
+    let mat_z = Uuid::new_v4();
+    let mat_ref_only = Uuid::new_v4();
+    for (id, title, path) in [
+        (mat_x, "Mat X", &shared_x),
+        (mat_y, "Mat Y", &other_y),
+        (mat_z, "Mat Z", &oversize_z),
+    ] {
+        st.insert_material(&Material {
+            id,
+            title: title.to_owned(),
+            source_type: MaterialSourceType::Audio,
+            source_uri: Some(path.to_string_lossy().into_owned()),
+            raw_text: Some(title.to_owned()),
+            audio_path: Some(path.to_string_lossy().into_owned()),
+            duration_ms: Some(1_000),
+            created_at: 1_000,
+            updated_at: 1_000,
+        })
+        .unwrap();
+    }
+
+    // Listening card also references shared_x -> must dedup with mat_x!
+    let item_x = Uuid::new_v4();
+    st.insert_item(&mk_item(item_x, Some(mat_x))).unwrap();
+    let card_x = Uuid::new_v4();
+    let front_x = ListeningCardFront {
+        material_id: mat_x,
+        segment_id: None,
+        audio_path: shared_x.to_string_lossy().into_owned(),
+        start_ms: 0,
+        end_ms: 1_000,
+    }
+    .to_json()
+    .unwrap();
+    st.insert_card(&Card {
+        id: card_x,
+        item_id: item_x,
+        card_type: CardType::Listening,
+        front: front_x,
+        back: "back".to_owned(),
+        due: 2_000,
+        stability: 1.0,
+        difficulty: 5.0,
+        reps: 0,
+        lapses: 0,
+        last_review: None,
+        created_at: 1_000,
+    })
+    .unwrap();
+
+    // Shadowing ref_audio_path pointing to external file must NOT be bundled.
+    let ref_only_file = ext_a.join("ref-only.mp3");
+    std::fs::write(&ref_only_file, b"REF-ONLY").unwrap();
+    st.insert_shadowing_attempt(&ShadowingAttempt {
+        id: mat_ref_only,
+        source_kind: ShadowingSourceKind::Unit,
+        target_text: "hello".to_owned(),
+        ref_audio_path: Some(ref_only_file.to_string_lossy().into_owned()),
+        ref_start_ms: None,
+        ref_end_ms: None,
+        user_audio_path: managed.to_string_lossy().into_owned(),
+        contour_score: None,
+        duration_ratio: None,
+        voiced_ratio: None,
+        transcript: None,
+        missed_words: Vec::new(),
+        created_at: 1_000,
+    })
+    .unwrap();
+
+    // Optional Unix symlink source -> must be skipped, never followed.
+    #[cfg(unix)]
+    {
+        let sym_src = ext_a.join("sym-lesson.mp3");
+        std::os::unix::fs::symlink(&shared_x, &sym_src).unwrap();
+        st.insert_material(&Material {
+            id: Uuid::new_v4(),
+            title: "Sym".to_owned(),
+            source_type: MaterialSourceType::Audio,
+            source_uri: None,
+            raw_text: Some("sym".to_owned()),
+            audio_path: Some(sym_src.to_string_lossy().into_owned()),
+            duration_ms: Some(500),
+            created_at: 1_002,
+            updated_at: 1_002,
+        })
+        .unwrap();
+    }
+
+    // 1. Normal budget: X, Y, Z bundled with unique names; X deduped (2 refs); symlink skipped.
+    let zip_normal = dir.path().join("ext-normal.zip");
+    let rep_normal = st
+        .export_user_data_zip_with_options(&zip_normal, 6_000, true, &ZipBackupLimits::default())
+        .unwrap();
+    assert_eq!(rep_normal.audio_files, 1);
+    assert_eq!(rep_normal.external_audio_files, 3);
+    assert_eq!(
+        rep_normal.external_audio_bytes as usize,
+        b"SHARED-X-CONTENT-16".len() + b"OTHER-Y-CONTENT-15".len() + 400
+    );
+    #[cfg(unix)]
+    assert_eq!(rep_normal.skipped_external_audio_files, 1);
+    #[cfg(not(unix))]
+    assert_eq!(rep_normal.skipped_external_audio_files, 0);
+
+    let (names_n, json_n) = read_zip_entries_and_json(&zip_normal);
+    assert!(!json_n.contains(&ext_a.to_string_lossy().to_string()));
+    assert!(!json_n.contains(&ext_b.to_string_lossy().to_string()));
+    let ext_entries: Vec<&String> = names_n
+        .iter()
+        .filter(|n| n.starts_with("external_audio/"))
+        .collect();
+    assert_eq!(ext_entries.len(), 3);
+    let parsed_n: DatabaseExport = serde_json::from_str(&json_n).unwrap();
+    let manifest = parsed_n.external_audio.as_ref().expect("manifest present");
+    assert_eq!(manifest.version, EXTERNAL_AUDIO_MANIFEST_VERSION);
+    assert_eq!(manifest.files.len(), 3);
+    let shared_bundle = manifest
+        .files
+        .iter()
+        .find(|b| {
+            b.refs.contains(&ExternalAudioRef {
+                field: ExternalAudioRefField::MaterialAudio,
+                id: mat_x.to_string(),
+            })
+        })
+        .expect("shared bundle");
+    assert!(shared_bundle.refs.contains(&ExternalAudioRef {
+        field: ExternalAudioRefField::CardFrontAudio,
+        id: card_x.to_string(),
+    }));
+    assert_eq!(shared_bundle.refs.len(), 2);
+
+    // 2. Tight single-file budget (100 bytes): huge.mp3 (400B) skipped, X & Y succeed.
+    let zip_tight = dir.path().join("ext-tight.zip");
+    let tight = ZipBackupLimits {
+        max_single_external_audio_bytes: 100,
+        ..ZipBackupLimits::default()
+    };
+    let rep_tight = st
+        .export_user_data_zip_with_options(&zip_tight, 6_001, true, &tight)
+        .unwrap();
+    assert_eq!(rep_tight.audio_files, 1);
+    assert_eq!(rep_tight.external_audio_files, 2);
+    #[cfg(unix)]
+    assert_eq!(rep_tight.skipped_external_audio_files, 2);
+    #[cfg(not(unix))]
+    assert_eq!(rep_tight.skipped_external_audio_files, 1);
+
+    // Source files completely untouched (bytes + mtime) and no leftover .tmp-* zip files.
+    assert_eq!(std::fs::read(&shared_x).unwrap(), b"SHARED-X-CONTENT-16");
+    assert_eq!(
+        std::fs::metadata(&shared_x).unwrap().modified().unwrap(),
+        mtime_x
+    );
+    let leftover_tmp: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(leftover_tmp.is_empty());
+}
+
+fn write_multi_test_zip(
+    path: &std::path::Path,
+    json: &str,
+    entries: &[(&str, &[u8], bool, Option<u32>)],
+) {
+    let f = std::fs::File::create(path).unwrap();
+    let mut zw = zip::ZipWriter::new(f);
+    let base_opts =
+        SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    zw.start_file("backup.json", base_opts).unwrap();
+    zw.write_all(json.as_bytes()).unwrap();
+    for (name, data, is_dir, unix_mode) in entries {
+        let mut opts = base_opts;
+        if let Some(m) = unix_mode {
+            opts = opts.system(zip::System::Unix).unix_permissions(*m);
+        }
+        if *is_dir {
+            zw.add_directory(*name, opts).unwrap();
+        } else {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+    }
+    zw.finish().unwrap();
+}
+
+#[test]
+fn import_zip_rejects_bad_external_paths_budgets_and_manifest_before_snapshot() {
+    let dir = tempdir().unwrap();
+    let user_a = dir.path().join("userA");
+    let user_b = dir.path().join("userB");
+    let ext_dir = dir.path().join("ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let st_a = open_at(&user_a);
+    let st_b = open_at(&user_b);
+
+    let ext_file = ext_dir.join("clip.mp3");
+    std::fs::write(&ext_file, b"EXT-CLIP-16BYTES").unwrap();
+    let mat_id = Uuid::new_v4();
+    st_a.insert_material(&Material {
+        id: mat_id,
+        title: "Mat A".to_owned(),
+        source_type: MaterialSourceType::Audio,
+        source_uri: None,
+        raw_text: Some("hello".to_owned()),
+        audio_path: Some(ext_file.to_string_lossy().into_owned()),
+        duration_ms: Some(1_000),
+        created_at: 1_000,
+        updated_at: 1_000,
+    })
+    .unwrap();
+    let item_id = Uuid::new_v4();
+    st_a.insert_item(&mk_item(item_id, Some(mat_id))).unwrap();
+    let plain_card_id = Uuid::new_v4();
+    st_a.insert_card(&Card {
+        id: plain_card_id,
+        item_id,
+        card_type: CardType::Word,
+        front: "not-json-listening-front".to_owned(),
+        back: "back".to_owned(),
+        due: 2_000,
+        stability: 1.0,
+        difficulty: 5.0,
+        reps: 0,
+        lapses: 0,
+        last_review: None,
+        created_at: 1_000,
+    })
+    .unwrap();
+
+    // Sentinel pre-import snapshot on B: every rejected import MUST NOT overwrite it!
+    let pre_bak = user_b.join("user-data.db.pre-import.bak");
+    let sentinel = b"PRE-IMPORT-SENTINEL-DO-NOT-TOUCH";
+    std::fs::write(&pre_bak, sentinel).unwrap();
+
+    let assert_b_untouched = |label: &str| {
+        assert_eq!(
+            std::fs::read(&pre_bak).unwrap(),
+            sentinel,
+            "{label}: .pre-import.bak must remain untouched"
+        );
+        assert_eq!(
+            st_b.list_materials().unwrap().len(),
+            0,
+            "{label}: DB must remain untouched"
+        );
+        let audio_entries: Vec<_> = std::fs::read_dir(user_b.join("audio"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            audio_entries.is_empty(),
+            "{label}: user_b/audio must have no files or temp staging dirs: {audio_entries:?}"
+        );
+    };
+
+    let base_export = st_a.export_user_data(2_000).unwrap();
+    let base_json = serde_json::to_string(&base_export).unwrap();
+
+    // 1. Bad path shapes & directory entries inside external_audio/
+    for (label, name, is_dir) in [
+        ("nested", "external_audio/sub/x.mp3", false),
+        ("dotdot", "external_audio/../x.mp3", false),
+        ("backslash", r"external_audio\evil.mp3", false),
+        ("drive", "external_audio/C:evil.mp3", false),
+        ("hidden", "external_audio/.hidden.mp3", false),
+        ("ext-root-dir", "external_audio/", true),
+        ("ext-sub-dir", "external_audio/sub/", true),
+    ] {
+        let p = dir.path().join(format!("bad-path-{label}.zip"));
+        write_multi_test_zip(&p, &base_json, &[(name, b"abc", is_dir, None)]);
+        assert!(st_b.import_backup_zip(&p).is_err(), "must reject {label}");
+        assert_b_untouched(label);
+    }
+
+    // 2. Unix symlink entry inside external_audio/ (works identically on Linux & Windows)
+    let sym_zip = dir.path().join("ext-sym.zip");
+    let mut exp_sym = base_export.clone();
+    exp_sym.external_audio = Some(ExternalAudioManifest {
+        version: 1,
+        files: vec![ExternalAudioBundleEntry {
+            entry: "external_audio/0001-link.mp3".to_owned(),
+            refs: vec![ExternalAudioRef {
+                field: ExternalAudioRefField::MaterialAudio,
+                id: mat_id.to_string(),
+            }],
+        }],
+    });
+    write_multi_test_zip(
+        &sym_zip,
+        &serde_json::to_string(&exp_sym).unwrap(),
+        &[(
+            "external_audio/0001-link.mp3",
+            b"target",
+            false,
+            Some(0o777),
+        )],
+    );
+    let mut raw = std::fs::read(&sym_zip).unwrap();
+    let mut pos = 0;
+    let mut patched = false;
+    while pos + 46 <= raw.len() {
+        if &raw[pos..pos + 4] == b"PK\x01\x02" {
+            let name_len = u16::from_le_bytes([raw[pos + 28], raw[pos + 29]]) as usize;
+            if pos + 46 + name_len <= raw.len()
+                && &raw[pos + 46..pos + 46 + name_len] == b"external_audio/0001-link.mp3"
+            {
+                let ext_attr = (0o120777u32 << 16).to_le_bytes();
+                raw[pos + 38..pos + 42].copy_from_slice(&ext_attr);
+                patched = true;
+            }
+        }
+        pos += 1;
+    }
+    assert!(patched);
+    std::fs::write(&sym_zip, &raw).unwrap();
+    assert!(st_b.import_backup_zip(&sym_zip).is_err());
+    assert_b_untouched("unix-symlink");
+
+    // 3. Non-UTF-8 entry name patched in both local & central headers
+    let non_utf8_zip = dir.path().join("ext-non-utf8.zip");
+    write_multi_test_zip(
+        &non_utf8_zip,
+        &base_json,
+        &[("external_audio/0001-aaaa.mp3", b"abc", false, None)],
+    );
+    let mut raw_u = std::fs::read(&non_utf8_zip).unwrap();
+    let needle = b"external_audio/0001-aaaa.mp3";
+    let repl = b"external_audio/0001-\xff\xfeaa.mp3";
+    assert_eq!(needle.len(), repl.len());
+    let mut hits = 0;
+    let mut i = 0;
+    while i + needle.len() <= raw_u.len() {
+        if &raw_u[i..i + needle.len()] == needle {
+            raw_u[i..i + needle.len()].copy_from_slice(repl);
+            hits += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    assert!(hits >= 2, "must patch both local and central headers");
+    std::fs::write(&non_utf8_zip, &raw_u).unwrap();
+    assert!(st_b.import_backup_zip(&non_utf8_zip).is_err());
+    assert_b_untouched("non-utf8");
+
+    // 4. Malformed / mismatched manifests
+    let make_manifest_zip =
+        |name: &str, m: Option<ExternalAudioManifest>, entries: &[(&str, &[u8])]| {
+            let mut ex = base_export.clone();
+            ex.external_audio = m;
+            let p = dir.path().join(format!("bad-manifest-{name}.zip"));
+            let wrapped: Vec<(&str, &[u8], bool, Option<u32>)> =
+                entries.iter().map(|(n, b)| (*n, *b, false, None)).collect();
+            write_multi_test_zip(&p, &serde_json::to_string(&ex).unwrap(), &wrapped);
+            p
+        };
+
+    let bad_manifest_cases = vec![
+        (
+            "orphan-entry-no-manifest",
+            make_manifest_zip("orphan", None, &[("external_audio/0001-a.mp3", b"abc")]),
+        ),
+        (
+            "manifest-without-zip-entries",
+            make_manifest_zip(
+                "missing-entry",
+                Some(ExternalAudioManifest {
+                    version: 1,
+                    files: vec![ExternalAudioBundleEntry {
+                        entry: "external_audio/0001-a.mp3".to_owned(),
+                        refs: vec![ExternalAudioRef {
+                            field: ExternalAudioRefField::MaterialAudio,
+                            id: mat_id.to_string(),
+                        }],
+                    }],
+                }),
+                &[],
+            ),
+        ),
+        (
+            "empty-manifest-with-no-entries",
+            make_manifest_zip(
+                "empty-manifest",
+                Some(ExternalAudioManifest {
+                    version: 1,
+                    files: vec![],
+                }),
+                &[],
+            ),
+        ),
+        (
+            "bad-version",
+            make_manifest_zip(
+                "bad-ver",
+                Some(ExternalAudioManifest {
+                    version: 2,
+                    files: vec![ExternalAudioBundleEntry {
+                        entry: "external_audio/0001-a.mp3".to_owned(),
+                        refs: vec![ExternalAudioRef {
+                            field: ExternalAudioRefField::MaterialAudio,
+                            id: mat_id.to_string(),
+                        }],
+                    }],
+                }),
+                &[("external_audio/0001-a.mp3", b"abc")],
+            ),
+        ),
+        (
+            "empty-refs",
+            make_manifest_zip(
+                "empty-refs",
+                Some(ExternalAudioManifest {
+                    version: 1,
+                    files: vec![ExternalAudioBundleEntry {
+                        entry: "external_audio/0001-a.mp3".to_owned(),
+                        refs: vec![],
+                    }],
+                }),
+                &[("external_audio/0001-a.mp3", b"abc")],
+            ),
+        ),
+        (
+            "unknown-record-id",
+            make_manifest_zip(
+                "unknown-id",
+                Some(ExternalAudioManifest {
+                    version: 1,
+                    files: vec![ExternalAudioBundleEntry {
+                        entry: "external_audio/0001-a.mp3".to_owned(),
+                        refs: vec![ExternalAudioRef {
+                            field: ExternalAudioRefField::MaterialAudio,
+                            id: Uuid::new_v4().to_string(),
+                        }],
+                    }],
+                }),
+                &[("external_audio/0001-a.mp3", b"abc")],
+            ),
+        ),
+        (
+            "unparseable-card-front-target",
+            make_manifest_zip(
+                "bad-card-front",
+                Some(ExternalAudioManifest {
+                    version: 1,
+                    files: vec![ExternalAudioBundleEntry {
+                        entry: "external_audio/0001-a.mp3".to_owned(),
+                        refs: vec![ExternalAudioRef {
+                            field: ExternalAudioRefField::CardFrontAudio,
+                            id: plain_card_id.to_string(),
+                        }],
+                    }],
+                }),
+                &[("external_audio/0001-a.mp3", b"abc")],
+            ),
+        ),
+        (
+            "duplicate-ref-target",
+            make_manifest_zip(
+                "dup-ref",
+                Some(ExternalAudioManifest {
+                    version: 1,
+                    files: vec![ExternalAudioBundleEntry {
+                        entry: "external_audio/0001-a.mp3".to_owned(),
+                        refs: vec![
+                            ExternalAudioRef {
+                                field: ExternalAudioRefField::MaterialAudio,
+                                id: mat_id.to_string(),
+                            },
+                            ExternalAudioRef {
+                                field: ExternalAudioRefField::MaterialAudio,
+                                id: mat_id.to_string(),
+                            },
+                        ],
+                    }],
+                }),
+                &[("external_audio/0001-a.mp3", b"abc")],
+            ),
+        ),
+    ];
+    for (label, p) in bad_manifest_cases {
+        assert!(st_b.import_backup_zip(&p).is_err(), "must reject {label}");
+        assert_b_untouched(label);
+    }
+
+    // 5. All 4 budget ceilings rejected before snapshot/writes
+    let valid_ext_zip = dir.path().join("valid-for-budget.zip");
+    st_a.export_user_data_zip_with_options(
+        &valid_ext_zip,
+        3_000,
+        true,
+        &ZipBackupLimits::default(),
+    )
+    .unwrap();
+    for (label, lim) in [
+        (
+            "max-ext-files",
+            ZipBackupLimits {
+                max_external_audio_files: 0,
+                ..ZipBackupLimits::default()
+            },
+        ),
+        (
+            "max-single-ext-bytes",
+            ZipBackupLimits {
+                max_single_external_audio_bytes: 4,
+                ..ZipBackupLimits::default()
+            },
+        ),
+        (
+            "max-total-ext-bytes",
+            ZipBackupLimits {
+                max_total_external_audio_bytes: 4,
+                ..ZipBackupLimits::default()
+            },
+        ),
+        (
+            "max-combined-total-audio-bytes",
+            ZipBackupLimits {
+                max_total_audio_bytes: 4,
+                ..ZipBackupLimits::default()
+            },
+        ),
+    ] {
+        assert!(
+            st_b.import_backup_zip_with_limits(&valid_ext_zip, &lim)
+                .is_err(),
+            "must reject budget {label}"
+        );
+        assert_b_untouched(label);
+    }
+}
+
+#[test]
+fn external_audio_zip_roundtrip_maps_uuid_files_and_reuses_safely() {
+    let dir = tempdir().unwrap();
+    let user_a = dir.path().join("userA");
+    let user_b = dir.path().join("userB");
+    let ext_a = dir.path().join("extA");
+    let ext_b = dir.path().join("extB");
+    std::fs::create_dir_all(&ext_a).unwrap();
+    std::fs::create_dir_all(&ext_b).unwrap();
+    let st_a = open_at(&user_a);
+
+    let ext_src = ext_a.join("lecture.mp3");
+    let ext_bytes = b"SHARED-LECTURE-MP3-PAYLOAD-2026";
+    std::fs::write(&ext_src, ext_bytes).unwrap();
+
+    let mat_shared = Uuid::new_v4();
+    let mat_newer_conflict = Uuid::new_v4();
+    st_a.insert_material(&Material {
+        id: mat_shared,
+        title: "Shared External".to_owned(),
+        source_type: MaterialSourceType::Audio,
+        source_uri: Some(ext_src.to_string_lossy().into_owned()),
+        raw_text: Some("shared text".to_owned()),
+        audio_path: Some(ext_src.to_string_lossy().into_owned()),
+        duration_ms: Some(2_000),
+        created_at: 1_000,
+        updated_at: 1_000,
+    })
+    .unwrap();
+    st_a.insert_material(&Material {
+        id: mat_newer_conflict,
+        title: "Older Backup Version".to_owned(),
+        source_type: MaterialSourceType::Audio,
+        source_uri: None,
+        raw_text: Some("old".to_owned()),
+        audio_path: Some(ext_src.to_string_lossy().into_owned()),
+        duration_ms: Some(1_000),
+        created_at: 1_000,
+        updated_at: 1_000,
+    })
+    .unwrap();
+
+    let item_id = Uuid::new_v4();
+    st_a.insert_item(&mk_item(item_id, Some(mat_shared)))
+        .unwrap();
+    let card_id = Uuid::new_v4();
+    let front_json = ListeningCardFront {
+        material_id: mat_shared,
+        segment_id: None,
+        audio_path: ext_src.to_string_lossy().into_owned(),
+        start_ms: 0,
+        end_ms: 2_000,
+    }
+    .to_json()
+    .unwrap();
+    st_a.insert_card(&Card {
+        id: card_id,
+        item_id,
+        card_type: CardType::Listening,
+        front: front_json,
+        back: "back".to_owned(),
+        due: 5_000,
+        stability: 1.5,
+        difficulty: 4.0,
+        reps: 1,
+        lapses: 0,
+        last_review: Some(1_500),
+        created_at: 1_000,
+    })
+    .unwrap();
+
+    let zip_path = dir.path().join("with-external.zip");
+    let exp_rep = st_a
+        .export_user_data_zip_with_options(&zip_path, 5_000, true, &ZipBackupLimits::default())
+        .unwrap();
+    assert_eq!(exp_rep.external_audio_files, 1);
+
+    // Simulate legacy ZIP whitelist: MUST fail on first external_audio/ entry;
+    // while standalone backup.json parses cleanly when external_audio is ignored!
+    {
+        let (names, json) = read_zip_entries_and_json(&zip_path);
+        let legacy_rejected = names.iter().any(|n| {
+            n != "backup.json"
+                && !n
+                    .strip_prefix("audio/")
+                    .is_some_and(|p| !p.is_empty() && !p.contains('/'))
+        });
+        assert!(legacy_rejected, "legacy whitelist rejects external_audio/");
+        let parsed: DatabaseExport = serde_json::from_str(&json).unwrap();
+        assert!(parsed.materials.iter().all(|m| m.audio_path.is_none()));
+    }
+
+    // Prepare Machine B with:
+    // - newer local version of mat_newer_conflict pointing to local file M
+    // - unmapped local material pointing to external file L
+    let st_b = open_at(&user_b);
+    let local_m = ext_b.join("local-m.mp3");
+    let local_l = ext_b.join("local-l.mp3");
+    std::fs::write(&local_m, b"LOCAL-M").unwrap();
+    std::fs::write(&local_l, b"LOCAL-L").unwrap();
+    let mat_unmapped = Uuid::new_v4();
+    st_b.insert_material(&Material {
+        id: mat_newer_conflict,
+        title: "Newer Local Version".to_owned(),
+        source_type: MaterialSourceType::Audio,
+        source_uri: None,
+        raw_text: Some("new".to_owned()),
+        audio_path: Some(local_m.to_string_lossy().into_owned()),
+        duration_ms: Some(1_000),
+        created_at: 1_000,
+        updated_at: 9_999,
+    })
+    .unwrap();
+    st_b.insert_material(&Material {
+        id: mat_unmapped,
+        title: "Unmapped Local".to_owned(),
+        source_type: MaterialSourceType::Audio,
+        source_uri: None,
+        raw_text: Some("local".to_owned()),
+        audio_path: Some(local_l.to_string_lossy().into_owned()),
+        duration_ms: Some(1_000),
+        created_at: 1_000,
+        updated_at: 1_000,
+    })
+    .unwrap();
+
+    // Remove source ext_a so B truly cannot see A's original machine path.
+    std::fs::remove_dir_all(&ext_a).unwrap();
+
+    let imp1 = st_b.import_backup_zip(&zip_path).unwrap();
+    assert_eq!(imp1.extracted_external_audio_files, 1);
+    assert_eq!(imp1.skipped_existing_external_audio_files, 0);
+
+    // Exactly ONE 36-char UUID .mp3 file materialized inside user_b/audio/.
+    let audio_files: Vec<_> = std::fs::read_dir(user_b.join("audio"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .collect();
+    assert_eq!(audio_files.len(), 1);
+    let restored_fname = audio_files[0].file_name().to_string_lossy().into_owned();
+    let stem = std::path::Path::new(&restored_fname)
+        .file_stem()
+        .unwrap()
+        .to_string_lossy();
+    assert_eq!(stem.len(), 36);
+    assert!(Uuid::parse_str(&stem).is_ok());
+    assert!(restored_fname.ends_with(".mp3"));
+    assert_eq!(std::fs::read(audio_files[0].path()).unwrap(), ext_bytes);
+
+    // Public getters resolve to the exact file; raw SQL stores relative `audio/<uuid>.mp3`.
+    let m_shared = st_b.get_material(mat_shared).unwrap().unwrap();
+    assert_eq!(
+        m_shared.audio_path.as_deref().map(std::path::PathBuf::from),
+        Some(user_b.join("audio").join(&restored_fname))
+    );
+    let cards_b = st_b.list_cards_by_item(item_id).unwrap();
+    assert_eq!(cards_b.len(), 1);
+    let parsed_front = ListeningCardFront::from_json(&cards_b[0].front).unwrap();
+    assert_eq!(
+        std::path::PathBuf::from(&parsed_front.audio_path),
+        user_b.join("audio").join(&restored_fname)
+    );
+    {
+        let raw_conn = Connection::open(user_b.join("user-data.db")).unwrap();
+        let stored_mat_path: String = raw_conn
+            .query_row(
+                "SELECT audio_path FROM materials WHERE id = ?1",
+                params![mat_shared.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_mat_path, format!("audio/{restored_fname}"));
+    }
+
+    // Timestamp conflict & unmapped local row both kept their local audio paths untouched.
+    let m_conflict = st_b.get_material(mat_newer_conflict).unwrap().unwrap();
+    assert_eq!(m_conflict.title, "Newer Local Version");
+    assert_eq!(
+        m_conflict
+            .audio_path
+            .as_deref()
+            .map(std::path::PathBuf::from),
+        Some(local_m)
+    );
+    let m_unmapped = st_b.get_material(mat_unmapped).unwrap().unwrap();
+    assert_eq!(
+        m_unmapped
+            .audio_path
+            .as_deref()
+            .map(std::path::PathBuf::from),
+        Some(local_l)
+    );
+
+    // Re-importing same ZIP reuses existing same-size UUID file (0 extracted, 1 skipped).
+    let imp2 = st_b.import_backup_zip(&zip_path).unwrap();
+    assert_eq!(imp2.extracted_external_audio_files, 0);
+    assert_eq!(imp2.skipped_existing_external_audio_files, 1);
+
+    // Collision with different-size file at preferred UUID name: MUST NOT overwrite, allocates fresh UUID.
+    std::fs::write(user_b.join("audio").join(&restored_fname), b"DIFF-SIZE").unwrap();
+    let imp3 = st_b.import_backup_zip(&zip_path).unwrap();
+    assert_eq!(imp3.extracted_external_audio_files, 1);
+    assert_eq!(imp3.skipped_existing_external_audio_files, 0);
+    assert_eq!(
+        std::fs::read(user_b.join("audio").join(&restored_fname)).unwrap(),
+        b"DIFF-SIZE",
+        "existing colliding file must never be overwritten"
+    );
+    let m_after_collision = st_b.get_material(mat_shared).unwrap().unwrap();
+    let fallback_path = std::path::PathBuf::from(m_after_collision.audio_path.unwrap());
+    assert_ne!(fallback_path, user_b.join("audio").join(&restored_fname));
+    assert_eq!(std::fs::read(&fallback_path).unwrap(), ext_bytes);
+
+    // Standalone JSON import of backup.json from the ZIP ignores external_audio manifest (no ghost paths).
+    let dir_c = tempdir().unwrap();
+    let user_c = dir_c.path().join("userC");
+    let st_c = open_at(&user_c);
+    let (_, zip_json) = read_zip_entries_and_json(&zip_path);
+    st_c.import_backup_json(&zip_json).unwrap();
+    let m_c = st_c.get_material(mat_shared).unwrap().unwrap();
+    assert_eq!(
+        m_c.audio_path, None,
+        "JSON-only import must ignore external_audio manifest and leave unbundled path as None"
+    );
 }

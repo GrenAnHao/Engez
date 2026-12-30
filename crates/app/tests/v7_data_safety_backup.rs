@@ -13,7 +13,9 @@ use english_ai::AiConfig;
 use english_app::events::AsyncStatus;
 use english_app::paths::AppPaths;
 use english_app::{AppState, GrowthTab, NavRoute};
-use english_core::{Material, MaterialSourceType};
+use english_core::{
+    Card, CardType, Item, ItemKind, ListeningCardFront, Material, MaterialSourceType,
+};
 use english_storage::EcdictInstallOptions;
 use rusqlite::Connection;
 use tempfile::tempdir;
@@ -523,5 +525,303 @@ fn backup_settings_card_renders_zip_and_json_controls_in_light_and_dark() {
     rt.frame(0.4);
     rt.frame(0.6);
     assert!(has(&rt, "set-export-zip-btn"));
+    assert!(
+        has(&rt, "set-export-include-external-audio"),
+        "external audio switch present in light and dark renders"
+    );
     let _ = AsyncStatus::Idle::<u8>;
+}
+
+#[test]
+fn backup_settings_card_external_switch_renders_and_toggles_without_persistence() {
+    let dir = tempdir().unwrap();
+    let mut state = new_state(dir.path());
+    assert!(
+        !state.include_external_audio_in_zip,
+        "external audio switch must default to false"
+    );
+    state.route = NavRoute::GrowthSettings;
+    state.growth_tab = GrowthTab::Settings;
+
+    let mut rt = rune::Runtime::new(
+        state,
+        english_app::views::root_view,
+        (1440.0, 2600.0),
+        rune::Env::default(),
+    );
+    rt.window_focus(true);
+    rt.frame(0.0);
+    rt.frame(0.2);
+
+    assert!(
+        rt.presented("set-export-include-external-audio").is_some(),
+        "external audio switch key must be rendered"
+    );
+    let mut seen = HashSet::new();
+    for e in rt.elements().iter().filter(|e| !e.exiting) {
+        if let Some(k) = e.key.as_deref()
+            && k.starts_with("set-export")
+        {
+            assert!(seen.insert(k.to_owned()), "duplicate key {k}");
+        }
+    }
+
+    // Click switch -> flips session toggle to true, click again -> back to false.
+    rt.click("set-export-include-external-audio");
+    rt.frame(0.3);
+    assert!(rt.state.include_external_audio_in_zip);
+    rt.click("set-export-include-external-audio");
+    rt.frame(0.4);
+    assert!(!rt.state.include_external_audio_in_zip);
+
+    // Must never persist into config.toml or survive a fresh AppState launch.
+    if rt.state.paths.config_path.is_file() {
+        let cfg = std::fs::read_to_string(&rt.state.paths.config_path).unwrap();
+        assert!(!cfg.contains("include_external_audio"));
+        assert!(!cfg.contains("external_audio"));
+    }
+
+    let fresh_state = new_state(dir.path());
+    assert!(
+        !fresh_state.include_external_audio_in_zip,
+        "relaunching AppState must reset include_external_audio_in_zip to false"
+    );
+}
+
+#[test]
+fn app_export_zip_switch_passes_option_and_reports_external_counts() {
+    let dir = tempdir().unwrap();
+    let ext_dir = dir.path().join("external_src");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let ext_mp3 = ext_dir.join("dialogue.mp3");
+    std::fs::write(&ext_mp3, b"APP-EXT-AUDIO-MP3").unwrap();
+
+    let mut state = new_state(&dir.path().join("appA"));
+    assert!(!state.include_external_audio_in_zip);
+
+    let mat_id = Uuid::new_v4();
+    {
+        let st = state.storage.lock().unwrap();
+        st.insert_material(&Material {
+            id: mat_id,
+            title: "External Audio Mat".to_owned(),
+            source_type: MaterialSourceType::Audio,
+            source_uri: Some(ext_mp3.to_string_lossy().into_owned()),
+            raw_text: Some("hello external".to_owned()),
+            audio_path: Some(ext_mp3.to_string_lossy().into_owned()),
+            duration_ms: Some(1_000),
+            created_at: 1_000,
+            updated_at: 1_000,
+        })
+        .unwrap();
+    }
+
+    // 1. Switch OFF (default): exported ZIP has NO external_audio/ entries and NO manifest key.
+    let zip_off = dir.path().join("app-off.zip");
+    state.export_user_data_zip_to_path(zip_off.clone());
+    common::wait_until(&mut state, "ZIP export off finished", |s| {
+        matches!(s.export_status, AsyncStatus::Ready(_))
+    });
+    {
+        let f = std::fs::File::open(&zip_off).unwrap();
+        let mut z = zip::ZipArchive::new(f).unwrap();
+        for i in 0..z.len() {
+            let e = z.by_index(i).unwrap();
+            assert!(!e.name().unwrap().starts_with("external_audio/"));
+        }
+        let mut j = String::new();
+        z.by_name("backup.json")
+            .unwrap()
+            .read_to_string(&mut j)
+            .unwrap();
+        assert!(!j.contains("external_audio"));
+    }
+
+    // 2. Switch ON: exported ZIP contains external_audio/ entry and manifest, zero machine paths.
+    state.include_external_audio_in_zip = true;
+    state.export_status = AsyncStatus::Idle;
+    let zip_on = dir.path().join("app-on.zip");
+    state.export_user_data_zip_to_path(zip_on.clone());
+    common::wait_until(&mut state, "ZIP export on finished", |s| {
+        matches!(s.export_status, AsyncStatus::Ready(_))
+    });
+    {
+        let f = std::fs::File::open(&zip_on).unwrap();
+        let mut z = zip::ZipArchive::new(f).unwrap();
+        let mut ext_count = 0usize;
+        for i in 0..z.len() {
+            let e = z.by_index(i).unwrap();
+            if e.name().unwrap().starts_with("external_audio/") {
+                ext_count += 1;
+            }
+        }
+        assert_eq!(ext_count, 1);
+        let mut j = String::new();
+        z.by_name("backup.json")
+            .unwrap()
+            .read_to_string(&mut j)
+            .unwrap();
+        assert!(j.contains("external_audio"));
+        assert!(!j.contains(&ext_dir.to_string_lossy().to_string()));
+    }
+}
+
+#[test]
+fn restored_external_audio_reclaims_only_when_last_reference_deleted() {
+    let dir = tempdir().unwrap();
+    let ext_a = dir.path().join("extA");
+    let ext_b = dir.path().join("extB");
+    std::fs::create_dir_all(&ext_a).unwrap();
+    std::fs::create_dir_all(&ext_b).unwrap();
+
+    let ext_shared = ext_a.join("shared-clip.mp3");
+    let payload = b"RECLAIM-SHARED-EXTERNAL-AUDIO-PAYLOAD";
+    std::fs::write(&ext_shared, payload).unwrap();
+
+    // Machine A: one external audio referenced by BOTH a material and a listening card front.
+    let mut state_a = new_state(&dir.path().join("appA"));
+    let mat_id = Uuid::new_v4();
+    let item_id = Uuid::new_v4();
+    let card_id = Uuid::new_v4();
+    {
+        let st = state_a.storage.lock().unwrap();
+        st.insert_material(&Material {
+            id: mat_id,
+            title: "Shared External Material".to_owned(),
+            source_type: MaterialSourceType::Audio,
+            source_uri: Some(ext_shared.to_string_lossy().into_owned()),
+            raw_text: Some("hello world".to_owned()),
+            audio_path: Some(ext_shared.to_string_lossy().into_owned()),
+            duration_ms: Some(1_500),
+            created_at: 1_000,
+            updated_at: 1_000,
+        })
+        .unwrap();
+        st.insert_item(&Item {
+            id: item_id,
+            kind: ItemKind::Sentence,
+            text: "hello world".to_owned(),
+            translation: Some("你好世界".to_owned()),
+            note: None,
+            source_material_id: Some(mat_id),
+            source_segment_id: None,
+            tags: None,
+            created_at: 1_000,
+        })
+        .unwrap();
+        let front = ListeningCardFront {
+            material_id: mat_id,
+            segment_id: None,
+            audio_path: ext_shared.to_string_lossy().into_owned(),
+            start_ms: 0,
+            end_ms: 1_500,
+        }
+        .to_json()
+        .unwrap();
+        st.insert_card(&Card {
+            id: card_id,
+            item_id,
+            card_type: CardType::Listening,
+            front,
+            back: "你好世界".to_owned(),
+            due: 5_000,
+            stability: 1.0,
+            difficulty: 5.0,
+            reps: 0,
+            lapses: 0,
+            last_review: None,
+            created_at: 1_000,
+        })
+        .unwrap();
+    }
+
+    let zip_path = dir.path().join("transfer.zip");
+    state_a.include_external_audio_in_zip = true;
+    state_a.export_user_data_zip_to_path(zip_path.clone());
+    common::wait_until(&mut state_a, "export with external done", |s| {
+        matches!(s.export_status, AsyncStatus::Ready(_))
+    });
+
+    // Machine B: restore ZIP into completely fresh AppState.
+    let mut state_b = new_state(&dir.path().join("appB"));
+    state_b.import_backup_zip_from_path(zip_path);
+    common::wait_until(&mut state_b, "import zip on B done", |s| {
+        matches!(s.import_status, AsyncStatus::Ready(_))
+    });
+
+    let restored_path = {
+        let st = state_b.storage.lock().unwrap();
+        let m = st.get_material(mat_id).unwrap().expect("material restored");
+        let p = std::path::PathBuf::from(m.audio_path.expect("material audio mapped"));
+        assert!(p.is_file(), "restored UUID audio exists on disk");
+        assert_eq!(std::fs::read(&p).unwrap(), payload);
+        assert_eq!(p.parent(), Some(state_b.paths.audio_dir.as_path()));
+        let stem = p.file_stem().unwrap().to_string_lossy();
+        assert_eq!(stem.len(), 36);
+        assert!(Uuid::parse_str(&stem).is_ok());
+        p
+    };
+
+    // Also add an unrelated material on B pointing directly to an external file in extB.
+    let b_ext_file = ext_b.join("untouched-local-ext.mp3");
+    std::fs::write(&b_ext_file, b"NEVER-DELETE-EXTERNAL").unwrap();
+    let mat_b_ext = Uuid::new_v4();
+    {
+        let st = state_b.storage.lock().unwrap();
+        st.insert_material(&Material {
+            id: mat_b_ext,
+            title: "Direct External on B".to_owned(),
+            source_type: MaterialSourceType::Audio,
+            source_uri: None,
+            raw_text: Some("keep ext".to_owned()),
+            audio_path: Some(b_ext_file.to_string_lossy().into_owned()),
+            duration_ms: Some(1_000),
+            created_at: 2_000,
+            updated_at: 2_000,
+        })
+        .unwrap();
+    }
+
+    // 1. Delete material on B: listening card still references restored_path -> MUST STAY ON DISK.
+    state_b.request_delete_material(mat_id);
+    common::wait_until(&mut state_b, "material deletion complete", |s| {
+        s.pending_deletions == 0
+    });
+    assert!(
+        state_b
+            .storage
+            .lock()
+            .unwrap()
+            .get_material(mat_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        restored_path.is_file(),
+        "restored UUID audio must stay while listening card still references it"
+    );
+
+    // 2. Delete the last referencing listening card -> restored_path MUST BE RECLAIMED.
+    state_b.request_delete_card(card_id);
+    common::wait_until(&mut state_b, "card deletion complete", |s| {
+        s.pending_deletions == 0
+    });
+    assert!(
+        !restored_path.exists(),
+        "restored UUID audio must be reclaimed once last reference is deleted"
+    );
+
+    // 3. Delete direct-external material on B -> original file in extB MUST NEVER be deleted.
+    state_b.request_delete_material(mat_b_ext);
+    common::wait_until(&mut state_b, "direct external material deleted", |s| {
+        s.pending_deletions == 0
+    });
+    assert!(
+        b_ext_file.is_file(),
+        "original file outside user/audio must never be deleted"
+    );
+    assert!(
+        ext_shared.is_file(),
+        "source machine external file must remain untouched"
+    );
 }
