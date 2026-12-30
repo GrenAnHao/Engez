@@ -83,6 +83,7 @@ impl AppState {
             final_score: None,
         });
         self.curriculum.asr_guided.cancel();
+        self.curriculum.guided_speaking_ai_guard.invalidate();
         self.execute_recall_effects(RecallHost::GuidedWarmup, start_effects);
         self.reclaim_unreferenced_owned_recordings(old_guided_recordings);
         self.navigate(NavRoute::GuidedSession);
@@ -94,6 +95,7 @@ impl AppState {
         self.stop_guided_speaking_recording_if_active();
         self.stop_all_audio();
         self.curriculum.asr_guided.cancel();
+        self.curriculum.guided_speaking_ai_guard.invalidate();
         let mut old_guided_recordings = Vec::new();
         if let Some(mut old) = self.curriculum.guided.take() {
             old.recall.voice_slot.cancel();
@@ -199,6 +201,7 @@ impl AppState {
     pub fn guided_switch_speaking_prompt(&mut self, next_idx: usize) {
         self.stop_guided_speaking_recording_if_active();
         self.curriculum.asr_guided.cancel();
+        self.curriculum.guided_speaking_ai_guard.invalidate();
         let mut old_audio = None;
         if let Some(gs) = self.curriculum.guided.as_mut()
             && next_idx < gs.unit.payload.speaking_prompts.len()
@@ -270,6 +273,7 @@ impl AppState {
             gs.warmup_advance_rollback = None;
             gs.speaking_ai_status = AsyncStatus::Loading("AI 正在点评你的表达与语法...".to_owned());
         }
+        let request_seq = self.curriculum.guided_speaking_ai_guard.begin();
         let ai = Arc::clone(&self.ai);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
@@ -279,6 +283,7 @@ impl AppState {
                     let _ = tx.send(AppEvent::Curriculum(
                         CurriculumEvent::GuidedSpeakingFeedbackReady {
                             unit_id,
+                            request_seq,
                             feedback: Box::new(feedback),
                         },
                     ));
@@ -286,7 +291,9 @@ impl AppState {
                 Err(err) => {
                     let _ = tx.send(AppEvent::Curriculum(
                         CurriculumEvent::GuidedSpeakingFailed {
+                            unit_id,
                             is_asr: false,
+                            request_seq,
                             message: err.to_string(),
                             retryable: err.is_retryable(),
                         },
@@ -410,10 +417,18 @@ impl AppState {
                             seq: asr_seq,
                         });
                     }
+                    Err(_) if asr_flag.load(std::sync::atomic::Ordering::SeqCst) => {
+                        let _ = tx.send(AppEvent::AsrCancelled {
+                            scope: ErrorScope::Guided,
+                            seq: asr_seq,
+                        });
+                    }
                     Err(err) => {
                         let _ = tx.send(AppEvent::Curriculum(
                             CurriculumEvent::GuidedSpeakingFailed {
+                                unit_id,
                                 is_asr: true,
+                                request_seq: asr_seq,
                                 message: err.to_string(),
                                 retryable: err.is_retryable(),
                             },

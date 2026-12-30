@@ -566,3 +566,267 @@ fn domain_consolidation_guards_state_v2_review_engine_apply_event_and_app_event(
         "AppEvent must stay converged to 9 domain + shell variants, got {top_level_variants}"
     );
 }
+
+#[test]
+fn toggle_review_speaking_and_practice_stop_error_reclaim_abandoned_recording() {
+    use english_app::state::RecordingOwner;
+
+    let dir = tempdir().unwrap();
+    let mut state = new_state(dir.path());
+    state.paths.ensure_dirs().unwrap();
+
+    // 1. ReviewSpeaking: stop_recording() fails because recorder is not active -> pre-written
+    //    `last_recording_path` MUST be taken and reclaimed from disk.
+    let review_wav = state.paths.next_recording_path();
+    std::fs::write(&review_wav, b"RIFF-review").unwrap();
+    assert!(review_wav.exists());
+    state.recording_owner = Some(RecordingOwner::ReviewSpeaking);
+    state.review.recall.is_recording = true;
+    state.review.recall.recording_elapsed_ms = 1_200;
+    state.review.recall.last_recording_path = Some(review_wav.clone());
+
+    state.toggle_review_speaking_recording();
+    assert!(!state.review.recall.is_recording);
+    assert_eq!(state.review.recall.recording_elapsed_ms, 0);
+    assert!(state.recording_owner.is_none());
+    assert!(
+        state.review.recall.last_recording_path.is_none(),
+        "failed stop_recording must clear pre-written review last_recording_path"
+    );
+    common::wait_until(
+        &mut state,
+        "abandoned review speaking WAV reclaimed on stop error",
+        |_| !review_wav.exists(),
+    );
+
+    // 2. SpeakingPractice: stop_speaking_recording() error resets state and reclaims path.
+    let speaking_wav = state.paths.next_recording_path();
+    std::fs::write(&speaking_wav, b"RIFF-speaking").unwrap();
+    assert!(speaking_wav.exists());
+    state.recording_owner = Some(RecordingOwner::SpeakingPractice);
+    state.practice.speaking_is_recording = true;
+    state.practice.speaking_recording_elapsed_ms = 800;
+    state.practice.speaking_last_audio_path = Some(speaking_wav.clone());
+
+    assert!(state.stop_speaking_recording().is_err());
+    assert!(!state.practice.speaking_is_recording);
+    assert_eq!(state.practice.speaking_recording_elapsed_ms, 0);
+    assert!(state.recording_owner.is_none());
+    assert!(
+        state.practice.speaking_last_audio_path.is_none(),
+        "failed stop_speaking_recording must clear pre-written speaking_last_audio_path"
+    );
+    common::wait_until(
+        &mut state,
+        "abandoned speaking practice WAV reclaimed on stop error",
+        |_| !speaking_wav.exists(),
+    );
+}
+
+#[test]
+fn guided_speaking_failed_and_feedback_ignore_stale_seq_prompt_switch_and_unit_switch() {
+    use english_ai::SpeakingFeedback;
+    use english_app::curriculum::CurriculumEvent;
+    use english_app::events::{AsyncStatus, ErrorScope};
+
+    let dir = tempdir().unwrap();
+    let mut state = new_state(dir.path());
+    assert!(
+        state.curriculum.curriculum_units.len() >= 2,
+        "seeded curriculum must have at least 2 units"
+    );
+    // Ensure first unit has at least 2 speaking prompts so prompt switching is exercised.
+    if state.curriculum.curriculum_units[0]
+        .payload
+        .speaking_prompts
+        .len()
+        < 2
+    {
+        let dup = state.curriculum.curriculum_units[0]
+            .payload
+            .speaking_prompts[0]
+            .clone();
+        state.curriculum.curriculum_units[0]
+            .payload
+            .speaking_prompts
+            .push(dup);
+    }
+    let unit_a_id = state.curriculum.curriculum_units[0].id.clone();
+    let unit_b_id = state.curriculum.curriculum_units[1].id.clone();
+
+    state.start_guided_session(&unit_a_id);
+    state.last_error = None;
+
+    // 1. Stale ASR failure after switching speaking prompt must be ignored completely.
+    let (asr_seq1, _flag1) = state.curriculum.asr_guided.begin();
+    state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .speaking_asr_status = AsyncStatus::Loading("转写中".to_owned());
+    state.guided_switch_speaking_prompt(1);
+    assert!(matches!(
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .speaking_asr_status,
+        AsyncStatus::Idle
+    ));
+
+    state
+        .event_tx
+        .send(AppEvent::Curriculum(
+            CurriculumEvent::GuidedSpeakingFailed {
+                unit_id: unit_a_id.clone(),
+                is_asr: true,
+                request_seq: asr_seq1,
+                message: "stale prompt ASR error".to_owned(),
+                retryable: true,
+            },
+        ))
+        .unwrap();
+    state.drain_events();
+    assert!(
+        matches!(
+            state
+                .curriculum
+                .guided
+                .as_ref()
+                .unwrap()
+                .speaking_asr_status,
+            AsyncStatus::Idle
+        ),
+        "stale ASR failure after prompt switch must not overwrite Idle status"
+    );
+    assert!(
+        state.last_error.is_none(),
+        "stale ASR failure must not set last_error"
+    );
+
+    // 2. Active ASR failure on matching unit & seq updates status and last_error.
+    let (asr_seq2, _flag2) = state.curriculum.asr_guided.begin();
+    state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .speaking_asr_status = AsyncStatus::Loading("转写中 2".to_owned());
+    // Wrong unit_id must still be ignored.
+    state
+        .event_tx
+        .send(AppEvent::Curriculum(
+            CurriculumEvent::GuidedSpeakingFailed {
+                unit_id: unit_b_id.clone(),
+                is_asr: true,
+                request_seq: asr_seq2,
+                message: "wrong unit error".to_owned(),
+                retryable: true,
+            },
+        ))
+        .unwrap();
+    state.drain_events();
+    assert!(
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .speaking_asr_status
+            .is_loading()
+    );
+    assert!(state.last_error.is_none());
+
+    state
+        .event_tx
+        .send(AppEvent::Curriculum(
+            CurriculumEvent::GuidedSpeakingFailed {
+                unit_id: unit_a_id.clone(),
+                is_asr: true,
+                request_seq: asr_seq2,
+                message: "active ASR failure".to_owned(),
+                retryable: true,
+            },
+        ))
+        .unwrap();
+    state.drain_events();
+    assert!(matches!(
+        state.curriculum.guided.as_ref().unwrap().speaking_asr_status,
+        AsyncStatus::Error { ref message, .. } if message == "active ASR failure"
+    ));
+    assert_eq!(
+        state.last_error.as_ref().map(|(scope, _, _)| *scope),
+        Some(ErrorScope::Guided)
+    );
+
+    // 3. Stale AI failure and feedback after switching unit must be ignored.
+    let ai_seq1 = state.curriculum.guided_speaking_ai_guard.begin();
+    state.curriculum.guided.as_mut().unwrap().speaking_ai_status =
+        AsyncStatus::Loading("AI 点评中".to_owned());
+    state.start_guided_session(&unit_b_id);
+    state.last_error = None;
+
+    state
+        .event_tx
+        .send(AppEvent::Curriculum(
+            CurriculumEvent::GuidedSpeakingFailed {
+                unit_id: unit_a_id.clone(),
+                is_asr: false,
+                request_seq: ai_seq1,
+                message: "stale unit AI error".to_owned(),
+                retryable: true,
+            },
+        ))
+        .unwrap();
+    state
+        .event_tx
+        .send(AppEvent::Curriculum(
+            CurriculumEvent::GuidedSpeakingFeedbackReady {
+                unit_id: unit_a_id,
+                request_seq: ai_seq1,
+                feedback: Box::new(SpeakingFeedback {
+                    transcript: "stale".to_owned(),
+                    issues: Vec::new(),
+                    overall_comment: "stale".to_owned(),
+                }),
+            },
+        ))
+        .unwrap();
+    state.drain_events();
+    assert!(
+        matches!(
+            state.curriculum.guided.as_ref().unwrap().speaking_ai_status,
+            AsyncStatus::Idle
+        ),
+        "stale AI failure/feedback after unit switch must not overwrite new unit state"
+    );
+    assert!(state.last_error.is_none());
+
+    // 4. Current AI failure on unit_b updates speaking_ai_status and last_error.
+    let ai_seq2 = state.curriculum.guided_speaking_ai_guard.begin();
+    state.curriculum.guided.as_mut().unwrap().speaking_ai_status =
+        AsyncStatus::Loading("AI 点评中 2".to_owned());
+    state
+        .event_tx
+        .send(AppEvent::Curriculum(
+            CurriculumEvent::GuidedSpeakingFailed {
+                unit_id: unit_b_id,
+                is_asr: false,
+                request_seq: ai_seq2,
+                message: "active AI failure".to_owned(),
+                retryable: false,
+            },
+        ))
+        .unwrap();
+    state.drain_events();
+    assert!(matches!(
+        state.curriculum.guided.as_ref().unwrap().speaking_ai_status,
+        AsyncStatus::Error { ref message, retryable: false } if message == "active AI failure"
+    ));
+    assert_eq!(
+        state.last_error.as_ref().map(|(scope, _, _)| *scope),
+        Some(ErrorScope::Guided)
+    );
+}

@@ -201,11 +201,13 @@ impl AppState {
         self.loading_hint = None;
         self.practice.active_material_id = Some(mat.id);
         self.practice.reader_import_open = false;
+        self.practice.materials.retain(|m| m.id != mat.id);
         self.practice.materials.insert(0, mat.clone());
         self.rebuild_ordered_segments_cache();
         self.practice.material_title_edit = TextEdit::default();
         self.practice.material_paste_edit = TextEdit::default();
         self.messages.success(format!("已创建材料：{}", mat.title));
+        self.invalidate_inflight_full_refreshes();
         self.refresh_all();
     }
 
@@ -224,6 +226,8 @@ impl AppState {
         self.practice.listening_import_open = false;
         self.practice.listening_material_id = Some(material.id);
         self.practice.listening_segments = segments.clone();
+        self.practice.materials.retain(|m| m.id != material.id);
+        self.practice.materials.insert(0, material.clone());
         self.practice
             .segments_by_material
             .insert(material.id, segments);
@@ -236,6 +240,7 @@ impl AppState {
         self.practice.listening_duration_ms = material.duration_ms.unwrap_or(0).max(0) as u64;
         self.messages
             .success(format!("已导入听力材料：{}", material.title));
+        self.invalidate_inflight_full_refreshes();
         self.refresh_all();
     }
 

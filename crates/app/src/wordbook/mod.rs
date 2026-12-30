@@ -25,6 +25,7 @@ pub enum WordbookEvent {
     WordStateUpdated(UserWordState),
     WordStateWriteFailed {
         lemma: String,
+        write_ts: i64,
         previous: Option<UserWordState>,
         message: String,
     },
@@ -160,18 +161,30 @@ impl AppState {
                     .is_none_or(|cur| state.updated_at >= cur.updated_at);
                 if should_insert {
                     self.wordbook.word_states.insert(lemma_key.clone(), state);
-                }
-                self.wordbook.pending_known.remove(&lemma_key);
-                if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
-                    let limit = self.profile.daily_new_words.max(1) as usize;
-                    self.load_wordbook_batch(wb_id, limit);
+                    self.wordbook.pending_known.remove(&lemma_key);
+                    if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
+                        let limit = self.profile.daily_new_words.max(1) as usize;
+                        self.load_wordbook_batch(wb_id, limit);
+                    }
                 }
             }
             WordbookEvent::WordStateWriteFailed {
                 lemma,
+                write_ts,
                 previous,
                 message,
             } => {
+                let superseded = self
+                    .wordbook
+                    .word_states
+                    .get(&lemma)
+                    .is_some_and(|cur| cur.updated_at > write_ts);
+                if superseded {
+                    self.logger.warn(&format!(
+                        "忽略已过期的词态写库失败事件 (lemma={lemma}, write_ts={write_ts}): {message}"
+                    ));
+                    return;
+                }
                 match previous {
                     Some(ws) => {
                         self.wordbook.word_states.insert(lemma.clone(), ws);
@@ -230,15 +243,15 @@ impl AppState {
                 word_states,
             } => {
                 for ws in word_states {
-                    if let Some(ref mut gs) = self.curriculum.guided {
-                        gs.vocab_marked.insert(ws.lemma.clone(), ws.state);
-                    }
                     let should_insert = self
                         .wordbook
                         .word_states
                         .get(&ws.lemma)
                         .is_none_or(|cur| ws.updated_at >= cur.updated_at);
                     if should_insert {
+                        if let Some(ref mut gs) = self.curriculum.guided {
+                            gs.vocab_marked.insert(ws.lemma.clone(), ws.state);
+                        }
                         self.wordbook.word_states.insert(ws.lemma.clone(), ws);
                     }
                 }
@@ -462,7 +475,11 @@ impl AppState {
                 .retain(|e| e.lemma != clean);
             if familiarity == WordFamiliarity::Known {
                 self.wordbook.pending_known.insert(clean.to_owned());
+            } else {
+                self.wordbook.pending_known.remove(clean);
             }
+        } else {
+            self.wordbook.pending_known.remove(clean);
         }
         monotonic_ts
     }
@@ -496,7 +513,8 @@ impl AppState {
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<UserWordState, String> {
                 let st = storage.lock().map_err(|e| e.to_string())?;
-                st.set_word_familiarity(
+                persist_word_familiarity_monotonic(
+                    &st,
                     &clean,
                     surface_sample.as_deref(),
                     familiarity,
@@ -514,6 +532,7 @@ impl AppState {
                 Ok(Err(message)) => {
                     let _ = tx.send(AppEvent::Wordbook(WordbookEvent::WordStateWriteFailed {
                         lemma: fail_lemma,
+                        write_ts,
                         previous: previous_ws,
                         message: format!("词态保存失败：{message}"),
                     }));
@@ -521,6 +540,7 @@ impl AppState {
                 Err(join_err) => {
                     let _ = tx.send(AppEvent::Wordbook(WordbookEvent::WordStateWriteFailed {
                         lemma: fail_lemma,
+                        write_ts,
                         previous: previous_ws,
                         message: format!("词态保存失败（后台任务异常）：{join_err}"),
                     }));
@@ -564,7 +584,8 @@ impl AppState {
                 move || -> Result<(String, bool, UserWordState), String> {
                     let st = storage.lock().map_err(|e| e.to_string())?;
                     st.with_transaction(|st| {
-                        let saved_state = st.set_word_familiarity(
+                        let saved_state = persist_word_familiarity_monotonic(
+                            st,
                             &clean,
                             surface_sample.as_deref(),
                             WordFamiliarity::Learning,
@@ -681,7 +702,8 @@ impl AppState {
                                 continue;
                             }
                             let ts = write_ts_by_lemma.get(&clean).copied().unwrap_or(now_ms);
-                            let saved_state = st.set_word_familiarity(
+                            let saved_state = persist_word_familiarity_monotonic(
+                                st,
                                 &clean,
                                 Some(&kv.phrase),
                                 WordFamiliarity::Learning,
@@ -751,6 +773,32 @@ impl AppState {
     }
 }
 
+fn persist_word_familiarity_monotonic(
+    st: &english_storage::Storage,
+    lemma: &str,
+    surface_sample: Option<&str>,
+    familiarity: WordFamiliarity,
+    inc_seen: bool,
+    inc_lookup: bool,
+    write_ts: i64,
+) -> english_storage::Result<UserWordState> {
+    st.with_transaction(|st| {
+        if let Some(cur) = st.get_word_state(lemma)?
+            && cur.updated_at > write_ts
+        {
+            return Ok(cur);
+        }
+        st.set_word_familiarity(
+            lemma,
+            surface_sample,
+            familiarity,
+            inc_seen,
+            inc_lookup,
+            write_ts,
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
@@ -759,7 +807,7 @@ mod tests {
     use english_ai::AiConfig;
     use english_core::{UserWordState, WordFamiliarity};
 
-    use super::WordbookEvent;
+    use super::{WordbookEvent, persist_word_familiarity_monotonic};
     use crate::events::AppEvent;
     use crate::paths::AppPaths;
     use crate::state::AppState;
@@ -770,6 +818,7 @@ mod tests {
         let paths = AppPaths::from_root(dir.path().to_path_buf());
         let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
         let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
+        state.profile.active_wordbook_id = Some("wb-cet4".to_owned());
 
         state.mark_word_familiarity(
             "resilient".to_owned(),
@@ -794,8 +843,14 @@ mod tests {
             state.word_state("resilient").unwrap().state,
             WordFamiliarity::Known
         );
+        assert!(
+            state.wordbook.pending_known.contains("resilient"),
+            "marking Known must place lemma in pending_known"
+        );
+        let batch_seq_before = state.wordbook.batch_guard.current();
 
-        // Stale WordStateUpdated from the first write must NOT overwrite the newer Known state.
+        // 1. Stale WordStateUpdated from the first write must NOT overwrite Known,
+        //    must NOT remove from pending_known, and must NOT trigger a premature batch reload.
         state.handle_wordbook_event(WordbookEvent::WordStateUpdated(UserWordState {
             lemma: "resilient".to_owned(),
             surface_sample: Some("resilient".to_owned()),
@@ -809,8 +864,109 @@ mod tests {
             WordFamiliarity::Known
         );
         assert_eq!(state.word_state("resilient").unwrap().updated_at, ts2);
+        assert!(
+            state.wordbook.pending_known.contains("resilient"),
+            "stale WordStateUpdated must not clear pending_known"
+        );
+        assert_eq!(
+            state.wordbook.batch_guard.current(),
+            batch_seq_before,
+            "stale WordStateUpdated must not trigger load_wordbook_batch"
+        );
 
-        // Newer event arriving through AppEvent::Wordbook advances cleanly.
+        // 2. Stale WordStateWriteFailed from the first write must NOT roll back the newer Known
+        //    state or clear pending_known.
+        state.handle_wordbook_event(WordbookEvent::WordStateWriteFailed {
+            lemma: "resilient".to_owned(),
+            write_ts: ts1,
+            previous: None,
+            message: "stale disk error".to_owned(),
+        });
+        assert_eq!(
+            state.word_state("resilient").unwrap().state,
+            WordFamiliarity::Known
+        );
+        assert_eq!(state.word_state("resilient").unwrap().updated_at, ts2);
+        assert!(state.wordbook.pending_known.contains("resilient"));
+
+        // 3. Stale UnitKeyVocabEnrolled must NOT revert guided vocab_marked or word_states.
+        let test_unit = english_core::CurriculumUnit {
+            id: "unit-stale-vocab-guard".to_owned(),
+            slug: "unit-stale-vocab-guard".to_owned(),
+            title: "Stale Guard Unit".to_owned(),
+            cefr: english_core::CefrLevel::B1,
+            goal_tag: "general".to_owned(),
+            ord: 1,
+            est_minutes: 10,
+            origin: english_core::UnitOrigin::Builtin,
+            summary: "test".to_owned(),
+            payload: english_core::UnitPayload {
+                lines: Vec::new(),
+                key_vocab: Vec::new(),
+                exercises: Vec::new(),
+                speaking_prompts: Vec::new(),
+            },
+            created_at: 1_000,
+        };
+        state.curriculum.curriculum_units.push(test_unit.clone());
+        state.start_guided_session(&test_unit.id);
+        state
+            .curriculum
+            .guided
+            .as_mut()
+            .unwrap()
+            .vocab_marked
+            .insert("resilient".to_owned(), WordFamiliarity::Known);
+        state.handle_wordbook_event(WordbookEvent::UnitKeyVocabEnrolled {
+            unit_title: test_unit.title,
+            created_count: 1,
+            existing_count: 0,
+            word_states: vec![UserWordState {
+                lemma: "resilient".to_owned(),
+                surface_sample: Some("resilient".to_owned()),
+                state: WordFamiliarity::Learning,
+                seen_count: 1,
+                lookup_count: 1,
+                updated_at: ts1,
+            }],
+        });
+        assert_eq!(
+            state
+                .curriculum
+                .guided
+                .as_ref()
+                .unwrap()
+                .vocab_marked
+                .get("resilient"),
+            Some(&WordFamiliarity::Known),
+            "stale UnitKeyVocabEnrolled must not revert gs.vocab_marked"
+        );
+        assert_eq!(
+            state.word_state("resilient").unwrap().state,
+            WordFamiliarity::Known
+        );
+
+        // 4. Current WordStateWriteFailed (matching ts2) DOES roll back and clear pending_known.
+        state.handle_wordbook_event(WordbookEvent::WordStateWriteFailed {
+            lemma: "resilient".to_owned(),
+            write_ts: ts2,
+            previous: Some(UserWordState {
+                lemma: "resilient".to_owned(),
+                surface_sample: Some("resilient".to_owned()),
+                state: WordFamiliarity::Learning,
+                seen_count: 1,
+                lookup_count: 1,
+                updated_at: ts1,
+            }),
+            message: "current write failed".to_owned(),
+        });
+        assert_eq!(
+            state.word_state("resilient").unwrap().state,
+            WordFamiliarity::Learning
+        );
+        assert!(!state.wordbook.pending_known.contains("resilient"));
+
+        // 5. Newer event arriving through AppEvent::Wordbook advances cleanly.
         state
             .event_tx
             .send(AppEvent::Wordbook(WordbookEvent::WordStateUpdated(
@@ -829,5 +985,78 @@ mod tests {
             state.word_state("resilient").unwrap().state,
             WordFamiliarity::Ignored
         );
+    }
+
+    #[test]
+    fn out_of_order_sqlite_word_familiarity_write_never_overwrites_newer_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().to_path_buf());
+        let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
+        let state = AppState::new_with_paths(paths, AiConfig::default(), host);
+
+        let ts1 = 1_700_000_000_000_i64;
+        let ts2 = ts1 + 1;
+
+        // Simulate out-of-order spawn_blocking execution: click #2 (Known @ ts2) acquires
+        // storage.lock() BEFORE click #1 (Learning @ ts1).
+        let storage_for_second = state.storage.clone();
+        let storage_for_first = state.storage.clone();
+        let (saved_second, saved_first) = state.runtime.block_on(async move {
+            let second = tokio::task::spawn_blocking(move || {
+                let st = storage_for_second.lock().unwrap();
+                persist_word_familiarity_monotonic(
+                    &st,
+                    "ephemeral",
+                    Some("ephemeral"),
+                    WordFamiliarity::Known,
+                    true,
+                    false,
+                    ts2,
+                )
+                .unwrap()
+            })
+            .await
+            .unwrap();
+
+            let first = tokio::task::spawn_blocking(move || {
+                let st = storage_for_first.lock().unwrap();
+                persist_word_familiarity_monotonic(
+                    &st,
+                    "ephemeral",
+                    Some("ephemeral"),
+                    WordFamiliarity::Learning,
+                    true,
+                    true,
+                    ts1,
+                )
+                .unwrap()
+            })
+            .await
+            .unwrap();
+
+            (second, first)
+        });
+
+        assert_eq!(saved_second.state, WordFamiliarity::Known);
+        assert_eq!(saved_second.updated_at, ts2);
+        assert_eq!(
+            saved_first.state,
+            WordFamiliarity::Known,
+            "stale out-of-order write must return existing newer state without overwriting"
+        );
+        assert_eq!(
+            saved_first.updated_at, ts2,
+            "stale out-of-order write must not bump updated_at past ts2"
+        );
+
+        let db_row = state
+            .storage
+            .lock()
+            .unwrap()
+            .get_word_state("ephemeral")
+            .unwrap()
+            .unwrap();
+        assert_eq!(db_row.state, WordFamiliarity::Known);
+        assert_eq!(db_row.updated_at, ts2);
     }
 }

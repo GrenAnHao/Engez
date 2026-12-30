@@ -17,6 +17,7 @@ use english_core::{
 use rune::TextEdit;
 use uuid::Uuid;
 
+use crate::LatestRequestGuard;
 use crate::events::{AppEvent, AsyncStatus, ErrorScope};
 use crate::lexicon::WordLookupState;
 use crate::review::RecallSession;
@@ -234,6 +235,7 @@ pub struct CurriculumDomainState {
     pub custom_unit_status: AsyncStatus<CurriculumUnit>,
     pub guided: Option<GuidedSessionState>,
     pub asr_guided: TranscribeSlot,
+    pub guided_speaking_ai_guard: LatestRequestGuard,
 }
 
 impl Default for CurriculumDomainState {
@@ -252,6 +254,7 @@ impl CurriculumDomainState {
             custom_unit_status: AsyncStatus::Idle,
             guided: None,
             asr_guided: TranscribeSlot::default(),
+            guided_speaking_ai_guard: LatestRequestGuard::new(),
         }
     }
 }
@@ -271,10 +274,13 @@ pub enum CurriculumEvent {
     },
     GuidedSpeakingFeedbackReady {
         unit_id: String,
+        request_seq: u64,
         feedback: Box<SpeakingFeedback>,
     },
     GuidedSpeakingFailed {
+        unit_id: String,
         is_asr: bool,
+        request_seq: u64,
         message: String,
         retryable: bool,
     },
@@ -328,30 +334,63 @@ impl AppState {
                 }
                 self.apply_guided_speaking_transcript(unit_id, transcript);
             }
-            CurriculumEvent::GuidedSpeakingFeedbackReady { unit_id, feedback } => {
+            CurriculumEvent::GuidedSpeakingFeedbackReady {
+                unit_id,
+                request_seq,
+                feedback,
+            } => {
+                if !self
+                    .curriculum
+                    .guided_speaking_ai_guard
+                    .is_current(request_seq)
+                {
+                    return;
+                }
                 self.apply_guided_speaking_feedback(unit_id, *feedback);
             }
             CurriculumEvent::GuidedSpeakingFailed {
+                unit_id,
                 is_asr,
+                request_seq,
                 message,
                 retryable,
             } => {
-                self.logger.error(&format!(
-                    "Guided speaking error (is_asr={is_asr}, retryable={retryable}): {message}"
-                ));
-                if let Some(gs) = self.curriculum.guided.as_mut() {
-                    if is_asr {
-                        gs.speaking_asr_status = AsyncStatus::Error {
-                            message: message.clone(),
-                            retryable,
-                        };
-                    } else {
-                        gs.speaking_ai_status = AsyncStatus::Error {
-                            message: message.clone(),
-                            retryable,
-                        };
-                    }
+                let seq_valid = if is_asr {
+                    self.curriculum.asr_guided.is_active(request_seq)
+                } else {
+                    self.curriculum
+                        .guided_speaking_ai_guard
+                        .is_current(request_seq)
+                };
+                if !seq_valid {
+                    return;
                 }
+                let Some(gs) = self.curriculum.guided.as_mut() else {
+                    return;
+                };
+                if gs.unit.id != unit_id {
+                    return;
+                }
+                if is_asr {
+                    if !gs.speaking_asr_status.is_loading() {
+                        return;
+                    }
+                    gs.speaking_asr_status = AsyncStatus::Error {
+                        message: message.clone(),
+                        retryable,
+                    };
+                } else {
+                    if !gs.speaking_ai_status.is_loading() {
+                        return;
+                    }
+                    gs.speaking_ai_status = AsyncStatus::Error {
+                        message: message.clone(),
+                        retryable,
+                    };
+                }
+                self.logger.error(&format!(
+                    "Guided speaking error (unit={unit_id}, is_asr={is_asr}, retryable={retryable}): {message}"
+                ));
                 self.last_error = Some((ErrorScope::Guided, message.clone(), retryable));
                 self.messages.error(message);
             }

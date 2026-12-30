@@ -1123,9 +1123,15 @@ impl AppState {
         self.next_mistakes_refresh_id
     }
 
-    fn allocate_full_refresh_id(&mut self) -> u64 {
+    pub(crate) fn allocate_full_refresh_id(&mut self) -> u64 {
         self.next_full_refresh_id = self.next_full_refresh_id.saturating_add(1);
         self.next_full_refresh_id
+    }
+
+    pub(crate) fn invalidate_inflight_full_refreshes(&mut self) {
+        self.last_applied_full_refresh_id = self
+            .last_applied_full_refresh_id
+            .max(self.next_full_refresh_id.saturating_add(1));
     }
 
     /// Invariant: standalone review queue never contains cards missing from `self.lexicon.cards`, and
@@ -1198,7 +1204,7 @@ impl AppState {
         }
     }
 
-    fn apply_shell_snapshot_loaded(&mut self, snap: AppSnapshot) {
+    pub(crate) fn apply_shell_snapshot_loaded(&mut self, snap: AppSnapshot) {
         if snap.refresh_id < self.last_applied_full_refresh_id {
             // Out-of-order stale snapshot: do not overwrite state, but count delivery for
             // callers awaiting completion counts (`snapshot_seq`).
@@ -2001,6 +2007,9 @@ impl AppState {
                 Err(e) => {
                     self.review.recall.is_recording = false;
                     self.review.recall.recording_elapsed_ms = 0;
+                    if let Some(abandoned) = self.review.recall.last_recording_path.take() {
+                        self.detach_and_reclaim_abandoned_recording(abandoned);
+                    }
                     self.last_error = Some((ErrorScope::Review, e.clone(), false));
                     self.messages.error(e);
                 }

@@ -342,13 +342,17 @@ impl AppState {
                 .map(|m| m.id);
         }
         if let Some(lid) = self.practice.listening_material_id {
-            if let Some(segs) = self.practice.segments_by_material.get(&lid) {
-                self.practice.listening_segments = segs.clone();
-            } else if !self.practice.materials.iter().any(|m| m.id == lid) {
+            if !self.practice.materials.iter().any(|m| m.id == lid) {
                 self.practice.listening_material_id = None;
                 self.practice.listening_segments.clear();
                 self.practice.listening_active_segment_id = None;
                 self.practice.listening_dictating_segment_id = None;
+                self.practice.listening_position_ms = 0;
+                self.practice.listening_duration_ms = 0;
+                self.practice.listening_is_playing = false;
+                self.practice.listening_segment_status.clear();
+            } else if let Some(segs) = self.practice.segments_by_material.get(&lid) {
+                self.practice.listening_segments = segs.clone();
             }
         }
         self.ensure_default_speaking_target_from_items();
@@ -384,5 +388,171 @@ impl AppState {
                 retryable,
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    use antd_rune::prelude::DesktopHost;
+    use english_ai::AiConfig;
+    use english_core::{Material, MaterialSourceType, Segment};
+    use uuid::Uuid;
+
+    use crate::events::AppSnapshot;
+    use crate::paths::AppPaths;
+    use crate::state::{AppState, SegmentPracticeStatus};
+
+    fn empty_snapshot(state: &AppState, refresh_id: u64, materials: Vec<Material>) -> AppSnapshot {
+        AppSnapshot {
+            refresh_id,
+            materials,
+            items: Vec::new(),
+            cards: Vec::new(),
+            card_counts_by_item: HashMap::new(),
+            reviews: Vec::new(),
+            mistakes: Vec::new(),
+            speaking_sessions: Vec::new(),
+            segments_by_material: HashMap::new(),
+            plan: state.plan.clone(),
+            stats: state.stats.clone(),
+            profile: Some(state.profile.clone()),
+            has_v1_history: false,
+            wordbooks: Vec::new(),
+            active_wordbook_progress: None,
+            active_wordbook_batch: Vec::new(),
+            curriculum_units: Vec::new(),
+            unit_progress: HashMap::new(),
+            word_states: HashMap::new(),
+            dialogue_sessions: Vec::new(),
+            ecdict_attached: false,
+            ecdict_entry_count: None,
+            ecdict_notice: None,
+            lexicon_count: 0,
+            phoneme_progress: HashMap::new(),
+            phoneme_confusions: Vec::new(),
+            phonetics_diagnostics: Vec::new(),
+            shadowing_attempts: Vec::new(),
+            study_active_days: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stale_pre_insert_snapshot_preserves_created_and_imported_material_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().to_path_buf());
+        let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
+        let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
+        state.practice.speaking_seed_attempted = true;
+
+        let old_mat = Material {
+            id: Uuid::new_v4(),
+            title: "Older article".to_owned(),
+            source_type: MaterialSourceType::Article,
+            source_uri: None,
+            raw_text: Some("Old body.".to_owned()),
+            audio_path: None,
+            duration_ms: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        let new_text = Material {
+            id: Uuid::new_v4(),
+            title: "Fresh article".to_owned(),
+            source_type: MaterialSourceType::Article,
+            source_uri: None,
+            raw_text: Some("Fresh body.".to_owned()),
+            audio_path: None,
+            duration_ms: None,
+            created_at: 2_000,
+            updated_at: 2_000,
+        };
+        let new_listen = Material {
+            id: Uuid::new_v4(),
+            title: "Fresh podcast".to_owned(),
+            source_type: MaterialSourceType::Audio,
+            source_uri: None,
+            raw_text: None,
+            audio_path: Some("audio/fresh.mp3".to_owned()),
+            duration_ms: Some(12_000),
+            created_at: 3_000,
+            updated_at: 3_000,
+        };
+        let seg = Segment {
+            id: Uuid::new_v4(),
+            material_id: new_listen.id,
+            idx: 0,
+            start_ms: 0,
+            end_ms: 4_000,
+            text: "Hello listening world.".to_owned(),
+            translation: None,
+        };
+
+        // 1. Pre-insert refresh_all() #1 is allocated before apply_material_created.
+        let pre_create_id = state.allocate_full_refresh_id();
+        state.apply_material_created(new_text.clone());
+        assert_eq!(state.practice.active_material_id, Some(new_text.id));
+
+        // Stale snapshot #1 arrives lacking `new_text`: must be skipped without deselecting it.
+        let seq_before = state.snapshot_seq;
+        let stale_create_snap = empty_snapshot(&state, pre_create_id, vec![old_mat.clone()]);
+        state.apply_shell_snapshot_loaded(stale_create_snap);
+        assert_eq!(state.snapshot_seq, seq_before + 1);
+        assert_eq!(
+            state.practice.active_material_id,
+            Some(new_text.id),
+            "stale pre-insert snapshot must not deselect newly created text material"
+        );
+        assert!(state.practice.materials.iter().any(|m| m.id == new_text.id));
+
+        // 2. Pre-import refresh_all() #2 is allocated before apply_listening_imported.
+        let pre_import_id = state.allocate_full_refresh_id();
+        state.apply_listening_imported(new_listen.clone(), vec![seg.clone()]);
+        assert_eq!(state.practice.listening_material_id, Some(new_listen.id));
+        assert!(
+            state
+                .practice
+                .materials
+                .iter()
+                .any(|m| m.id == new_listen.id),
+            "apply_listening_imported must insert imported material into materials list"
+        );
+
+        let stale_import_snap = empty_snapshot(
+            &state,
+            pre_import_id,
+            vec![old_mat.clone(), new_text.clone()],
+        );
+        state.apply_shell_snapshot_loaded(stale_import_snap);
+        assert_eq!(
+            state.practice.listening_material_id,
+            Some(new_listen.id),
+            "stale pre-import snapshot must not clear newly imported listening_material_id"
+        );
+        assert_eq!(state.practice.listening_segments.len(), 1);
+
+        // 3. A genuinely newer snapshot where `new_listen` no longer exists prunes all listening
+        //    selection and playback state cleanly.
+        state.practice.listening_position_ms = 2_500;
+        state.practice.listening_is_playing = true;
+        state
+            .practice
+            .listening_segment_status
+            .insert(seg.id, SegmentPracticeStatus::Passed);
+        let newer_after_delete_id = state.allocate_full_refresh_id();
+        let after_delete_snap = empty_snapshot(
+            &state,
+            newer_after_delete_id,
+            vec![old_mat, new_text.clone()],
+        );
+        state.apply_shell_snapshot_loaded(after_delete_snap);
+        assert!(state.practice.listening_material_id.is_none());
+        assert!(state.practice.listening_segments.is_empty());
+        assert_eq!(state.practice.listening_position_ms, 0);
+        assert_eq!(state.practice.listening_duration_ms, 0);
+        assert!(!state.practice.listening_is_playing);
+        assert!(state.practice.listening_segment_status.is_empty());
     }
 }

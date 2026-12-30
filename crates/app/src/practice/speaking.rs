@@ -46,6 +46,7 @@ impl AppState {
     }
 
     pub(crate) fn apply_speaking_target_ready(&mut self, item: Item) {
+        self.stop_speaking_practice_recording_if_active();
         self.practice.speaking_selected_item_id = Some(item.id);
         self.practice.speaking_selected_segment_id = item.source_segment_id;
         self.practice.speaking_target_text = item.text;
@@ -174,10 +175,11 @@ impl AppState {
 
     pub fn select_speaking_prompt_item(&mut self, item_id: Uuid) {
         // Never autoplay on selection; playback is strictly user-triggered.
-        if let Some(item) = self.lexicon.items.iter().find(|i| i.id == item_id) {
+        if let Some(item) = self.lexicon.items.iter().find(|i| i.id == item_id).cloned() {
+            self.stop_speaking_practice_recording_if_active();
             self.practice.speaking_selected_item_id = Some(item.id);
             self.practice.speaking_selected_segment_id = item.source_segment_id;
-            self.practice.speaking_target_text = item.text.clone();
+            self.practice.speaking_target_text = item.text;
             self.practice.speaking_transcript = None;
             self.practice.speaking_status = AsyncStatus::Idle;
             let old_retry = self
@@ -429,18 +431,53 @@ impl AppState {
         Ok(out)
     }
 
+    pub(crate) fn stop_speaking_practice_recording_if_active(&mut self) {
+        if self.recording_owner == Some(RecordingOwner::SpeakingPractice) {
+            let stopped = self
+                .hybrid_audio
+                .lock()
+                .ok()
+                .and_then(|mut hybrid| hybrid.audio_mut().stop_recording().ok());
+            self.recording_owner = None;
+            self.practice.speaking_is_recording = false;
+            self.practice.speaking_recording_elapsed_ms = 0;
+            self.recording_level = 0.0;
+            let prewritten = self.practice.speaking_last_audio_path.take();
+            if let Some(path) = stopped {
+                self.detach_and_reclaim_abandoned_recording(path);
+            }
+            if let Some(path) = prewritten {
+                self.detach_and_reclaim_abandoned_recording(path);
+            }
+        }
+    }
+
     pub fn stop_speaking_recording(&mut self) -> Result<PathBuf, String> {
-        let path = {
-            let mut hybrid = self.hybrid_audio.lock().map_err(|e| e.to_string())?;
-            hybrid
-                .audio_mut()
-                .stop_recording()
-                .map_err(|e| e.to_string())?
-        };
-        self.recording_owner = None;
+        let stop_res = self
+            .hybrid_audio
+            .lock()
+            .map_err(|e| e.to_string())
+            .and_then(|mut hybrid| {
+                hybrid
+                    .audio_mut()
+                    .stop_recording()
+                    .map_err(|e| e.to_string())
+            });
+        if self.recording_owner == Some(RecordingOwner::SpeakingPractice) {
+            self.recording_owner = None;
+        }
         self.practice.speaking_is_recording = false;
         self.practice.speaking_recording_elapsed_ms = 0;
         self.recording_level = 0.0;
+        let path = match stop_res {
+            Ok(path) => path,
+            Err(err) => {
+                if let Some(abandoned) = self.practice.speaking_last_audio_path.take() {
+                    self.detach_and_reclaim_abandoned_recording(abandoned);
+                }
+                return Err(err);
+            }
+        };
         self.finish_speaking_recording(path.clone());
         Ok(path)
     }

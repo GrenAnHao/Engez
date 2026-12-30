@@ -660,7 +660,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                     .on_press(|st: &mut AppState| {
                                         st.settings.settings_draft.ecdict_url_edit =
                                             rune::TextEdit::new(
-                                                crate::state_v2::MIRROR_ECDICT_DOWNLOAD_URL,
+                                                crate::ecdict_manager::MIRROR_ECDICT_DOWNLOAD_URL,
                                             );
                                     })
                                     .build(ui),
@@ -674,7 +674,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                     .on_press(|st: &mut AppState| {
                                         st.settings.settings_draft.ecdict_url_edit =
                                             rune::TextEdit::new(
-                                                crate::state_v2::DEFAULT_ECDICT_DOWNLOAD_URL,
+                                                crate::ecdict_manager::DEFAULT_ECDICT_DOWNLOAD_URL,
                                             );
                                     })
                                     .build(ui),
@@ -1348,6 +1348,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                             "set-export-include-external-audio",
                                             s.backup.include_external_audio_in_zip,
                                         )
+                                        .label("包含引用的外部音频副本")
                                         .disabled(backup_busy)
                                         .on_change(|st: &mut AppState| {
                                             st.backup.include_external_audio_in_zip =
