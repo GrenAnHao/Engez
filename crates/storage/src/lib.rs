@@ -303,12 +303,31 @@ impl Storage {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        if conn.is_readonly(rusqlite::MAIN_DB)? {
+            return Err(StorageError::InvalidDatabase(format!(
+                "数据库文件为只读，无法写入：{}",
+                path.display()
+            )));
+        }
         conn.execute_batch(
             "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
         )?;
         Ok(Self {
             conn,
             db_path: Some(path.to_path_buf()),
+            user_dir: user_dir.to_path_buf(),
+            external_ecdict: None,
+            external_ecdict_count: None,
+        })
+    }
+
+    /// Opens an isolated, unmigrated in-memory SQLite handle used strictly as an inert placeholder
+    /// when disk startup fails and the UI stays on the fatal startup error screen.
+    pub fn open_in_memory_placeholder(user_dir: &Path) -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Ok(Self {
+            conn,
+            db_path: None,
             user_dir: user_dir.to_path_buf(),
             external_ecdict: None,
             external_ecdict_count: None,
@@ -419,6 +438,11 @@ impl Storage {
     pub fn migrate(&self) -> Result<()> {
         self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         let current_ver = self.schema_version()?;
+        if current_ver > SCHEMA_VERSION {
+            return Err(StorageError::InvalidDatabase(format!(
+                "数据库版本（v{current_ver}）高于当前应用支持的版本（v{SCHEMA_VERSION}），请升级应用后再打开，已中止迁移以免损坏数据"
+            )));
+        }
         if self.is_up_to_date_without_migration(current_ver)? {
             return Ok(());
         }
@@ -2011,5 +2035,77 @@ mod tests {
             .query_row("PRAGMA synchronous", [], |row| row.get(0))
             .expect("query synchronous pragma after reopen");
         assert_eq!(sync_mode_reopened, 1);
+    }
+
+    #[test]
+    fn migrate_rejects_future_schema_version_without_downgrading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("user-data.db");
+        {
+            let st = Storage::open(&db_path).expect("open storage");
+            st.migrate().expect("initial migrate");
+            st.conn
+                .execute_batch("PRAGMA user_version = 999;")
+                .expect("set future schema version");
+        }
+        let reopened = Storage::open(&db_path).expect("reopen future db");
+        let err = reopened
+            .migrate()
+            .expect_err("future schema must fail migration");
+        assert!(
+            err.to_string().contains("v999"),
+            "error should report future schema version: {err}"
+        );
+        assert_eq!(
+            reopened.schema_version().expect("schema version"),
+            999,
+            "future schema version must not be downgraded on failed migration"
+        );
+    }
+
+    #[test]
+    fn open_in_memory_placeholder_is_isolated_from_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let st = Storage::open_in_memory_placeholder(dir.path()).expect("placeholder");
+        assert_eq!(st.schema_version().expect("version"), 0);
+        assert!(!dir.path().join("user-data.db").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_with_user_dir_rejects_readonly_database_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("user-data.db");
+        {
+            let st = Storage::open_with_user_dir(&db_path, dir.path()).expect("open");
+            st.migrate().expect("migrate");
+        }
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444))
+            .expect("chmod 0444");
+        let res = Storage::open_with_user_dir(&db_path, dir.path());
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644))
+            .expect("restore perms");
+        // Skip assertion only when running as root (CAP_DAC_OVERRIDE bypasses 0444).
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(&db_path)
+            .is_ok()
+        {
+            // Restore already happened; check whether 0444 actually blocked writes via a temp check.
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let can_write_readonly = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&db_path)
+                .is_ok();
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            if !can_write_readonly {
+                assert!(
+                    res.is_err(),
+                    "opening a 0444 read-only database must fail fast instead of degrading silently"
+                );
+            }
+        }
     }
 }
