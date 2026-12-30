@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use english_storage::{
-    AsrBundleFormat, AsrBundleLimits, GGML_FILE_MAGIC, StorageError, commit_prepared_whisper_bin,
+    AsrBundleFormat, AsrBundleLimits, GGML_FILE_MAGIC, StorageError, WHISPER_MODEL_FILENAME,
+    WHISPER_SMALL_EN_FILENAME, WHISPER_TINY_EN_FILENAME, commit_prepared_whisper_bin,
     install_verified_whisper_model, prepare_whisper_bundle_from_archive,
 };
 use sha2::{Digest, Sha256};
@@ -492,4 +493,202 @@ fn real_tar_gz_bundle_extracts_cli_with_exec_permissions_and_shared_libs() {
     assert!(std::fs::symlink_metadata(asr_root.join("bin/libggml.so")).is_ok());
     assert!(!asr_root.join("bin/README.md").exists());
     assert!(!has_staging_left(&asr_root));
+}
+
+#[test]
+fn tier_model_filenames_coexist_and_failed_install_preserves_previous() {
+    let dir = tempdir().unwrap();
+    let asr_root = dir.path().join("assets/asr");
+    let limits = AsrBundleLimits::default();
+
+    let make_model = |tag: &str| {
+        let mut bytes = GGML_FILE_MAGIC.to_vec();
+        bytes.extend_from_slice(tag.as_bytes());
+        bytes.resize(128, b'M');
+        bytes
+    };
+
+    let base_bytes = make_model("BASE-MODEL");
+    let tiny_bytes = make_model("TINY-MODEL");
+    let small_bytes = make_model("SMALL-MODEL");
+
+    let dl_base = dir.path().join("dl-base.bin");
+    let dl_tiny = dir.path().join("dl-tiny.bin");
+    let dl_small = dir.path().join("dl-small.bin");
+    std::fs::write(&dl_base, &base_bytes).unwrap();
+    std::fs::write(&dl_tiny, &tiny_bytes).unwrap();
+    std::fs::write(&dl_small, &small_bytes).unwrap();
+
+    // Install base, then tiny, then small: all three coexist without removing earlier tiers.
+    let p_base = install_verified_whisper_model(
+        &dl_base,
+        &asr_root,
+        WHISPER_MODEL_FILENAME,
+        Some(&sha256_hex(&base_bytes)),
+        Some(base_bytes.len() as u64),
+        &limits,
+        None,
+    )
+    .unwrap();
+    let p_tiny = install_verified_whisper_model(
+        &dl_tiny,
+        &asr_root,
+        WHISPER_TINY_EN_FILENAME,
+        Some(&sha256_hex(&tiny_bytes)),
+        Some(tiny_bytes.len() as u64),
+        &limits,
+        None,
+    )
+    .unwrap();
+    let p_small = install_verified_whisper_model(
+        &dl_small,
+        &asr_root,
+        WHISPER_SMALL_EN_FILENAME,
+        Some(&sha256_hex(&small_bytes)),
+        Some(small_bytes.len() as u64),
+        &limits,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(std::fs::read(&p_base).unwrap(), base_bytes);
+    assert_eq!(std::fs::read(&p_tiny).unwrap(), tiny_bytes);
+    assert_eq!(std::fs::read(&p_small).unwrap(), small_bytes);
+
+    // Bad hash / bad bytes / bad magic / preset cancel on small leave small & base intact.
+    assert!(
+        install_verified_whisper_model(
+            &dl_small,
+            &asr_root,
+            WHISPER_SMALL_EN_FILENAME,
+            Some(&"0".repeat(64)),
+            Some(small_bytes.len() as u64),
+            &limits,
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        install_verified_whisper_model(
+            &dl_small,
+            &asr_root,
+            WHISPER_SMALL_EN_FILENAME,
+            Some(&sha256_hex(&small_bytes)),
+            Some(9999),
+            &limits,
+            None,
+        )
+        .is_err()
+    );
+    let html_bad = dir.path().join("html.bin");
+    std::fs::write(&html_bad, b"<html>404 not found</html>").unwrap();
+    assert!(
+        install_verified_whisper_model(
+            &html_bad,
+            &asr_root,
+            WHISPER_SMALL_EN_FILENAME,
+            Some(&sha256_hex(b"<html>404 not found</html>")),
+            Some(b"<html>404 not found</html>".len() as u64),
+            &limits,
+            None,
+        )
+        .is_err()
+    );
+    let cancelled = Arc::new(AtomicBool::new(true));
+    assert!(matches!(
+        install_verified_whisper_model(
+            &dl_small,
+            &asr_root,
+            WHISPER_SMALL_EN_FILENAME,
+            None,
+            None,
+            &limits,
+            Some(cancelled),
+        ),
+        Err(StorageError::Cancelled)
+    ));
+
+    assert_eq!(std::fs::read(&p_base).unwrap(), base_bytes);
+    assert_eq!(std::fs::read(&p_tiny).unwrap(), tiny_bytes);
+    assert_eq!(std::fs::read(&p_small).unwrap(), small_bytes);
+    let leftover_tmp: Vec<_> = std::fs::read_dir(asr_root.join("models"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+        .collect();
+    assert!(leftover_tmp.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_whisper_cli_candidates_handles_symlink_exitcode_timeout_and_permissions() {
+    use english_storage::probe_whisper_cli_candidates;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let dir = tempdir().unwrap();
+    let cellar = dir.path().join("Cellar/whisper-cpp/1.9.2/bin");
+    let brew_bin = dir.path().join("homebrew/bin");
+    std::fs::create_dir_all(&cellar).unwrap();
+    std::fs::create_dir_all(&brew_bin).unwrap();
+
+    // 1. Non-executable file (0o644)
+    let non_exec = brew_bin.join("non-exec-cli");
+    std::fs::write(&non_exec, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    // 2. Non-zero exit script
+    let failing = brew_bin.join("failing-cli");
+    std::fs::write(&failing, b"#!/bin/sh\nexit 2\n").unwrap();
+    std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 3. Hanging script (exceeds 200ms probe timeout)
+    let hanging = brew_bin.join("hanging-cli");
+    std::fs::write(&hanging, b"#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&hanging, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 4. Good script behind a Homebrew-style symlink
+    let real_good = cellar.join("whisper-cli");
+    std::fs::write(&real_good, b"#!/bin/sh\necho usage\nexit 0\n").unwrap();
+    std::fs::set_permissions(&real_good, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let good_symlink = brew_bin.join("whisper-cli");
+    std::os::unix::fs::symlink(&real_good, &good_symlink).unwrap();
+
+    // 5. Second good candidate to verify first-hit priority
+    let second_good = brew_bin.join("whisper-cli-2");
+    std::fs::write(&second_good, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&second_good, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let missing = brew_bin.join("does-not-exist");
+    let start = Instant::now();
+    let (hit, diag) = probe_whisper_cli_candidates(
+        &[
+            missing,
+            non_exec,
+            failing,
+            hanging.clone(),
+            good_symlink.clone(),
+            second_good,
+        ],
+        Duration::from_millis(200),
+        None,
+    );
+    let elapsed = start.elapsed();
+
+    // Must return the stable symlink candidate path (NOT resolved Cellar path) and finish quickly.
+    assert_eq!(hit, Some(good_symlink));
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "timeout must kill hanging child promptly, took {elapsed:?}"
+    );
+    assert!(diag.iter().any(|d| d.contains("缺少可执行权限")));
+    assert!(diag.iter().any(|d| d.contains("非零")));
+    assert!(diag.iter().any(|d| d.contains("超时")));
+
+    // Cancel flag immediately aborts without hitting subsequent candidates.
+    let cancel = AtomicBool::new(true);
+    let (hit_cancel, diag_cancel) =
+        probe_whisper_cli_candidates(&[hanging], Duration::from_secs(5), Some(&cancel));
+    assert_eq!(hit_cancel, None);
+    assert!(diag_cancel.iter().any(|d| d.contains("取消")));
 }

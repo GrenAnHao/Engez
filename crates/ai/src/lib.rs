@@ -11,7 +11,7 @@ pub use client::AiClient;
 pub use config::{
     AiConfig, AiConfigSources, ConfigValueSource, DEFAULT_BASE_URL, DEFAULT_CHAT_PATH,
     DEFAULT_MODEL, DEFAULT_TIMEOUT_SECS, DEFAULT_WHISPER_MODEL, DEFAULT_WHISPER_TIMEOUT_SECS,
-    PROVIDER_PRESETS, ProviderPreset, patch_whisper_paths_in_config,
+    PROVIDER_PRESETS, ProviderPreset, patch_whisper_model_in_config, patch_whisper_paths_in_config,
     provider_supports_remote_audio, read_config_string_subtable, resolve_api_root,
     resolve_chat_url, update_config_toml,
 };

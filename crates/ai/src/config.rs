@@ -827,6 +827,28 @@ pub fn patch_whisper_paths_in_config(config_path: &Path, bin: &Path, model: &Pat
     })
 }
 
+/// Patches ONLY `whisper_cpp_model` in `[ai]` of `config.toml`, leaving `whisper_cpp_bin`,
+/// `api_key`, `whisper_timeout_secs`, custom keys, and all other sections untouched.
+/// Shares the exact process-wide lock and atomic replacement of `update_config_toml`.
+pub fn patch_whisper_model_in_config(config_path: &Path, model: &Path) -> Result<()> {
+    let model_str = model.to_string_lossy().into_owned();
+    if model_str.trim().is_empty() {
+        return Err(AiError::InvalidInput(
+            "whisper_cpp_model path must not be empty".to_owned(),
+        ));
+    }
+    update_config_toml(config_path, |root| {
+        let mut ai = root
+            .get("ai")
+            .and_then(Value::as_table)
+            .cloned()
+            .unwrap_or_default();
+        ai.insert("whisper_cpp_model".to_owned(), Value::String(model_str));
+        root.insert("ai".to_owned(), Value::Table(ai));
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod url_tests {
     use super::{resolve_chat_url, starts_with_http};
