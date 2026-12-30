@@ -10,6 +10,7 @@ use english_storage::seeds;
 use rune::{TextEdit, Tx};
 
 use crate::events::AppEvent;
+use crate::lexicon::LexiconEvent;
 use crate::state::{AppState, now_utc_ms};
 
 pub const QUICK_DICT_DEBOUNCE_MS: i64 = 220;
@@ -40,25 +41,25 @@ pub struct QuickDictState {
 
 impl AppState {
     pub fn open_quick_dict(&mut self, tx: Option<&mut Tx>) {
-        self.quick_dict.open = true;
+        self.lexicon.quick_dict.open = true;
         if let Some(t) = tx {
             t.focus_when_shown("quick-dict-input", false);
         }
     }
 
     pub fn close_quick_dict(&mut self, tx: Option<&mut Tx>) {
-        self.quick_dict.open = false;
-        self.quick_dict.pending_query = None;
-        self.quick_dict.debounce_due_ms = None;
-        self.quick_dict.loading = false;
-        self.quick_dict.request_seq = self.quick_dict.request_seq.wrapping_add(1);
+        self.lexicon.quick_dict.open = false;
+        self.lexicon.quick_dict.pending_query = None;
+        self.lexicon.quick_dict.debounce_due_ms = None;
+        self.lexicon.quick_dict.loading = false;
+        self.lexicon.quick_dict.request_seq = self.lexicon.quick_dict.request_seq.wrapping_add(1);
         if let Some(t) = tx {
             t.blur();
         }
     }
 
     pub fn toggle_quick_dict(&mut self, tx: &mut Tx) {
-        if self.quick_dict.open {
+        if self.lexicon.quick_dict.open {
             self.close_quick_dict(Some(tx));
         } else {
             self.open_quick_dict(Some(tx));
@@ -66,40 +67,41 @@ impl AppState {
     }
 
     pub fn clear_quick_dict(&mut self) {
-        self.quick_dict.query_edit = TextEdit::default();
-        self.quick_dict.pending_query = None;
-        self.quick_dict.debounce_due_ms = None;
-        self.quick_dict.loading = false;
-        self.quick_dict.result = None;
-        self.quick_dict.request_seq = self.quick_dict.request_seq.wrapping_add(1);
+        self.lexicon.quick_dict.query_edit = TextEdit::default();
+        self.lexicon.quick_dict.pending_query = None;
+        self.lexicon.quick_dict.debounce_due_ms = None;
+        self.lexicon.quick_dict.loading = false;
+        self.lexicon.quick_dict.result = None;
+        self.lexicon.quick_dict.request_seq = self.lexicon.quick_dict.request_seq.wrapping_add(1);
     }
 
     pub fn on_quick_dict_query_changed(&mut self, tx: &mut Tx) {
-        let trimmed = self.quick_dict.query_edit.text.trim().to_owned();
+        let trimmed = self.lexicon.quick_dict.query_edit.text.trim().to_owned();
         if trimmed.is_empty() {
-            self.quick_dict.pending_query = None;
-            self.quick_dict.debounce_due_ms = None;
-            self.quick_dict.loading = false;
-            self.quick_dict.result = None;
-            self.quick_dict.request_seq = self.quick_dict.request_seq.wrapping_add(1);
+            self.lexicon.quick_dict.pending_query = None;
+            self.lexicon.quick_dict.debounce_due_ms = None;
+            self.lexicon.quick_dict.loading = false;
+            self.lexicon.quick_dict.result = None;
+            self.lexicon.quick_dict.request_seq =
+                self.lexicon.quick_dict.request_seq.wrapping_add(1);
             return;
         }
-        self.quick_dict.pending_query = Some(trimmed);
-        self.quick_dict.debounce_due_ms = Some(now_utc_ms() + QUICK_DICT_DEBOUNCE_MS);
+        self.lexicon.quick_dict.pending_query = Some(trimmed);
+        self.lexicon.quick_dict.debounce_due_ms = Some(now_utc_ms() + QUICK_DICT_DEBOUNCE_MS);
         tx.wake_after(Duration::from_millis((QUICK_DICT_DEBOUNCE_MS as u64) + 20));
     }
 
     /// Fires a debounced quick-dictionary lookup when `now_ms` passes the deadline.
     pub fn tick_quick_dict_debounce(&mut self, now_ms: i64, tx: &mut Tx) -> bool {
-        if !self.quick_dict.open {
+        if !self.lexicon.quick_dict.open {
             return false;
         }
-        let Some(due_ms) = self.quick_dict.debounce_due_ms else {
+        let Some(due_ms) = self.lexicon.quick_dict.debounce_due_ms else {
             return false;
         };
         if now_ms >= due_ms {
-            self.quick_dict.debounce_due_ms = None;
-            if let Some(query) = self.quick_dict.pending_query.take() {
+            self.lexicon.quick_dict.debounce_due_ms = None;
+            if let Some(query) = self.lexicon.quick_dict.pending_query.take() {
                 self.run_quick_dict_lookup(query);
                 return true;
             }
@@ -111,46 +113,52 @@ impl AppState {
     }
 
     pub fn submit_quick_dict_lookup(&mut self) {
-        self.quick_dict.pending_query = None;
-        self.quick_dict.debounce_due_ms = None;
-        let query = self.quick_dict.query_edit.text.clone();
+        self.lexicon.quick_dict.pending_query = None;
+        self.lexicon.quick_dict.debounce_due_ms = None;
+        let query = self.lexicon.quick_dict.query_edit.text.clone();
         self.run_quick_dict_lookup(query);
     }
 
     pub fn quick_dict_search_term(&mut self, term: &str) {
-        self.quick_dict.query_edit = TextEdit::new(term);
-        self.quick_dict.pending_query = None;
-        self.quick_dict.debounce_due_ms = None;
+        self.lexicon.quick_dict.query_edit = TextEdit::new(term);
+        self.lexicon.quick_dict.pending_query = None;
+        self.lexicon.quick_dict.debounce_due_ms = None;
         self.run_quick_dict_lookup(term.to_owned());
     }
 
     pub fn run_quick_dict_lookup(&mut self, raw_query: String) {
         let cleaned = raw_query.trim().to_owned();
         if cleaned.is_empty() {
-            self.quick_dict.loading = false;
-            self.quick_dict.result = None;
-            self.quick_dict.request_seq = self.quick_dict.request_seq.wrapping_add(1);
+            self.lexicon.quick_dict.loading = false;
+            self.lexicon.quick_dict.result = None;
+            self.lexicon.quick_dict.request_seq =
+                self.lexicon.quick_dict.request_seq.wrapping_add(1);
             return;
         }
 
-        self.quick_dict.request_seq = self.quick_dict.request_seq.wrapping_add(1);
-        let request_seq = self.quick_dict.request_seq;
-        self.quick_dict.loading = true;
+        self.lexicon.quick_dict.request_seq = self.lexicon.quick_dict.request_seq.wrapping_add(1);
+        let request_seq = self.lexicon.quick_dict.request_seq;
+        self.lexicon.quick_dict.loading = true;
 
         // Prioritize active/recommended unit expressions first when collecting collocations.
         let mut unit_exprs: Vec<UnitKeyExpression> = Vec::new();
         let active_unit_id = self
+            .curriculum
             .guided
             .as_ref()
             .map(|g| g.unit.id.as_str())
             .or(self.graded_reader_unit_id.as_deref())
             .or_else(|| self.recommended_unit().map(|u| u.id.as_str()));
         if let Some(aid) = active_unit_id
-            && let Some(u) = self.curriculum_units.iter().find(|u| u.id == aid)
+            && let Some(u) = self
+                .curriculum
+                .curriculum_units
+                .iter()
+                .find(|u| u.id == aid)
         {
             unit_exprs.extend(u.payload.key_vocab.iter().cloned());
         }
-        for u in &self.curriculum_units {
+        for u in &self.curriculum.curriculum_units {
             if Some(u.id.as_str()) == active_unit_id {
                 continue;
             }
@@ -202,22 +210,22 @@ impl AppState {
 
             match res {
                 Ok(Ok(result)) => {
-                    let _ = tx.send(AppEvent::QuickDictReady {
+                    let _ = tx.send(AppEvent::Lexicon(LexiconEvent::QuickDictReady {
                         request_seq,
-                        result,
-                    });
+                        result: Box::new(result),
+                    }));
                 }
                 Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::QuickDictFailed {
+                    let _ = tx.send(AppEvent::Lexicon(LexiconEvent::QuickDictFailed {
                         request_seq,
                         message,
-                    });
+                    }));
                 }
                 Err(join_err) => {
-                    let _ = tx.send(AppEvent::QuickDictFailed {
+                    let _ = tx.send(AppEvent::Lexicon(LexiconEvent::QuickDictFailed {
                         request_seq,
                         message: format!("查词后台任务异常终止：{join_err}"),
-                    });
+                    }));
                 }
             }
             if let Some(w) = waker {
@@ -227,20 +235,20 @@ impl AppState {
     }
 
     pub fn apply_quick_dict_failed(&mut self, request_seq: u64, message: String) {
-        if request_seq != self.quick_dict.request_seq {
+        if request_seq != self.lexicon.quick_dict.request_seq {
             return;
         }
-        self.quick_dict.loading = false;
+        self.lexicon.quick_dict.loading = false;
         self.logger
             .error(&format!("Quick dictionary lookup failed: {message}"));
         self.messages.error(format!("快速查词失败：{message}"));
     }
 
     pub fn apply_quick_dict_ready(&mut self, request_seq: u64, result: QuickDictResult) {
-        if request_seq != self.quick_dict.request_seq {
+        if request_seq != self.lexicon.quick_dict.request_seq {
             return;
         }
-        self.quick_dict.loading = false;
+        self.lexicon.quick_dict.loading = false;
         let query_lower = result.query.trim().to_ascii_lowercase();
         if !query_lower.is_empty() {
             let resolved_key = result
@@ -248,17 +256,23 @@ impl AppState {
                 .as_ref()
                 .map(|e| e.lemma.clone())
                 .unwrap_or_else(|| query_lower.clone());
-            self.resolved_lemmas
+            self.lexicon
+                .resolved_lemmas
                 .insert(query_lower.clone(), resolved_key);
-            self.quick_dict
+            self.lexicon
+                .quick_dict
                 .recent_queries
                 .retain(|q| !q.eq_ignore_ascii_case(&result.query));
-            self.quick_dict
+            self.lexicon
+                .quick_dict
                 .recent_queries
                 .insert(0, result.query.clone());
-            self.quick_dict.recent_queries.truncate(MAX_RECENT_QUERIES);
+            self.lexicon
+                .quick_dict
+                .recent_queries
+                .truncate(MAX_RECENT_QUERIES);
         }
-        self.quick_dict.result = Some(result);
+        self.lexicon.quick_dict.result = Some(result);
     }
 
     pub fn quick_dict_send_to_shadowing(&mut self, text: String, translation: Option<String>) {

@@ -21,7 +21,11 @@ struct VocabRow {
 
 pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let kind_value = s.vocab_kind_filter.map(|k| k.as_str()).unwrap_or("all");
+    let kind_value = s
+        .lexicon
+        .vocab_kind_filter
+        .map(|k| k.as_str())
+        .unwrap_or("all");
 
     let filters = row()
         .gap(12.0)
@@ -40,7 +44,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             .value(Some(kind_value))
             .width(160.0)
             .on_choose::<AppState>(|st, v, _| {
-                st.vocab_kind_filter = if v == "all" {
+                st.lexicon.vocab_kind_filter = if v == "all" {
                     None
                 } else {
                     v.parse::<ItemKind>().ok()
@@ -49,15 +53,15 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             .build(ui),
         )
         .child(
-            Input::new("vocab-tag-filter", &s.vocab_tag_edit)
+            Input::new("vocab-tag-filter", &s.lexicon.vocab_tag_edit)
                 .prefix_icon(&icons::SEARCH)
                 .placeholder("按标签筛选")
                 .width(220.0)
-                .on_edit(|st: &mut AppState| &mut st.vocab_tag_edit)
+                .on_edit(|st: &mut AppState| &mut st.lexicon.vocab_tag_edit)
                 .build(ui),
         );
 
-    let body = if s.items.is_empty() {
+    let body = if s.lexicon.items.is_empty() {
         elevated_card(
             Card::new().child(empty_block(
                 ui,
@@ -89,7 +93,12 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                     .and_then(|mid| material_titles.get(&mid).copied())
                     .unwrap_or("-")
                     .to_owned();
-                let count = s.card_counts_by_item.get(&item.id).copied().unwrap_or(0);
+                let count = s
+                    .lexicon
+                    .card_counts_by_item
+                    .get(&item.id)
+                    .copied()
+                    .unwrap_or(0);
                 VocabRow {
                     id: item.id.to_string(),
                     kind: item_kind_label(item.kind).to_owned(),
@@ -116,6 +125,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         ];
 
         let selected_ids: Vec<String> = s
+            .lexicon
             .selected_vocab_item_id
             .map(|id| vec![id.to_string()])
             .unwrap_or_default();
@@ -151,7 +161,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         ui,
         None,
         "词句库",
-        Some(format!("共 {} 条", s.items.len())),
+        Some(format!("共 {} 条", s.lexicon.items.len())),
         Some(filters),
         col()
             .w_full()

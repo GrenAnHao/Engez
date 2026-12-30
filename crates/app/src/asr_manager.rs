@@ -653,14 +653,14 @@ impl AppState {
                 }
                 Ok(Err(message)) => {
                     let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Ai,
+                        scope: ErrorScope::Settings,
                         message,
                         retryable: true,
                     });
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Ai,
+                        scope: ErrorScope::Settings,
                         message: format!("更新本地转写超时任务异常：{e}"),
                         retryable: true,
                     });

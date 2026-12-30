@@ -12,11 +12,12 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let active_unit = s
         .graded_reader_unit_id
         .as_deref()
-        .and_then(|id| s.curriculum_units.iter().find(|u| u.id == id))
+        .and_then(|id| s.curriculum.curriculum_units.iter().find(|u| u.id == id))
         .or_else(|| s.recommended_unit())
-        .or_else(|| s.curriculum_units.first());
+        .or_else(|| s.curriculum.curriculum_units.first());
 
     let options: Vec<SelectOption> = s
+        .curriculum
         .curriculum_units
         .iter()
         .map(|u| SelectOption::new(u.id.clone(), format!("[{}] {}", u.cefr.as_str(), u.title)))
@@ -44,7 +45,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                 .width(240.0)
                                 .on_choose::<AppState>(|st, val, _| {
                                     st.graded_reader_unit_id = Some(val.to_owned());
-                                    st.reader_lookup_popover = None;
+                                    st.lexicon.reader_lookup_popover = None;
                                     st.stop_all_audio();
                                 })
                                 .build(ui),
@@ -110,7 +111,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 ui,
                 idx,
                 line,
-                s.reader_lookup_popover.as_ref(),
+                s.lexicon.reader_lookup_popover.as_ref(),
                 "gr",
                 s.graded_reader_show_translation,
                 s.settings.tts_state.active_line_idx == Some(idx),

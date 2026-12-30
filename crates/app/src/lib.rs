@@ -2,8 +2,10 @@
 
 pub mod asr_manager;
 pub mod backup;
+pub mod curriculum;
 pub mod ecdict_manager;
 pub mod events;
+pub mod lexicon;
 pub mod logging;
 pub mod paths;
 pub mod refresh;

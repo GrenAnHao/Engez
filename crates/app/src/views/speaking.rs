@@ -13,6 +13,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
 
     let prompt_items: Vec<_> = s
+        .lexicon
         .items
         .iter()
         .filter(|i| i.kind == ItemKind::SpeakingPrompt)
@@ -25,7 +26,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let selected_prompt_val = s.speaking_selected_item_id.map(|id| id.to_string());
     let selected_translation = s
         .speaking_selected_item_id
-        .and_then(|id| s.items.iter().find(|i| i.id == id))
+        .and_then(|id| s.lexicon.items.iter().find(|i| i.id == id))
         .and_then(|i| i.translation.as_deref())
         .filter(|t| !t.trim().is_empty());
 

@@ -496,7 +496,7 @@ fn extended_hit_examples_render_chinese_in_popover_wordbook_and_quick_lookup() {
     assert!(!peanut_zh.trim().is_empty() && !coat_zh.trim().is_empty());
 
     // 1. Reader lookup popover for extended-only peanut.
-    state.reader_lookup_popover = Some(WordLookupState {
+    state.lexicon.reader_lookup_popover = Some(WordLookupState {
         surface: "peanut".to_owned(),
         context: "I am allergic to peanuts.".to_owned(),
         line_idx: 0,
@@ -511,7 +511,7 @@ fn extended_hit_examples_render_chinese_in_popover_wordbook_and_quick_lookup() {
                 views::word_lookup::build_lookup_popover_body(
                     s,
                     &ui_of(s),
-                    s.reader_lookup_popover.as_ref().unwrap(),
+                    s.lexicon.reader_lookup_popover.as_ref().unwrap(),
                 ),
             ))
         },
@@ -559,9 +559,9 @@ fn extended_hit_examples_render_chinese_in_popover_wordbook_and_quick_lookup() {
 
     // 3. Quick dict drawer (mounted inside root_view OverlayHost) for extended-only coat.
     let mut state = rt_wb.state;
-    state.quick_dict.open = true;
-    state.quick_dict.loading = false;
-    state.quick_dict.result = Some(QuickDictResult {
+    state.lexicon.quick_dict.open = true;
+    state.lexicon.quick_dict.loading = false;
+    state.lexicon.quick_dict.result = Some(QuickDictResult {
         query: "coat".to_owned(),
         entry: Some(coat),
         matched_via_lemma: None,
@@ -612,7 +612,7 @@ fn uncovered_or_blank_examples_never_render_empty_chinese_lines() {
     };
 
     // 1. Popover must NOT render pop-ex-zh-zqxwtest.
-    state.reader_lookup_popover = Some(WordLookupState {
+    state.lexicon.reader_lookup_popover = Some(WordLookupState {
         surface: "zqxwtest".to_owned(),
         context: unmapped_sentence.to_owned(),
         line_idx: 0,
@@ -627,7 +627,7 @@ fn uncovered_or_blank_examples_never_render_empty_chinese_lines() {
                 views::word_lookup::build_lookup_popover_body(
                     s,
                     &ui_of(s),
-                    s.reader_lookup_popover.as_ref().unwrap(),
+                    s.lexicon.reader_lookup_popover.as_ref().unwrap(),
                 ),
             ))
         },
@@ -661,9 +661,9 @@ fn uncovered_or_blank_examples_never_render_empty_chinese_lines() {
 
     // 3. Quick dict drawer (mounted inside root_view OverlayHost) renders English example without whitespace-only Chinese text node.
     let mut state = rt_wb.state;
-    state.quick_dict.open = true;
-    state.quick_dict.loading = false;
-    state.quick_dict.result = Some(QuickDictResult {
+    state.lexicon.quick_dict.open = true;
+    state.lexicon.quick_dict.loading = false;
+    state.lexicon.quick_dict.result = Some(QuickDictResult {
         query: "zqxwtest".to_owned(),
         entry: Some(blank_entry),
         matched_via_lemma: None,

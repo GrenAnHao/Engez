@@ -217,7 +217,7 @@ impl AppState {
                 word_states,
             } => {
                 for ws in word_states {
-                    if let Some(ref mut gs) = self.guided {
+                    if let Some(ref mut gs) = self.curriculum.guided {
                         gs.vocab_marked.insert(ws.lemma.clone(), ws.state);
                     }
                     let should_insert = self
@@ -229,7 +229,7 @@ impl AppState {
                         self.wordbook.word_states.insert(ws.lemma.clone(), ws);
                     }
                 }
-                if let Some(ref mut gs) = self.guided {
+                if let Some(ref mut gs) = self.curriculum.guided {
                     gs.words_added_count += created_count;
                 }
                 let msg = if created_count > 0 && existing_count > 0 {
@@ -411,7 +411,7 @@ impl AppState {
         self.wordbook
             .word_states
             .insert(clean.to_owned(), next_optimistic.clone());
-        if let Some(ref mut lp) = self.reader_lookup_popover
+        if let Some(ref mut lp) = self.lexicon.reader_lookup_popover
             && lp
                 .entry
                 .as_ref()
@@ -420,7 +420,7 @@ impl AppState {
         {
             lp.state = Some(next_optimistic.clone());
         }
-        if let Some(ref mut qd) = self.quick_dict.result
+        if let Some(ref mut qd) = self.lexicon.quick_dict.result
             && qd
                 .entry
                 .as_ref()
@@ -429,7 +429,7 @@ impl AppState {
         {
             qd.word_state = Some(next_optimistic.clone());
         }
-        if let Some(ref mut gs) = self.guided {
+        if let Some(ref mut gs) = self.curriculum.guided {
             gs.vocab_marked.insert(clean.to_owned(), familiarity);
             if let Some(ref mut lp) = gs.lookup_popover
                 && lp
@@ -539,7 +539,7 @@ impl AppState {
             true,
             now_ms,
         );
-        if let Some(ref mut gs) = self.guided {
+        if let Some(ref mut gs) = self.curriculum.guided {
             gs.words_added_count += 1;
         }
         let storage = Arc::clone(&self.storage);

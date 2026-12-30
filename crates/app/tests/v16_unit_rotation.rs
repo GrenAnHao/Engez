@@ -23,10 +23,11 @@ fn app_recommended_unit_rotates_all_26_completed_and_preserves_in_progress_rules
     state.onboarding.daily_minutes = 15;
     common::complete_onboarding_and_wait(&mut state);
 
-    assert!(state.curriculum_units.len() >= 26);
+    assert!(state.curriculum.curriculum_units.len() >= 26);
 
     // Determine the old naive fallback: first B1 unit in curriculum_units.
     let first_b1_id = state
+        .curriculum
         .curriculum_units
         .iter()
         .find(|u| u.cefr == CefrLevel::B1)
@@ -38,6 +39,7 @@ fn app_recommended_unit_rotates_all_26_completed_and_preserves_in_progress_rules
     // Make `first_b1_id` mastered & very recent, and give another tolerance-band unit the oldest
     // timestamp with an unmastered score (65) so rotation must select it instead of `first_b1_id`.
     let target_oldest_id = state
+        .curriculum
         .curriculum_units
         .iter()
         .find(|u| {
@@ -50,7 +52,7 @@ fn app_recommended_unit_rotates_all_26_completed_and_preserves_in_progress_rules
 
     {
         let st = state.storage.lock().unwrap();
-        for (idx, u) in state.curriculum_units.iter().enumerate() {
+        for (idx, u) in state.curriculum.curriculum_units.iter().enumerate() {
             let (score, ts) = if u.id == target_oldest_id {
                 (Some(65), 10_000)
             } else if u.id == first_b1_id {
@@ -71,7 +73,7 @@ fn app_recommended_unit_rotates_all_26_completed_and_preserves_in_progress_rules
     }
     common::refresh_and_wait(&mut state);
 
-    let mem_before = state.unit_progress.clone();
+    let mem_before = state.curriculum.unit_progress.clone();
     let db_before = state.storage.lock().unwrap().list_unit_progress().unwrap();
 
     let rec1 = state
@@ -87,7 +89,7 @@ fn app_recommended_unit_rotates_all_26_completed_and_preserves_in_progress_rules
 
     // Pure read-only: memory and DB progress unchanged after repeated recommendation calls.
     let _ = state.recommended_unit();
-    assert_eq!(state.unit_progress, mem_before);
+    assert_eq!(state.curriculum.unit_progress, mem_before);
     assert_eq!(
         state.storage.lock().unwrap().list_unit_progress().unwrap(),
         db_before
@@ -95,13 +97,14 @@ fn app_recommended_unit_rotates_all_26_completed_and_preserves_in_progress_rules
 
     // Replaying the selected unit via `start_guided_session` advances `updated_at` in memory and DB
     // while preserving `stage = Completed`, so the next recommendation rotates to another unit.
-    let old_updated_at = state.unit_progress[&rec1.id].updated_at;
+    let old_updated_at = state.curriculum.unit_progress[&rec1.id].updated_at;
     state.start_guided_session(&rec1.id);
     common::wait_until(
         &mut state,
         "replayed unit updated_at persisted to DB",
         |s| {
-            s.unit_progress
+            s.curriculum
+                .unit_progress
                 .get(&rec1.id)
                 .is_some_and(|p| p.updated_at > old_updated_at)
                 && s.storage
@@ -114,7 +117,10 @@ fn app_recommended_unit_rotates_all_26_completed_and_preserves_in_progress_rules
                     })
         },
     );
-    assert_eq!(state.unit_progress[&rec1.id].stage, UnitStage::Completed);
+    assert_eq!(
+        state.curriculum.unit_progress[&rec1.id].stage,
+        UnitStage::Completed
+    );
 
     let rec2 = state
         .recommended_unit()
@@ -127,6 +133,7 @@ fn app_recommended_unit_rotates_all_26_completed_and_preserves_in_progress_rules
 
     // If any tolerance-band unit is InProgress, non-completed recommendation rules take over immediately.
     let in_progress_id = state
+        .curriculum
         .curriculum_units
         .iter()
         .find(|u| {
@@ -137,7 +144,12 @@ fn app_recommended_unit_rotates_all_26_completed_and_preserves_in_progress_rules
         .expect("career tolerance-band unit")
         .id
         .clone();
-    state.unit_progress.get_mut(&in_progress_id).unwrap().stage = UnitStage::InProgress;
+    state
+        .curriculum
+        .unit_progress
+        .get_mut(&in_progress_id)
+        .unwrap()
+        .stage = UnitStage::InProgress;
     assert_eq!(
         state.recommended_unit().map(|u| u.id.as_str()),
         Some(in_progress_id.as_str()),
@@ -145,7 +157,12 @@ fn app_recommended_unit_rotates_all_26_completed_and_preserves_in_progress_rules
     );
 
     // Restoring Completed re-enables deterministic post-completion rotation.
-    state.unit_progress.get_mut(&in_progress_id).unwrap().stage = UnitStage::Completed;
+    state
+        .curriculum
+        .unit_progress
+        .get_mut(&in_progress_id)
+        .unwrap()
+        .stage = UnitStage::Completed;
     assert_eq!(
         state.recommended_unit().map(|u| u.id.as_str()),
         Some(rec2.id.as_str())

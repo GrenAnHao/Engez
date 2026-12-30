@@ -917,6 +917,7 @@ fn render_remediation_card(
 fn lookup_brief_meaning(s: &AppState, lemma: &str) -> Option<String> {
     let key = lemma.trim().to_ascii_lowercase();
     if let Some(entry) = s
+        .lexicon
         .builtin_lexicon
         .iter()
         .find(|e| e.lemma.eq_ignore_ascii_case(&key))

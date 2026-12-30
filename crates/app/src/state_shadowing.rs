@@ -191,7 +191,7 @@ impl AppState {
         }
         if let Some(unit) = self
             .recommended_unit()
-            .or_else(|| self.curriculum_units.first())
+            .or_else(|| self.curriculum.curriculum_units.first())
             && let Some(line) = unit.payload.lines.first()
         {
             self.set_shadowing_target(

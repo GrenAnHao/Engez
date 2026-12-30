@@ -18,6 +18,8 @@ use english_storage::{ImportBackupReport, Storage, WordbookProgress};
 use uuid::Uuid;
 
 use crate::backup::BackupEvent;
+use crate::curriculum::CurriculumEvent;
+use crate::lexicon::LexiconEvent;
 use crate::paths::AppPaths;
 use crate::roleplay::RoleplayEvent;
 use crate::settings::SettingsEvent;
@@ -516,6 +518,8 @@ pub enum AppEvent {
     Backup(BackupEvent),
     Wordbook(WordbookEvent),
     Settings(SettingsEvent),
+    Curriculum(CurriculumEvent),
+    Lexicon(LexiconEvent),
     Error {
         scope: ErrorScope,
         message: String,
@@ -527,6 +531,7 @@ pub enum AppEvent {
 pub enum ErrorScope {
     Global,
     Ai,
+    CustomUnit,
     Listening,
     Speaking,
     Review,

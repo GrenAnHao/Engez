@@ -26,10 +26,10 @@ impl AppState {
         let now_ms = now_utc_ms();
         let effects = {
             let ctx = RecallContext {
-                items: &self.items,
-                cards: &self.cards,
-                builtin_lexicon: &self.builtin_lexicon,
-                curriculum_units: &self.curriculum_units,
+                items: &self.lexicon.items,
+                cards: &self.lexicon.cards,
+                builtin_lexicon: &self.lexicon.builtin_lexicon,
+                curriculum_units: &self.curriculum.curriculum_units,
                 current_unit_id: None,
                 desired_retention: self.profile.effective_desired_retention(),
                 now_ms,
@@ -43,10 +43,10 @@ impl AppState {
         let now_ms = now_utc_ms();
         let effects = {
             let ctx = RecallContext {
-                items: &self.items,
-                cards: &self.cards,
-                builtin_lexicon: &self.builtin_lexicon,
-                curriculum_units: &self.curriculum_units,
+                items: &self.lexicon.items,
+                cards: &self.lexicon.cards,
+                builtin_lexicon: &self.lexicon.builtin_lexicon,
+                curriculum_units: &self.curriculum.curriculum_units,
                 current_unit_id: None,
                 desired_retention: self.profile.effective_desired_retention(),
                 now_ms,
@@ -60,10 +60,10 @@ impl AppState {
         let now_ms = now_utc_ms();
         let effects = {
             let ctx = RecallContext {
-                items: &self.items,
-                cards: &self.cards,
-                builtin_lexicon: &self.builtin_lexicon,
-                curriculum_units: &self.curriculum_units,
+                items: &self.lexicon.items,
+                cards: &self.lexicon.cards,
+                builtin_lexicon: &self.lexicon.builtin_lexicon,
+                curriculum_units: &self.curriculum.curriculum_units,
                 current_unit_id: None,
                 desired_retention: self.profile.effective_desired_retention(),
                 now_ms,

@@ -45,15 +45,18 @@ fn ui_of(s: &AppState) -> UiCtx {
 // ── 1. Popover tags/example fit width and show translation + clickable tokens ──
 
 fn popover_root(s: &AppState, _cx: &mut rune::Cx<AppState>) -> rune::El {
-    row()
-        .w_full()
-        .child(el().key("test-pop-box").w(380.0).shrink_by(0.0).child(
+    row().w_full().child(
+        el().key("test-pop-box").w(380.0).shrink_by(0.0).child(
             english_app::views::word_lookup::build_lookup_popover_body(
                 s,
                 &ui_of(s),
-                s.reader_lookup_popover.as_ref().expect("lookup open"),
+                s.lexicon
+                    .reader_lookup_popover
+                    .as_ref()
+                    .expect("lookup open"),
             ),
-        ))
+        ),
+    )
 }
 
 #[test]
@@ -73,7 +76,7 @@ fn lookup_popover_tags_wrap_without_overflow_and_example_shows_translation_and_c
         !expected_zh.is_empty() && !example_sentence.is_empty(),
         "work core entry has bilingual example"
     );
-    state.reader_lookup_popover = Some(WordLookupState {
+    state.lexicon.reader_lookup_popover = Some(WordLookupState {
         surface: "work".to_owned(),
         context: "I work in sales.".to_owned(),
         line_idx: 0,
@@ -159,7 +162,7 @@ fn example_word_click_updates_popover_in_place_and_restore_bar_renders() {
         .lookup_lexicon("work")
         .unwrap()
         .unwrap();
-    state.reader_lookup_popover = Some(WordLookupState {
+    state.lexicon.reader_lookup_popover = Some(WordLookupState {
         surface: "work".to_owned(),
         context: "I work in sales.".to_owned(),
         line_idx: 2,
@@ -173,13 +176,14 @@ fn example_word_click_updates_popover_in_place_and_restore_bar_renders() {
         "I work near the city center.".to_owned(),
     );
     common::wait_until(&mut state, "popover switched to city", |s| {
-        s.reader_lookup_popover
+        s.lexicon
+            .reader_lookup_popover
             .as_ref()
             .map(|lp| lp.surface.eq_ignore_ascii_case("city"))
             .unwrap_or(false)
     });
     {
-        let lp = state.reader_lookup_popover.as_ref().unwrap();
+        let lp = state.lexicon.reader_lookup_popover.as_ref().unwrap();
         assert_eq!(
             (lp.line_idx, lp.tok_idx),
             (2, 1),
@@ -188,7 +192,11 @@ fn example_word_click_updates_popover_in_place_and_restore_bar_renders() {
         assert!(lp.entry.is_some());
     }
     assert_eq!(
-        state.lookup_return_to.as_ref().map(|(s, _)| s.as_str()),
+        state
+            .lexicon
+            .lookup_return_to
+            .as_ref()
+            .map(|(s, _)| s.as_str()),
         Some("work")
     );
 
@@ -212,7 +220,7 @@ fn restore_lookup_parent_returns_to_original_word_and_clears_history() {
         .lookup_lexicon("work")
         .unwrap()
         .unwrap();
-    state.reader_lookup_popover = Some(WordLookupState {
+    state.lexicon.reader_lookup_popover = Some(WordLookupState {
         surface: "work".to_owned(),
         context: "I work in sales.".to_owned(),
         line_idx: 2,
@@ -225,20 +233,22 @@ fn restore_lookup_parent_returns_to_original_word_and_clears_history() {
         "I work near the city center.".to_owned(),
     );
     common::wait_until(&mut state, "switched to city", |s| {
-        s.reader_lookup_popover
+        s.lexicon
+            .reader_lookup_popover
             .as_ref()
             .map(|lp| lp.surface.eq_ignore_ascii_case("city"))
             .unwrap_or(false)
     });
     state.restore_lookup_parent();
     common::wait_until(&mut state, "restored to work", |s| {
-        s.reader_lookup_popover
+        s.lexicon
+            .reader_lookup_popover
             .as_ref()
             .map(|lp| lp.surface.eq_ignore_ascii_case("work"))
             .unwrap_or(false)
-            && s.lookup_return_to.is_none()
+            && s.lexicon.lookup_return_to.is_none()
     });
-    let lp = state.reader_lookup_popover.as_ref().unwrap();
+    let lp = state.lexicon.reader_lookup_popover.as_ref().unwrap();
     assert_eq!((lp.line_idx, lp.tok_idx), (2, 1));
 }
 
@@ -541,15 +551,18 @@ fn long_mistake_text_wraps_inside_compact_row_without_horizontal_overflow() {
 }
 
 fn narrow_popover_body_root(s: &AppState, _cx: &mut rune::Cx<AppState>) -> rune::El {
-    row()
-        .w_full()
-        .child(el().key("narrow-pop-box").w(320.0).shrink_by(0.0).child(
+    row().w_full().child(
+        el().key("narrow-pop-box").w(320.0).shrink_by(0.0).child(
             english_app::views::word_lookup::build_lookup_popover_body(
                 s,
                 &ui_of(s),
-                s.reader_lookup_popover.as_ref().expect("lookup open"),
+                s.lexicon
+                    .reader_lookup_popover
+                    .as_ref()
+                    .expect("lookup open"),
             ),
-        ))
+        ),
+    )
 }
 
 #[test]
@@ -563,7 +576,7 @@ fn many_tag_popover_body_in_320px_width_never_overlaps_tts_button_or_overflows()
         .lookup_lexicon("awake")
         .unwrap()
         .expect("awake in lexicon");
-    state.reader_lookup_popover = Some(WordLookupState {
+    state.lexicon.reader_lookup_popover = Some(WordLookupState {
         surface: "awake".to_owned(),
         context: "Are you awake?".to_owned(),
         line_idx: 0,

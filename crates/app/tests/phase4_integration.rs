@@ -284,7 +284,7 @@ fn phase4_today_plan_streak_export_and_error_states() {
     // 4. Render smoke across all 7 routes, all 4 right-panel tabs, loading & error states.
     state.loading_hint = Some("正在加载数据...".to_owned());
     state.last_error = Some((ErrorScope::Global, "模拟全局错误".to_owned(), true));
-    state.ai_status = AsyncStatus::Error {
+    state.lexicon.ai_status = AsyncStatus::Error {
         message: "AI 请求超时".to_owned(),
         retryable: true,
     };
@@ -296,7 +296,7 @@ fn phase4_today_plan_streak_export_and_error_states() {
         state.store.clone(),
         Rc::clone(&state.host),
     );
-    state.ai_draft_open = true;
+    state.lexicon.ai_draft_open = true;
     for route in [
         NavRoute::Onboarding,
         NavRoute::Learn,

@@ -20,7 +20,7 @@ use crate::views::word_lookup::{cefr_tag_color, render_clickable_line};
 
 pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let Some(gs) = s.guided.as_ref() else {
+    let Some(gs) = s.curriculum.guided.as_ref() else {
         return ResultView::new(ResultStatus::Info, "当前没有进行中的引导课")
             .extra(
                 Button::new("返回学习路线")
@@ -232,7 +232,7 @@ fn render_listen_read(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                         .child(
                             Switch::new("guided-trans-toggle", gs.show_translation)
                                 .on_change(|st: &mut AppState| {
-                                    if let Some(g) = st.guided.as_mut() {
+                                    if let Some(g) = st.curriculum.guided.as_mut() {
                                         g.show_translation = !g.show_translation;
                                     }
                                 })
@@ -566,6 +566,7 @@ fn render_drill(gs: &GuidedSessionState, ui: &UiCtx) -> El {
                     is_input_ok,
                     |st: &mut AppState| {
                         &mut st
+                            .curriculum
                             .guided
                             .as_mut()
                             .expect("guided active")
@@ -573,6 +574,7 @@ fn render_drill(gs: &GuidedSessionState, ui: &UiCtx) -> El {
                     },
                     move |st: &mut AppState, _| {
                         let ans = st
+                            .curriculum
                             .guided
                             .as_ref()
                             .map(|g| g.exercise_input_edit.text.clone())
@@ -588,6 +590,7 @@ fn render_drill(gs: &GuidedSessionState, ui: &UiCtx) -> El {
                             let id_c = ex.id.clone();
                             move |st: &mut AppState| {
                                 let ans = st
+                                    .curriculum
                                     .guided
                                     .as_ref()
                                     .map(|g| g.exercise_input_edit.text.clone())
@@ -881,6 +884,7 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                 .placeholder("录音后自动转写（如已配置 ASR），或直接输入你的英文回答...")
                 .on_edit(|st: &mut AppState| {
                     &mut st
+                        .curriculum
                         .guided
                         .as_mut()
                         .expect("guided active")

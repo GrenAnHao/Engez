@@ -364,7 +364,7 @@ impl AppState {
             self.profile_updated_seq_ms = self.profile_updated_seq_ms.max(profile.updated_at);
             self.onboarding_completed = profile.onboarding_completed;
             self.v1_upgrade_banner = false;
-            self.roadmap_cefr_filter = Some(profile.cefr_level);
+            self.curriculum.roadmap_cefr_filter = Some(profile.cefr_level);
             self.profile = profile;
         }
         // Keyed toast updates in place (never stacks), and each refresh still runs; snapshot
@@ -591,7 +591,7 @@ impl AppState {
                     if attached { 100.0 } else { 0.0 };
                 self.settings.ecdict_attached = attached;
                 self.settings.ecdict_entry_count = entry_count;
-                self.resolved_lemmas.clear();
+                self.lexicon.resolved_lemmas.clear();
                 self.profile.external_ecdict_path = path;
                 self.settings.settings_draft.ecdict_notice = Some((attached, message.clone()));
                 if attached {

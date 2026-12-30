@@ -78,15 +78,20 @@ fn enter_guided_warmup(state: &mut AppState, cards: &[Card]) -> CurriculumUnit {
     state.plan.due_cards = cards.to_vec();
     state.plan.new_cards.clear();
     let unit = state
+        .curriculum
         .curriculum_units
         .iter()
         .find(|u| u.cefr == CefrLevel::A1 && !u.payload.speaking_prompts.is_empty())
-        .or_else(|| state.curriculum_units.first())
+        .or_else(|| state.curriculum.curriculum_units.first())
         .expect("seeded curriculum unit exists")
         .clone();
     state.start_guided_session(&unit.id);
     assert_eq!(state.route, NavRoute::GuidedSession);
-    let gs = state.guided.as_ref().expect("guided session active");
+    let gs = state
+        .curriculum
+        .guided
+        .as_ref()
+        .expect("guided session active");
     assert_eq!(gs.session.current_step(), Some(&GuidedStep::WarmupReview));
     unit
 }
@@ -120,13 +125,31 @@ fn guided_warmup_asr_slot_isolated_from_guided_speaking() {
 
     // 1. Warmup starts ASR on its own `recall.voice_slot`; guided speaking cancelling `asr_guided`
     //    or receiving `ErrorScope::Guided` cancel/error must NOT disturb warmup's ASR slot/status.
-    let (warmup_seq, _warmup_flag) = state.guided.as_mut().unwrap().recall.voice_slot.begin();
-    let warmup_epoch = state.guided.as_ref().unwrap().recall.session_epoch;
-    state.guided.as_mut().unwrap().recall.voice_status =
-        AsyncStatus::Loading("正在识别你的英文发音...".to_owned());
+    let (warmup_seq, _warmup_flag) = state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .recall
+        .voice_slot
+        .begin();
+    let warmup_epoch = state
+        .curriculum
+        .guided
+        .as_ref()
+        .unwrap()
+        .recall
+        .session_epoch;
+    state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .recall
+        .voice_status = AsyncStatus::Loading("正在识别你的英文发音...".to_owned());
 
-    let (speaking_seq, _speaking_flag) = state.asr_guided.begin();
-    state.asr_guided.cancel();
+    let (speaking_seq, _speaking_flag) = state.curriculum.asr_guided.begin();
+    state.curriculum.asr_guided.cancel();
     state
         .event_tx
         .send(AppEvent::AsrCancelled {
@@ -145,7 +168,7 @@ fn guided_warmup_asr_slot_isolated_from_guided_speaking() {
     state.drain_events();
 
     {
-        let gs = state.guided.as_ref().unwrap();
+        let gs = state.curriculum.guided.as_ref().unwrap();
         assert!(
             gs.recall.voice_slot.is_active(warmup_seq),
             "guided speaking ASR cancel must not cancel warmup recall.voice_slot"
@@ -158,9 +181,13 @@ fn guided_warmup_asr_slot_isolated_from_guided_speaking() {
 
     // 2. Conversely, guided speaking starts ASR on `asr_guided`; warmup cancelling/failing
     //    `recall.voice_slot` must NOT disturb `asr_guided` or `speaking_asr_status`.
-    let (speaking_seq2, _speaking_flag2) = state.asr_guided.begin();
-    state.guided.as_mut().unwrap().speaking_asr_status =
-        AsyncStatus::Loading("正在转写你的开口回答...".to_owned());
+    let (speaking_seq2, _speaking_flag2) = state.curriculum.asr_guided.begin();
+    state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .speaking_asr_status = AsyncStatus::Loading("正在转写你的开口回答...".to_owned());
 
     state
         .event_tx
@@ -176,9 +203,9 @@ fn guided_warmup_asr_slot_isolated_from_guided_speaking() {
     state.drain_events();
 
     {
-        let gs = state.guided.as_ref().unwrap();
+        let gs = state.curriculum.guided.as_ref().unwrap();
         assert!(
-            state.asr_guided.is_active(speaking_seq2),
+            state.curriculum.asr_guided.is_active(speaking_seq2),
             "warmup ASR failure must not cancel guided speaking asr_guided slot"
         );
         assert!(
@@ -205,11 +232,36 @@ fn guided_warmup_asr_slot_isolated_from_guided_speaking() {
     std::fs::write(&stale_wav, b"RIFF-stale-recall").unwrap();
     std::fs::write(&active_wav, b"RIFF-active-recall").unwrap();
 
-    let (old_seq, _f) = state.guided.as_mut().unwrap().recall.voice_slot.begin();
-    state.guided.as_mut().unwrap().recall.voice_slot.cancel();
-    state.guided.as_mut().unwrap().recall.voice_audio_path = Some(active_wav.clone());
-    state.guided.as_mut().unwrap().recall.voice_status =
-        AsyncStatus::Loading("正在识别你的英文发音...".to_owned());
+    let (old_seq, _f) = state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .recall
+        .voice_slot
+        .begin();
+    state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .recall
+        .voice_slot
+        .cancel();
+    state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .recall
+        .voice_audio_path = Some(active_wav.clone());
+    state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .recall
+        .voice_status = AsyncStatus::Loading("正在识别你的英文发音...".to_owned());
 
     state
         .event_tx
@@ -226,6 +278,7 @@ fn guided_warmup_asr_slot_isolated_from_guided_speaking() {
 
     assert_eq!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -237,6 +290,7 @@ fn guided_warmup_asr_slot_isolated_from_guided_speaking() {
     );
     assert!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -286,11 +340,24 @@ fn warmup_recording_flags_do_not_leak_into_guided_speaking() {
         Some(RecordingOwner::Recall(RecallHost::GuidedWarmup))
     );
     assert!(
-        state.guided.as_ref().unwrap().recall.is_recording,
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .recall
+            .is_recording,
         "warmup recall.is_recording must be true while warmup is recording"
     );
     assert!(
-        state.guided.as_ref().unwrap().recall.recording_elapsed_ms > 0,
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .recall
+            .recording_elapsed_ms
+            > 0,
         "warmup recall.recording_elapsed_ms must advance during poll"
     );
     assert!(
@@ -305,23 +372,55 @@ fn warmup_recording_flags_do_not_leak_into_guided_speaking() {
     let stopped = state.guided_warmup_stop_recording().unwrap();
     assert_eq!(stopped, warmup_wav);
     assert_eq!(state.recording_owner, None);
-    assert!(!state.guided.as_ref().unwrap().recall.is_recording);
+    assert!(
+        !state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .recall
+            .is_recording
+    );
     assert_eq!(
-        state.guided.as_ref().unwrap().recall.recording_elapsed_ms,
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .recall
+            .recording_elapsed_ms,
         0
     );
 
     // 2. Advance to GuidedStep::UnitSpeaking and verify no warmup recording flag/elapsed leaked.
-    while state.guided.as_ref().and_then(|g| g.session.current_step())
+    while state
+        .curriculum
+        .guided
+        .as_ref()
+        .and_then(|g| g.session.current_step())
         != Some(&GuidedStep::UnitSpeaking)
     {
         state.guided_next_step();
     }
     assert!(!state.speaking_is_recording);
     assert_eq!(state.speaking_recording_elapsed_ms, 0);
-    assert!(!state.guided.as_ref().unwrap().recall.is_recording);
+    assert!(
+        !state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .recall
+            .is_recording
+    );
     assert_eq!(
-        state.guided.as_ref().unwrap().recall.recording_elapsed_ms,
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .recall
+            .recording_elapsed_ms,
         0
     );
 
@@ -350,11 +449,23 @@ fn warmup_recording_flags_do_not_leak_into_guided_speaking() {
     assert!(state.speaking_is_recording);
     assert!(state.speaking_recording_elapsed_ms > 0);
     assert!(
-        !state.guided.as_ref().unwrap().recall.is_recording,
+        !state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .recall
+            .is_recording,
         "guided speaking recording must NOT leak into warmup recall.is_recording"
     );
     assert_eq!(
-        state.guided.as_ref().unwrap().recall.recording_elapsed_ms,
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .recall
+            .recording_elapsed_ms,
         0,
         "guided speaking recording must NOT leak into warmup recall.recording_elapsed_ms"
     );
@@ -379,10 +490,10 @@ fn guided_warmup_persist_failure_rolls_back_queue_and_answer_snapshot() {
     // Build non-trivial prompt state (Typing mode + hint + wrong answer) before rating.
     state.guided_set_warmup_mode(WarmupModePreference::Typing);
     state.guided_warmup_request_hint();
-    state.guided.as_mut().unwrap().recall.input_edit = TextEdit::new("voyag");
+    state.curriculum.guided.as_mut().unwrap().recall.input_edit = TextEdit::new("voyag");
     state.guided_warmup_submit_typing();
     {
-        let gs = state.guided.as_ref().unwrap();
+        let gs = state.curriculum.guided.as_ref().unwrap();
         assert!(gs.recall.answer_shown);
         assert_eq!(gs.recall.hint_level, 1);
         assert!(matches!(
@@ -398,7 +509,7 @@ fn guided_warmup_persist_failure_rolls_back_queue_and_answer_snapshot() {
 
     // Optimistic advance moved to c2 immediately.
     {
-        let gs = state.guided.as_ref().unwrap();
+        let gs = state.curriculum.guided.as_ref().unwrap();
         assert_eq!(gs.recall.queue.len(), 1);
         assert_eq!(gs.recall.queue[0].id, c2.id);
         assert_eq!(gs.recall.done, 1);
@@ -410,7 +521,8 @@ fn guided_warmup_persist_failure_rolls_back_queue_and_answer_snapshot() {
         &mut state,
         "injected warmup failure rolls back queue and prompt snapshot",
         |s| {
-            s.guided
+            s.curriculum
+                .guided
                 .as_ref()
                 .is_some_and(|gs| !gs.recall.is_card_rating_pending(c1.id))
                 && s.messages
@@ -422,7 +534,7 @@ fn guided_warmup_persist_failure_rolls_back_queue_and_answer_snapshot() {
 
     // Queue order, done count, and PromptSnapshot are restored intact.
     {
-        let gs = state.guided.as_ref().unwrap();
+        let gs = state.curriculum.guided.as_ref().unwrap();
         let ids: Vec<Uuid> = gs.recall.queue.iter().map(|c| c.id).collect();
         assert_eq!(ids, vec![c1.id, c2.id]);
         assert_eq!(gs.recall.done, 0);
@@ -465,7 +577,8 @@ fn guided_warmup_persist_failure_rolls_back_queue_and_answer_snapshot() {
     // Retry succeeds against real SQLite and advances to c2.
     state.guided_rate_warmup_card(Rating::Good);
     common::wait_until(&mut state, "warmup retry persists c1", |s| {
-        s.guided
+        s.curriculum
+            .guided
             .as_ref()
             .is_some_and(|gs| !gs.recall.is_card_rating_pending(c1.id))
             && s.storage
@@ -476,8 +589,11 @@ fn guided_warmup_persist_failure_rolls_back_queue_and_answer_snapshot() {
                 .iter()
                 .any(|r| r.card_id == c1.id)
     });
-    assert_eq!(state.guided.as_ref().unwrap().recall.done, 1);
-    assert_eq!(state.guided.as_ref().unwrap().recall.queue[0].id, c2.id);
+    assert_eq!(state.curriculum.guided.as_ref().unwrap().recall.done, 1);
+    assert_eq!(
+        state.curriculum.guided.as_ref().unwrap().recall.queue[0].id,
+        c2.id
+    );
 
     // Post-warmup progression guard: if the last card advances optimistically to UnitListenRead
     // and the learner manually advances further BEFORE a late failure arrives, do NOT yank them
@@ -487,11 +603,18 @@ fn guided_warmup_persist_failure_rolls_back_queue_and_answer_snapshot() {
         Err("late last-card persist failure".to_owned())
     });
     assert_eq!(
-        state.guided.as_ref().unwrap().session.current_step(),
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .session
+            .current_step(),
         Some(&GuidedStep::UnitListenRead)
     );
     state.guided_next_step();
     let step_after_user_advance = state
+        .curriculum
         .guided
         .as_ref()
         .unwrap()
@@ -504,7 +627,8 @@ fn guided_warmup_persist_failure_rolls_back_queue_and_answer_snapshot() {
         &mut state,
         "late last-card failure settles without yanking step",
         |s| {
-            s.guided
+            s.curriculum
+                .guided
                 .as_ref()
                 .is_some_and(|gs| !gs.recall.is_card_rating_pending(c2.id))
                 && s.messages
@@ -515,6 +639,7 @@ fn guided_warmup_persist_failure_rolls_back_queue_and_answer_snapshot() {
     );
     assert_eq!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -549,7 +674,8 @@ fn guided_warmup_again_policy_does_not_capture_mistake_by_default() {
 
     state.guided_rate_warmup_card(Rating::Again);
     common::wait_until(&mut state, "warmup Again settles", |s| {
-        s.guided
+        s.curriculum
+            .guided
             .as_ref()
             .is_some_and(|gs| !gs.recall.is_card_rating_pending(c1.id))
             && s.storage
@@ -561,7 +687,7 @@ fn guided_warmup_again_policy_does_not_capture_mistake_by_default() {
                 .any(|r| r.card_id == c1.id)
     });
 
-    let gs = state.guided.as_ref().unwrap();
+    let gs = state.curriculum.guided.as_ref().unwrap();
     assert_eq!(gs.recall.done, 0);
     assert_eq!(gs.recall.queue.len(), 2);
     assert_eq!(gs.recall.queue[0].id, c2.id);
@@ -622,9 +748,13 @@ fn guided_warmup_eight_card_cap_and_standalone_queue_independence() {
     let standalone_ids: Vec<Uuid> = state.review.recall.queue.iter().map(|c| c.id).collect();
 
     // 2. Starting guided session caps warm-up at 8 cards and never clobbers standalone queue/done.
-    let unit_id = state.curriculum_units[0].id.clone();
+    let unit_id = state.curriculum.curriculum_units[0].id.clone();
     state.start_guided_session(&unit_id);
-    let gs = state.guided.as_ref().expect("guided session active");
+    let gs = state
+        .curriculum
+        .guided
+        .as_ref()
+        .expect("guided session active");
     assert_eq!(gs.recall.queue.len(), 8);
     assert_eq!(
         state
@@ -868,7 +998,7 @@ fn warmup_and_standalone_fsrs_sequences_and_desired_retention_match() {
     common::refresh_and_wait(&mut state);
     assert!((state.profile.effective_desired_retention() - 0.80).abs() < f64::EPSILON);
 
-    let unit_id = state.curriculum_units[0].id.clone();
+    let unit_id = state.curriculum.curriculum_units[0].id.clone();
     state.start_guided_session(&unit_id);
 
     let seq = [Rating::Again, Rating::Hard, Rating::Good, Rating::Easy];
@@ -888,15 +1018,15 @@ fn warmup_and_standalone_fsrs_sequences_and_desired_retention_match() {
         // 2. Guided warm-up path (with filler so queue never empties mid-sequence)
         {
             let ctx = english_app::review::RecallContext {
-                items: &state.items,
-                cards: &state.cards,
-                builtin_lexicon: &state.builtin_lexicon,
-                curriculum_units: &state.curriculum_units,
+                items: &state.lexicon.items,
+                cards: &state.lexicon.cards,
+                builtin_lexicon: &state.lexicon.builtin_lexicon,
+                curriculum_units: &state.curriculum.curriculum_units,
                 current_unit_id: Some(unit_id.as_str()),
                 desired_retention: state.profile.effective_desired_retention(),
                 now_ms: Utc::now().timestamp_millis(),
             };
-            let gs = state.guided.as_mut().unwrap();
+            let gs = state.curriculum.guided.as_mut().unwrap();
             let next_epoch = gs.recall.session_epoch + 1;
             let _ =
                 gs.recall
@@ -904,7 +1034,8 @@ fn warmup_and_standalone_fsrs_sequences_and_desired_retention_match() {
         }
         state.guided_rate_warmup_card(rating);
         common::wait_until(&mut state, "warmup FSRS step settled", |s| {
-            s.guided
+            s.curriculum
+                .guided
                 .as_ref()
                 .is_some_and(|gs| !gs.recall.is_card_rating_pending(warmup_id))
                 && db_review_count(s, warmup_id) == expected_reviews

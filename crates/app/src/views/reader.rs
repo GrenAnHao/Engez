@@ -35,7 +35,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         if let Ok(id) = Uuid::parse_str(val) {
                             st.active_material_id = Some(id);
                             st.selection_popover_open = false;
-                            st.reader_lookup_popover = None;
+                            st.lexicon.reader_lookup_popover = None;
                         }
                     })
                     .build(ui),
@@ -363,7 +363,8 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         .children(error_banner)
         .children(right_panel::render_ai_explain_card(s, ui))
         .children(
-            s.reader_lookup_popover
+            s.lexicon
+                .reader_lookup_popover
                 .as_ref()
                 .map(|lp| word_lookup::render_offline_lookup_card(s, ui, lp)),
         )

@@ -18,7 +18,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let due_count = s.plan.due_cards.len();
     let completed_count = s.completed_units_count();
     let unresolved_count = s.mistakes.iter().filter(|m| !m.resolved).count();
-    let unit_progress_vec: Vec<_> = s.unit_progress.values().cloned().collect();
+    let unit_progress_vec: Vec<_> = s.curriculum.unit_progress.values().cloned().collect();
     let word_states_vec: Vec<_> = s.word_states().values().cloned().collect();
     let now_ms = now_utc_ms();
     let goal = compute_daily_goal_progress_with_boundary(
@@ -395,7 +395,10 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             },
             KpiItem {
                 label: "已完成单元",
-                value: format!("{completed_count} / {}", s.curriculum_units.len()),
+                value: format!(
+                    "{completed_count} / {}",
+                    s.curriculum.curriculum_units.len()
+                ),
                 hint: Some("内置 + AI 定制课"),
                 icon: &icons::CHECK_CIRCLE,
                 accent_bg: theme.success.bg,
@@ -413,11 +416,11 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     );
 
     // Filter pills for unit roadmap.
-    let active_filter = s.roadmap_cefr_filter;
+    let active_filter = s.curriculum.roadmap_cefr_filter;
     let mut filter_row = row().gap(8.0).center_y();
     filter_row = filter_row.child(
         CheckableTag::new("roadmap-filter-all", "全部阶段", active_filter.is_none())
-            .on_change(|st: &mut AppState| st.roadmap_cefr_filter = None)
+            .on_change(|st: &mut AppState| st.curriculum.roadmap_cefr_filter = None)
             .build(ui),
     );
     for lvl in CefrLevel::ALL {
@@ -427,19 +430,20 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 lvl.as_str(),
                 active_filter == Some(lvl),
             )
-            .on_change(move |st: &mut AppState| st.roadmap_cefr_filter = Some(lvl))
+            .on_change(move |st: &mut AppState| st.curriculum.roadmap_cefr_filter = Some(lvl))
             .build(ui),
         );
     }
 
     let visible_units: Vec<_> = s
+        .curriculum
         .curriculum_units
         .iter()
         .filter(|u| active_filter.is_none_or(|lvl| u.cefr == lvl))
         .collect();
 
     let unit_cols = visible_units.into_iter().enumerate().map(|(idx, unit)| {
-        let prog = s.unit_progress.get(&unit.id);
+        let prog = s.curriculum.unit_progress.get(&unit.id);
         let stage = prog.map(|p| p.stage).unwrap_or(UnitStage::NotStarted);
         let best_score = prog.and_then(|p| p.best_score);
         let status_color = match stage {
@@ -564,7 +568,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         ui,
     );
 
-    let ai_status_view = match &s.custom_unit_status {
+    let ai_status_view = match &s.curriculum.custom_unit_status {
         AsyncStatus::Idle => None,
         AsyncStatus::Loading(tip) => Some(Spin::new().spinning(true).tip(tip).build(ui)),
         AsyncStatus::Ready(u) => {
@@ -596,7 +600,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         .key("ai-unit-retry")
                         .size(ComponentSize::Small)
                         .on_press(|st: &mut AppState| {
-                            let topic = st.custom_unit_prompt_edit.text.clone();
+                            let topic = st.curriculum.custom_unit_prompt_edit.text.clone();
                             st.request_generate_custom_unit(topic);
                         })
                         .build(ui),
@@ -634,11 +638,11 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                             .center_y()
                             .child(
                                 el().grow(1.0).min_w(0.0).child(
-                                    Input::new("ai-custom-topic-input", &s.custom_unit_prompt_edit)
+                                    Input::new("ai-custom-topic-input", &s.curriculum.custom_unit_prompt_edit)
                                         .placeholder("例如：下周全英文产品评审汇报 / 酒店办理入住与换房")
-                                        .on_edit(|st: &mut AppState| &mut st.custom_unit_prompt_edit)
+                                        .on_edit(|st: &mut AppState| &mut st.curriculum.custom_unit_prompt_edit)
                                         .on_submit(|st: &mut AppState, _| {
-                                            let topic = st.custom_unit_prompt_edit.text.clone();
+                                            let topic = st.curriculum.custom_unit_prompt_edit.text.clone();
                                             st.request_generate_custom_unit(topic);
                                         })
                                         .build(ui),
@@ -648,9 +652,9 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                 Button::new("生成今日定制课")
                                     .key("ai-custom-gen-btn")
                                     .primary()
-                                    .disabled(s.custom_unit_status.is_loading())
+                                    .disabled(s.curriculum.custom_unit_status.is_loading())
                                     .on_press(|st: &mut AppState| {
-                                        let topic = st.custom_unit_prompt_edit.text.clone();
+                                        let topic = st.curriculum.custom_unit_prompt_edit.text.clone();
                                         st.request_generate_custom_unit(topic);
                                     })
                                     .build(ui),

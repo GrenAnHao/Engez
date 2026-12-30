@@ -79,7 +79,7 @@ fn stale_profile_saved_and_stale_snapshots_cannot_roll_back_newer_in_memory_stat
     let ghost_id = Uuid::new_v4();
     let item_id = Uuid::new_v4();
     let ghost_card = card(ghost_id, item_id);
-    state.cards = vec![ghost_card.clone()];
+    state.lexicon.cards = vec![ghost_card.clone()];
     state.set_standalone_review_queue(vec![ghost_card.clone()]);
 
     // Apply newer refresh #100 whose card list no longer includes ghost card (deleted on server).
@@ -99,7 +99,7 @@ fn stale_profile_saved_and_stale_snapshots_cannot_roll_back_newer_in_memory_stat
         .unwrap();
     state.drain_events();
 
-    assert!(state.cards.iter().all(|c| c.id != ghost_id));
+    assert!(state.lexicon.cards.iter().all(|c| c.id != ghost_id));
     assert!(
         state.review.recall.queue.iter().all(|c| c.id != ghost_id),
         "deleted ghost card pruned from review_queue"
@@ -132,7 +132,7 @@ fn stale_profile_saved_and_stale_snapshots_cannot_roll_back_newer_in_memory_stat
         .unwrap();
     state.drain_events();
     assert!(
-        state.cards.iter().all(|c| c.id != ghost_id),
+        state.lexicon.cards.iter().all(|c| c.id != ghost_id),
         "stale lower-sequence snapshot ignored"
     );
     assert!(
@@ -227,7 +227,7 @@ fn mistakes_refreshed_never_overwrites_newer_cards_plan_or_recall_draft() {
     assert_eq!(state.stats.unresolved_mistakes_by_error_type, counts_new);
 
     // Cards, plan, review stats, standalone queue, and active recall draft untouched.
-    assert_eq!(state.cards, vec![card_new.clone()]);
+    assert_eq!(state.lexicon.cards, vec![card_new.clone()]);
     assert_eq!(state.plan.due_cards, vec![card_new.clone()]);
     assert_eq!(state.stats.reviews_today, 15);
     assert_eq!(state.stats.streak_days, 6);
@@ -295,16 +295,20 @@ fn deleted_card_not_resurrected_by_stale_snapshot_or_optimistic_rollback() {
 
     // Put both cards in standalone review and in guided warm-up.
     state.set_standalone_review_queue(vec![c1.clone(), c2.clone()]);
-    let unit_id = state.curriculum_units[0].id.clone();
+    let unit_id = state.curriculum.curriculum_units[0].id.clone();
     state.start_guided_session(&unit_id);
     {
-        let gs = state.guided.as_mut().expect("guided session active");
+        let gs = state
+            .curriculum
+            .guided
+            .as_mut()
+            .expect("guided session active");
         let epoch = gs.recall.session_epoch + 1;
         let ctx = english_app::review::RecallContext {
-            items: &state.items,
-            cards: &state.cards,
-            builtin_lexicon: &state.builtin_lexicon,
-            curriculum_units: &state.curriculum_units,
+            items: &state.lexicon.items,
+            cards: &state.lexicon.cards,
+            builtin_lexicon: &state.lexicon.builtin_lexicon,
+            curriculum_units: &state.curriculum.curriculum_units,
             current_unit_id: Some(unit_id.as_str()),
             desired_retention: state.profile.effective_desired_retention(),
             now_ms,
@@ -321,7 +325,7 @@ fn deleted_card_not_resurrected_by_stale_snapshot_or_optimistic_rollback() {
         Err("simulated failure after card deletion".to_owned())
     });
     {
-        let gs = state.guided.as_mut().unwrap();
+        let gs = state.curriculum.guided.as_mut().unwrap();
         assert_eq!(gs.recall.done, 1);
         assert!(gs.recall.is_card_rating_pending(c1.id));
         assert_eq!(gs.recall.target_card().map(|c| c.id), Some(c2.id));
@@ -372,13 +376,14 @@ fn deleted_card_not_resurrected_by_stale_snapshot_or_optimistic_rollback() {
         &mut state,
         "optimistic failure settled for deleted c1",
         |s| {
-            s.guided
+            s.curriculum
+                .guided
                 .as_ref()
                 .is_some_and(|gs| !gs.recall.is_card_rating_pending(c1.id))
         },
     );
 
-    let gs = state.guided.as_ref().unwrap();
+    let gs = state.curriculum.guided.as_ref().unwrap();
     assert_eq!(
         gs.recall.done, 0,
         "failed optimistic rating must undo its own done increment"
@@ -415,7 +420,7 @@ fn deleted_card_not_resurrected_by_stale_snapshot_or_optimistic_rollback() {
     state.drain_events();
 
     assert_eq!(
-        state.cards.iter().map(|c| c.id).collect::<Vec<_>>(),
+        state.lexicon.cards.iter().map(|c| c.id).collect::<Vec<_>>(),
         vec![c2.id]
     );
     assert_eq!(
@@ -430,6 +435,7 @@ fn deleted_card_not_resurrected_by_stale_snapshot_or_optimistic_rollback() {
     );
     assert_eq!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()

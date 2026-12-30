@@ -72,7 +72,7 @@ impl<'a> RecallViewState<'a> {
 
     pub fn from_app(s: &'a AppState, host: RecallHost) -> Option<Self> {
         let session = match host {
-            RecallHost::GuidedWarmup => &s.guided.as_ref()?.recall,
+            RecallHost::GuidedWarmup => &s.curriculum.guided.as_ref()?.recall,
             RecallHost::StandaloneReview => &s.review.recall,
         };
         Self::from_session(session, host)
@@ -526,6 +526,7 @@ fn render_inner(s: &AppState, ui: &UiCtx, theme: &AntTheme, vm: &RecallViewState
                             move |st: &mut AppState| {
                                 if is_guided {
                                     &mut st
+                                        .curriculum
                                         .guided
                                         .as_mut()
                                         .expect("guided active")

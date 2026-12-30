@@ -21,12 +21,13 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         .graded_listening
         .unit_id
         .as_deref()
-        .and_then(|id| s.curriculum_units.iter().find(|u| u.id == id))
+        .and_then(|id| s.curriculum.curriculum_units.iter().find(|u| u.id == id))
         .or_else(|| s.recommended_unit())
-        .or_else(|| s.curriculum_units.first())
+        .or_else(|| s.curriculum.curriculum_units.first())
         .cloned();
 
     let options: Vec<SelectOption> = s
+        .curriculum
         .curriculum_units
         .iter()
         .map(|u| SelectOption::new(u.id.clone(), format!("[{}] {}", u.cefr.as_str(), u.title)))
@@ -368,8 +369,11 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
 
             let interactive = match s.graded_listening.drill_mode {
                 ListeningDrillKind::Choice => {
-                    let opts =
-                        graded_listening_choice_options(&unit, active_idx, &s.curriculum_units);
+                    let opts = graded_listening_choice_options(
+                        &unit,
+                        active_idx,
+                        &s.curriculum.curriculum_units,
+                    );
                     let correct_zh = target_line.translation.clone();
                     col()
                         .gap(8.0)

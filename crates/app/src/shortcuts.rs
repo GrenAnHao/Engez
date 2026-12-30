@@ -20,7 +20,7 @@ impl AppState {
             self.toggle_quick_dict(tx);
             return true;
         }
-        if self.quick_dict.open {
+        if self.lexicon.quick_dict.open {
             if ev.key == Key::Escape
                 && !ev.mods.ctrl
                 && !ev.mods.cmd
@@ -41,10 +41,10 @@ impl AppState {
                 self.handle_recall_shortcut(RecallHost::StandaloneReview, &ev.key)
             }
             NavRoute::GuidedSession => {
-                let on_warmup = self
-                    .guided
-                    .as_ref()
-                    .is_some_and(|g| g.session.current_step() == Some(&GuidedStep::WarmupReview));
+                let on_warmup =
+                    self.curriculum.guided.as_ref().is_some_and(|g| {
+                        g.session.current_step() == Some(&GuidedStep::WarmupReview)
+                    });
                 if on_warmup {
                     self.handle_recall_shortcut(RecallHost::GuidedWarmup, &ev.key)
                 } else {
@@ -66,7 +66,7 @@ impl AppState {
 
     fn handle_recall_shortcut(&mut self, host: RecallHost, key: &Key) -> bool {
         let session = match host {
-            RecallHost::GuidedWarmup => match self.guided.as_ref() {
+            RecallHost::GuidedWarmup => match self.curriculum.guided.as_ref() {
                 Some(gs) => &gs.recall,
                 None => return false,
             },
@@ -234,9 +234,9 @@ impl AppState {
             .graded_listening
             .unit_id
             .as_deref()
-            .and_then(|id| self.curriculum_units.iter().find(|u| u.id == id))
+            .and_then(|id| self.curriculum.curriculum_units.iter().find(|u| u.id == id))
             .or_else(|| self.recommended_unit())
-            .or_else(|| self.curriculum_units.first())
+            .or_else(|| self.curriculum.curriculum_units.first())
             .cloned()
         else {
             return false;
@@ -256,8 +256,11 @@ impl AppState {
                 let Some(idx) = parse_choice_key(t) else {
                     return false;
                 };
-                let opts =
-                    graded_listening_choice_options(&unit, active_idx, &self.curriculum_units);
+                let opts = graded_listening_choice_options(
+                    &unit,
+                    active_idx,
+                    &self.curriculum.curriculum_units,
+                );
                 let Some(picked) = opts.get(idx).cloned() else {
                     return false;
                 };

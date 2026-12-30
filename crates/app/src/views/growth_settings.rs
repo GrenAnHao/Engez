@@ -73,7 +73,7 @@ fn render_overview(s: &AppState, ui: &UiCtx) -> El {
     let practiced_phonemes = s.phonetics.practiced_count();
     let unresolved_count = s.mistakes.iter().filter(|m| !m.resolved).count();
 
-    let unit_progress_vec: Vec<_> = s.unit_progress.values().cloned().collect();
+    let unit_progress_vec: Vec<_> = s.curriculum.unit_progress.values().cloned().collect();
     let day_boundary = s.current_day_boundary();
     let heatmap = compute_activity_heatmap_with_boundary(
         now_ms,
@@ -102,7 +102,7 @@ fn render_overview(s: &AppState, ui: &UiCtx) -> El {
     let course_hint = format!(
         "已完成 {} / {} 节课程",
         s.completed_units_count(),
-        s.curriculum_units.len()
+        s.curriculum.curriculum_units.len()
     );
     let phonetics_hint = format!(
         "已练 {} 音素 · 跟读 {} 次",
@@ -558,7 +558,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .gap(10.0)
                             .center_y()
                             .child(
-                                Tag::new(format!("内置离线词典 {} 词", s.lexicon_count))
+                                Tag::new(format!("内置离线词典 {} 词", s.lexicon.lexicon_count))
                                     .color(TagColor::Processing)
                                     .build(ui),
                             )

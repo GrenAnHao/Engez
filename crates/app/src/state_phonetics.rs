@@ -379,7 +379,7 @@ impl AppState {
 
     fn build_lexicon_map(&self) -> HashMap<String, LexiconEntry> {
         let mut map = seeds::extended_lexicon().clone();
-        for entry in &self.builtin_lexicon {
+        for entry in &self.lexicon.builtin_lexicon {
             map.entry(entry.lemma.to_ascii_lowercase())
                 .or_insert_with(|| entry.clone());
         }

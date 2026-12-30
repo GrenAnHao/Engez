@@ -116,7 +116,7 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
     assert_eq!(state.phonetics.sub_tab, PhoneticsSubTab::MinimalPairs);
 
     // 3. Graded listening dictation failure + 1-click cause tagging
-    let unit = state.curriculum_units.first().cloned().unwrap();
+    let unit = state.curriculum.curriculum_units.first().cloned().unwrap();
     state.submit_graded_listening_attempt(&unit, 0, "wrong attempt".to_owned());
     common::wait_until(&mut state, "listening mistake captured", |s| {
         s.mistakes_ui

@@ -99,6 +99,7 @@ fn phase2_listening_import_dictation_and_review_card_playback() {
             while std::time::Instant::now() < deadline {
                 state.drain_events();
                 let count = state
+                    .lexicon
                     .cards
                     .iter()
                     .filter(|c| c.card_type == CardType::Listening)
@@ -113,6 +114,7 @@ fn phase2_listening_import_dictation_and_review_card_playback() {
 
     // Verify >= 2 listening cards created with valid ListeningCardFront JSON.
     let listen_cards: Vec<_> = state
+        .lexicon
         .cards
         .iter()
         .filter(|c| c.card_type == CardType::Listening)

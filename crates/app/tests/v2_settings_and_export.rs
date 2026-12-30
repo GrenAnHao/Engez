@@ -362,7 +362,7 @@ fn ecdict_one_click_download_extracts_validates_and_attaches() {
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
     state.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
-    assert!(state.lexicon_count >= 25_000);
+    assert!(state.lexicon.lexicon_count >= 25_000);
     assert!(
         state
             .storage
@@ -580,7 +580,8 @@ fn backup_import_restores_exported_json_into_fresh_app_state() {
         Some("test".to_owned()),
     );
     common::wait_until(&mut src, "resilient card enrolled", |s| {
-        s.cards
+        s.lexicon
+            .cards
             .iter()
             .any(|c| c.front.eq_ignore_ascii_case("resilient"))
             && s.storage
@@ -606,7 +607,7 @@ fn backup_import_restores_exported_json_into_fresh_app_state() {
         AppState::new_with_paths(dst_paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
     dst.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut dst);
-    assert_eq!(dst.cards.len(), 0);
+    assert_eq!(dst.lexicon.cards.len(), 0);
 
     let before_import = dst.snapshot_seq;
     dst.import_backup_from_path(backup_path);
@@ -616,7 +617,8 @@ fn backup_import_restores_exported_json_into_fresh_app_state() {
     assert!(matches!(dst.backup.import_status, AsyncStatus::Ready(_)));
     assert_eq!(dst.profile.cefr_level, CefrLevel::B1);
     assert!(
-        dst.cards
+        dst.lexicon
+            .cards
             .iter()
             .any(|c| c.front.eq_ignore_ascii_case("resilient"))
     );
@@ -697,7 +699,7 @@ fn user_data_paths_are_separated_legacy_migrates_and_tts_cache_clears_safely() {
     common::refresh_and_wait(&mut state);
     state.add_word_to_review("serene".to_owned(), "平静的".to_owned(), None, None);
     common::wait_until(&mut state, "serene card enrolled", |s| {
-        s.cards.len() == 1 && s.storage.lock().unwrap().list_cards().unwrap().len() == 1
+        s.lexicon.cards.len() == 1 && s.storage.lock().unwrap().list_cards().unwrap().len() == 1
     });
 
     let out_path = state.paths.backup_dir.join("personal.json");

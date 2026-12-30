@@ -217,7 +217,7 @@ impl AppState {
             self.messages.info("当前筛选下没有待回炉的未解决错题");
             return;
         }
-        let session = MistakeRemediationSession::build(&filtered, &self.builtin_lexicon);
+        let session = MistakeRemediationSession::build(&filtered, &self.lexicon.builtin_lexicon);
         if session.items.is_empty() {
             self.messages.info("暂无可生成的离线回炉题");
             return;

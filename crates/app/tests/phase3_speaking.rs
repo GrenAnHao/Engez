@@ -186,7 +186,8 @@ fn phase3_speaking_recording_transcribe_correct_mistakes_and_resolve() {
     state.save_speaking_issues_to_mistakes();
     common::wait_until(&mut state, "speaking mistakes and review card saved", |s| {
         s.mistakes.len() == 2
-            && s.cards
+            && s.lexicon
+                .cards
                 .iter()
                 .filter(|c| c.card_type == CardType::Speaking)
                 .count()
@@ -206,6 +207,7 @@ fn phase3_speaking_recording_transcribe_correct_mistakes_and_resolve() {
     assert_eq!(state.mistakes.len(), 2);
     assert_eq!(
         state
+            .lexicon
             .cards
             .iter()
             .filter(|c| c.card_type == CardType::Speaking)

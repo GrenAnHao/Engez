@@ -111,13 +111,13 @@ pub fn render_clickable_line(
             .open(true)
             .placement(Placement::Bottom)
             .on_close::<AppState>(move |st, _| {
-                st.lookup_return_to = None;
+                st.lexicon.lookup_return_to = None;
                 if close_is_guided {
-                    if let Some(gs) = st.guided.as_mut() {
+                    if let Some(gs) = st.curriculum.guided.as_mut() {
                         gs.lookup_popover = None;
                     }
                 } else {
-                    st.reader_lookup_popover = None;
+                    st.lexicon.reader_lookup_popover = None;
                 }
             })
             .build(ui);
@@ -279,16 +279,17 @@ pub fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupSt
     let has_ai = s.ai.has_api_key();
 
     let unit_exprs: &[english_core::UnitKeyExpression] = if s.route == NavRoute::GuidedSession {
-        s.guided
+        s.curriculum
+            .guided
             .as_ref()
             .map(|g| g.unit.payload.key_vocab.as_slice())
             .unwrap_or(&[])
     } else {
         s.graded_reader_unit_id
             .as_deref()
-            .and_then(|id| s.curriculum_units.iter().find(|u| u.id == id))
+            .and_then(|id| s.curriculum.curriculum_units.iter().find(|u| u.id == id))
             .or_else(|| s.recommended_unit())
-            .or_else(|| s.curriculum_units.first())
+            .or_else(|| s.curriculum.curriculum_units.first())
             .map(|u| u.payload.key_vocab.as_slice())
             .unwrap_or(&[])
     };
@@ -415,7 +416,7 @@ pub fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupSt
 
     let mut root_col = col().w_full().gap(8.0);
 
-    if let Some((parent_surface, _)) = s.lookup_return_to.as_ref()
+    if let Some((parent_surface, _)) = s.lexicon.lookup_return_to.as_ref()
         && !parent_surface.eq_ignore_ascii_case(&lookup.surface)
     {
         let back_label = format!("返回 {parent_surface}");
@@ -504,7 +505,8 @@ pub fn build_lookup_popover_body(s: &AppState, ui: &UiCtx, lookup: &WordLookupSt
             .filter(|z| !z.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| {
-                s.curriculum_units
+                s.curriculum
+                    .curriculum_units
                     .iter()
                     .flat_map(|u| u.payload.lines.iter())
                     .find(|l| l.text.trim() == ex_trimmed && !l.translation.trim().is_empty())
@@ -741,8 +743,8 @@ pub fn render_offline_lookup_card(s: &AppState, ui: &UiCtx, lookup: &WordLookupS
                     .text_btn()
                     .size(ComponentSize::Small)
                     .on_press(|st: &mut AppState| {
-                        st.reader_lookup_popover = None;
-                        st.lookup_return_to = None;
+                        st.lexicon.reader_lookup_popover = None;
+                        st.lexicon.lookup_return_to = None;
                     })
                     .build(ui),
             )

@@ -179,13 +179,14 @@ fn wordbook_graded_reader_listening_and_library_flows() {
         1,
     );
     common::wait_until(&mut state, "lookup popover ready", |st| {
-        st.reader_lookup_popover
+        st.lexicon
+            .reader_lookup_popover
             .as_ref()
             .and_then(|p| p.entry.as_ref())
             .map(|e| e.lemma == "study")
             .unwrap_or(false)
     });
-    let pop = state.reader_lookup_popover.as_ref().unwrap();
+    let pop = state.lexicon.reader_lookup_popover.as_ref().unwrap();
     assert_eq!(pop.entry.as_ref().unwrap().lemma, "study");
     state.mark_word_familiarity(
         "study".to_owned(),
@@ -240,6 +241,7 @@ fn wordbook_graded_reader_listening_and_library_flows() {
     // 3. Graded Listening: TTS fallback plays via FakeSpeech & dictation error creates listening card.
     state.open_practice(PracticeTab::Listening);
     let unit = state
+        .curriculum
         .curriculum_units
         .iter()
         .find(|u| u.cefr == CefrLevel::B2)
@@ -447,12 +449,19 @@ fn roleplay_supports_mocked_ai_multiturn_and_offline_no_key_mode() {
     common::wait_until(
         &mut ai_state,
         "roleplay mistake saved and speaking card created",
-        |s| s.mistakes.len() == 1 && s.cards.iter().any(|c| c.card_type == CardType::Speaking),
+        |s| {
+            s.mistakes.len() == 1
+                && s.lexicon
+                    .cards
+                    .iter()
+                    .any(|c| c.card_type == CardType::Speaking)
+        },
     );
 
     assert_eq!(ai_state.mistakes.len(), 1);
     assert!(
         ai_state
+            .lexicon
             .cards
             .iter()
             .any(|c| c.card_type == CardType::Speaking)
@@ -475,12 +484,12 @@ fn graded_listening_choice_shuffle_cloze_dual_match_tts_fallback_and_auto_meanin
 
     common::refresh_and_wait(&mut state);
 
-    let unit = state.curriculum_units[0].clone();
+    let unit = state.curriculum.curriculum_units[0].clone();
 
     // 1. Listening choice options return up to 4 unique items and shuffle across lines.
     let mut non_zero_hits = 0usize;
     for idx in 0..unit.payload.lines.len() {
-        let opts = graded_listening_choice_options(&unit, idx, &state.curriculum_units);
+        let opts = graded_listening_choice_options(&unit, idx, &state.curriculum.curriculum_units);
         assert_eq!(opts.len(), 4, "expected 4 distinct choices for line {idx}");
         let uniq: std::collections::HashSet<_> = opts.iter().collect();
         assert_eq!(uniq.len(), 4);
@@ -716,13 +725,14 @@ fn reader_popover_detects_phrase_collocations_and_guided_speaking_switches_promp
 
     // 1. Reader popover detects unit & built-in collocation "pay by card".
     let cafe = state
+        .curriculum
         .curriculum_units
         .iter()
         .find(|u| u.slug == "a1-first-cafe")
         .unwrap()
         .clone();
     state.graded_reader_unit_id = Some(cafe.id.clone());
-    state.reader_lookup_popover = Some(WordLookupState {
+    state.lexicon.reader_lookup_popover = Some(WordLookupState {
         surface: "card".to_owned(),
         context: "No, thank you. Can I pay by card?".to_owned(),
         line_idx: 3,
@@ -752,13 +762,18 @@ fn reader_popover_detects_phrase_collocations_and_guided_speaking_switches_promp
 
     // 2. Guided speaking switches between prompt 0 and prompt 1 cleanly.
     state.start_guided_session(&cafe.id);
-    while state.guided.as_ref().and_then(|g| g.session.current_step())
+    while state
+        .curriculum
+        .guided
+        .as_ref()
+        .and_then(|g| g.session.current_step())
         != Some(&GuidedStep::UnitSpeaking)
     {
         state.guided_next_step();
     }
     assert!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -768,9 +783,10 @@ fn reader_popover_detects_phrase_collocations_and_guided_speaking_switches_promp
             .len()
             >= 2
     );
-    state.guided.as_mut().unwrap().speaking_user_edit = rune::TextEdit::new("draft answer");
+    state.curriculum.guided.as_mut().unwrap().speaking_user_edit =
+        rune::TextEdit::new("draft answer");
     state.guided_switch_speaking_prompt(1);
-    let gs = state.guided.as_ref().unwrap();
+    let gs = state.curriculum.guided.as_ref().unwrap();
     assert_eq!(gs.speaking_idx, 1);
     assert!(gs.speaking_user_edit.text.is_empty());
     let _ = build_shell(&state, &ui);

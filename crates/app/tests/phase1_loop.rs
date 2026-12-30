@@ -87,19 +87,20 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
     );
     state.request_ai_for_selection();
     common::wait_until(&mut state, "AI word explanation ready", |s| {
-        matches!(s.ai_status, AsyncStatus::Ready(_)) && s.draft_back_edit.text.contains("通勤者")
+        matches!(s.lexicon.ai_status, AsyncStatus::Ready(_))
+            && s.lexicon.draft_back_edit.text.contains("通勤者")
     });
     assert_eq!(state.storage.lock().unwrap().list_cards().unwrap().len(), 0);
-    assert_eq!(state.draft_card_type, CardType::Word);
+    assert_eq!(state.lexicon.draft_card_type, CardType::Word);
 
     // Edit-before-save creates item #1 + card #1.
-    state.draft_translation_edit = TextEdit::new("通勤者（已编辑）");
+    state.lexicon.draft_translation_edit = TextEdit::new("通勤者（已编辑）");
     state.save_draft_as_item_and_card();
     common::wait_until(&mut state, "first draft item and card saved", |s| {
-        s.items.len() == 1 && s.cards.len() == 1
+        s.lexicon.items.len() == 1 && s.lexicon.cards.len() == 1
     });
-    assert_eq!(state.cards.len(), 1);
-    assert_eq!(state.cards[0].card_type, CardType::Word);
+    assert_eq!(state.lexicon.cards.len(), 1);
+    assert_eq!(state.lexicon.cards[0].card_type, CardType::Word);
 
     // Collect 4 more items & cards (2 words + 2 sentences -> 5 total).
     for (text, front, back, expected_type) in [
@@ -120,28 +121,30 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
     ] {
         state.set_reader_selection(text.to_owned(), text.to_owned());
         state.prepare_draft_from_selection();
-        assert_eq!(state.draft_card_type, expected_type);
-        state.draft_front_edit = TextEdit::new(front);
-        state.draft_back_edit = TextEdit::new(back);
-        let expected_count = state.items.len() + 1;
+        assert_eq!(state.lexicon.draft_card_type, expected_type);
+        state.lexicon.draft_front_edit = TextEdit::new(front);
+        state.lexicon.draft_back_edit = TextEdit::new(back);
+        let expected_count = state.lexicon.items.len() + 1;
         state.save_draft_as_item_and_card();
         common::wait_until(
             &mut state,
             &format!("draft item and card #{expected_count} saved"),
-            move |s| s.items.len() == expected_count && s.cards.len() == expected_count,
+            move |s| {
+                s.lexicon.items.len() == expected_count && s.lexicon.cards.len() == expected_count
+            },
         );
     }
 
-    assert_eq!(state.items.len(), 5);
-    assert_eq!(state.cards.len(), 5);
+    assert_eq!(state.lexicon.items.len(), 5);
+    assert_eq!(state.lexicon.cards.len(), 5);
 
     // 3. Vocabulary filtering + annotation edit + manual card creation check.
-    state.vocab_kind_filter = Some(ItemKind::Sentence);
+    state.lexicon.vocab_kind_filter = Some(ItemKind::Sentence);
     assert_eq!(state.filtered_vocab_items().len(), 2);
-    state.vocab_kind_filter = None;
-    let first_item_id = state.items[0].id;
+    state.lexicon.vocab_kind_filter = None;
+    let first_item_id = state.lexicon.items[0].id;
     state.select_vocab_item(first_item_id);
-    state.vocab_note_edit = TextEdit::new("manual note");
+    state.lexicon.vocab_note_edit = TextEdit::new("manual note");
     state.save_selected_vocab_annotation();
     common::wait_until(&mut state, "vocab annotation persisted to sqlite", |s| {
         s.storage
@@ -192,13 +195,17 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
 
     // 5. Manual card creation from Vocabulary Library right panel increments card count.
     state.select_vocab_item(first_item_id);
-    state.vocab_manual_card_type = CardType::Sentence;
+    state.lexicon.vocab_manual_card_type = CardType::Sentence;
     state.create_card_for_selected_vocab();
     common::wait_until(&mut state, "manual card count updated for item", |s| {
-        s.card_counts_by_item.get(&first_item_id).copied() == Some(2)
+        s.lexicon.card_counts_by_item.get(&first_item_id).copied() == Some(2)
     });
     assert_eq!(
-        state.card_counts_by_item.get(&first_item_id).copied(),
+        state
+            .lexicon
+            .card_counts_by_item
+            .get(&first_item_id)
+            .copied(),
         Some(2)
     );
 
@@ -209,13 +216,15 @@ fn phase1_reading_vocab_edit_before_save_and_review_loop() {
     );
     state.lookup_selected_text_offline();
     common::wait_until(&mut state, "offline lookup popover for coffee ready", |s| {
-        s.reader_lookup_popover
+        s.lexicon
+            .reader_lookup_popover
             .as_ref()
             .and_then(|p| p.entry.as_ref())
             .is_some_and(|e| e.lemma == "coffee")
     });
     assert!(
         state
+            .lexicon
             .reader_lookup_popover
             .as_ref()
             .and_then(|p| p.entry.as_ref())

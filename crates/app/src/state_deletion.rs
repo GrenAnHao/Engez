@@ -189,7 +189,8 @@ impl AppState {
             self.pending_speaking_retry.as_ref().map(|r| &r.audio_path),
             self.roleplay.last_audio_path.as_ref(),
             self.shadowing.last_user_audio_path.as_ref(),
-            self.guided
+            self.curriculum
+                .guided
                 .as_ref()
                 .and_then(|g| g.speaking_last_audio_path.as_ref()),
         ]
@@ -201,7 +202,7 @@ impl AppState {
         for p in self.review.recall.collect_all_recording_paths() {
             set.insert(p);
         }
-        if let Some(gs) = self.guided.as_ref() {
+        if let Some(gs) = self.curriculum.guided.as_ref() {
             for p in gs.recall.collect_all_recording_paths() {
                 set.insert(p);
             }
@@ -238,7 +239,7 @@ impl AppState {
         if self.shadowing.last_user_audio_path.as_ref() == Some(&path) {
             self.shadowing.last_user_audio_path = None;
         }
-        if let Some(gs) = self.guided.as_mut() {
+        if let Some(gs) = self.curriculum.guided.as_mut() {
             gs.recall.detach_recording_path(&path);
             if gs.speaking_last_audio_path.as_ref() == Some(&path) {
                 gs.speaking_last_audio_path = None;
@@ -450,7 +451,7 @@ impl AppState {
                     .map(|m| m.id);
             }
             self.selection_popover_open = false;
-            self.reader_lookup_popover = None;
+            self.lexicon.reader_lookup_popover = None;
 
             if self
                 .listening_material_id
@@ -483,15 +484,16 @@ impl AppState {
         }
 
         if !item_set.is_empty() {
-            self.items.retain(|i| !item_set.contains(&i.id));
+            self.lexicon.items.retain(|i| !item_set.contains(&i.id));
             for iid in &summary.item_ids {
-                self.card_counts_by_item.remove(iid);
+                self.lexicon.card_counts_by_item.remove(iid);
             }
             if self
+                .lexicon
                 .selected_vocab_item_id
                 .is_some_and(|id| item_set.contains(&id))
             {
-                self.selected_vocab_item_id = None;
+                self.lexicon.selected_vocab_item_id = None;
             }
             if self
                 .speaking_selected_item_id
@@ -502,7 +504,8 @@ impl AppState {
         }
 
         if !item_set.is_empty() || !card_set.is_empty() {
-            self.cards
+            self.lexicon
+                .cards
                 .retain(|c| !item_set.contains(&c.item_id) && !card_set.contains(&c.id));
             self.prune_review_queue_to_existing_cards();
             self.prune_guided_recall_to_existing_cards();
@@ -548,8 +551,8 @@ impl AppState {
                 }
             }
             ErrorScope::Guided => {
-                if self.asr_guided.is_current(seq)
-                    && let Some(gs) = self.guided.as_mut()
+                if self.curriculum.asr_guided.is_current(seq)
+                    && let Some(gs) = self.curriculum.guided.as_mut()
                     && gs.speaking_asr_status.is_loading()
                 {
                     gs.speaking_asr_status = AsyncStatus::Idle;

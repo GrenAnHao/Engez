@@ -281,7 +281,7 @@ impl AppState {
         let (options, correct_idx) = build_wordbook_choices(
             first,
             &self.wordbook.active_wordbook_batch,
-            &self.builtin_lexicon,
+            &self.lexicon.builtin_lexicon,
         );
         self.wordbook_study.active_lemma = Some(first.lemma.clone());
         self.wordbook_study.options = options;

@@ -930,16 +930,20 @@ fn zip_restore_prunes_missing_review_session_cards() {
         created_at: 1_000,
     };
     state_b.set_standalone_review_queue(vec![ghost_card.clone(), keep_card.clone()]);
-    let unit_id = state_b.curriculum_units[0].id.clone();
+    let unit_id = state_b.curriculum.curriculum_units[0].id.clone();
     state_b.start_guided_session(&unit_id);
     {
-        let gs = state_b.guided.as_mut().expect("guided session active");
+        let gs = state_b
+            .curriculum
+            .guided
+            .as_mut()
+            .expect("guided session active");
         let epoch = gs.recall.session_epoch + 1;
         let ctx = english_app::review::RecallContext {
-            items: &state_b.items,
-            cards: &state_b.cards,
-            builtin_lexicon: &state_b.builtin_lexicon,
-            curriculum_units: &state_b.curriculum_units,
+            items: &state_b.lexicon.items,
+            cards: &state_b.lexicon.cards,
+            builtin_lexicon: &state_b.lexicon.builtin_lexicon,
+            curriculum_units: &state_b.curriculum.curriculum_units,
             current_unit_id: Some(unit_id.as_str()),
             desired_retention: state_b.profile.effective_desired_retention(),
             now_ms: 2_000,
@@ -957,7 +961,7 @@ fn zip_restore_prunes_missing_review_session_cards() {
         |s| {
             matches!(s.backup.import_status, AsyncStatus::Ready(_))
                 && s.snapshot_seq > before_seq
-                && s.cards.iter().any(|c| c.id == restored_card_id)
+                && s.lexicon.cards.iter().any(|c| c.id == restored_card_id)
         },
     );
 
@@ -975,7 +979,7 @@ fn zip_restore_prunes_missing_review_session_cards() {
         Some(keep_card.id),
         "standalone review current card must advance past pruned ghost card"
     );
-    let gs = state_b.guided.as_ref().unwrap();
+    let gs = state_b.curriculum.guided.as_ref().unwrap();
     assert!(
         gs.recall.queue.iter().all(|c| c.id != ghost_card.id),
         "ZIP restore snapshot refresh must prune missing cards from guided warmup queue"

@@ -557,7 +557,7 @@ fn delete_material_item_card_and_audio_reclamation_follow_safety_rules() {
 
     state.request_delete_card(card_keep_id);
     common::wait_until(&mut state, "card_keep deleted", |s| {
-        !s.cards.iter().any(|c| c.id == card_keep_id)
+        !s.lexicon.cards.iter().any(|c| c.id == card_keep_id)
             && s.storage.lock().ok().is_some_and(|st| {
                 st.list_cards_by_item(item_keep_id)
                     .map(|l| l.is_empty())
@@ -612,7 +612,7 @@ fn delete_material_item_card_and_audio_reclamation_follow_safety_rules() {
     assert_ne!(state.active_material_id, Some(text_mat_id));
 
     // ── Item cascade deletion prunes queue, selection, and DB reviews ──
-    state.selected_vocab_item_id = Some(item_del_id);
+    state.lexicon.selected_vocab_item_id = Some(item_del_id);
     state.set_standalone_review_queue(vec![mk_card(
         card_del1,
         item_del_id,
@@ -625,8 +625,9 @@ fn delete_material_item_card_and_audio_reclamation_follow_safety_rules() {
         &mut state,
         "item and its cards removed from DB and memory",
         |s| {
-            !s.items.iter().any(|i| i.id == item_del_id)
+            !s.lexicon.items.iter().any(|i| i.id == item_del_id)
                 && !s
+                    .lexicon
                     .cards
                     .iter()
                     .any(|c| c.id == card_del1 || c.id == card_del2)
@@ -642,7 +643,7 @@ fn delete_material_item_card_and_audio_reclamation_follow_safety_rules() {
                 })
         },
     );
-    assert_eq!(state.selected_vocab_item_id, None);
+    assert_eq!(state.lexicon.selected_vocab_item_id, None);
     assert!(
         state
             .review

@@ -29,7 +29,10 @@ fn lookup_test_root(s: &AppState, _cx: &mut rune::Cx<AppState>) -> rune::El {
     english_app::views::word_lookup::render_offline_lookup_card(
         s,
         &ui,
-        s.reader_lookup_popover.as_ref().expect("lookup present"),
+        s.lexicon
+            .reader_lookup_popover
+            .as_ref()
+            .expect("lookup present"),
     )
 }
 
@@ -46,7 +49,7 @@ fn offline_lookup_card_renders_exam_tags_and_exchange_forms_for_extended_entry()
         .unwrap()
         .expect("abandon resolved from abandoned inflection");
 
-    state.reader_lookup_popover = Some(WordLookupState {
+    state.lexicon.reader_lookup_popover = Some(WordLookupState {
         surface: "abandon".to_owned(),
         context: "They abandon the old car.".to_owned(),
         line_idx: 0,
@@ -92,7 +95,7 @@ fn offline_lookup_card_renders_exam_tags_and_exchange_forms_for_extended_entry()
 fn expanded_curriculum_recommends_matching_goal_and_exam_wordbooks_serve_words_in_app() {
     let dir = tempdir().unwrap();
     let mut state = new_state(dir.path());
-    assert_eq!(state.curriculum_units.len(), 26);
+    assert_eq!(state.curriculum.curriculum_units.len(), 26);
     assert_eq!(state.wordbook.wordbooks.len(), 9);
 
     // Learner with A1 level and Immersion goal: with 25 combos covered, recommended unit goal_tag matches.

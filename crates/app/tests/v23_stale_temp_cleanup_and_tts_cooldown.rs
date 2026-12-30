@@ -563,8 +563,8 @@ fn superseded_memory_only_recordings_are_reclaimed_while_persisted_stay() {
         st.insert_item(&item_a).unwrap();
         st.insert_item(&item_b).unwrap();
     }
-    state.items.push(item_a.clone());
-    state.items.push(item_b.clone());
+    state.lexicon.items.push(item_a.clone());
+    state.lexicon.items.push(item_b.clone());
 
     let unreferenced_speaking = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
     std::fs::write(&unreferenced_speaking, b"RIFF-unpersisted").unwrap();
@@ -939,8 +939,8 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
         st.insert_item(&item_a).unwrap();
         st.insert_item(&item_b).unwrap();
     }
-    state.items.push(item_a.clone());
-    state.items.push(item_b.clone());
+    state.lexicon.items.push(item_a.clone());
+    state.lexicon.items.push(item_b.clone());
 
     // 1. Blocking #1: A recording loaded into the audio player (replayed once) MUST still be
     //    unloaded (`current_path() == None`) and reclaimed when the user switches prompt.
@@ -1023,15 +1023,15 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
         state.drain_events();
         std::thread::sleep(Duration::from_millis(15));
     }
-    let unit_id = state.curriculum_units[0].id.clone();
+    let unit_id = state.curriculum.curriculum_units[0].id.clone();
     state.start_guided_session(&unit_id);
-    if let Some(gs) = state.guided.as_mut()
+    if let Some(gs) = state.curriculum.guided.as_mut()
         && gs.recall.queue.is_empty()
     {
         gs.recall.queue.push(review_card.clone());
         gs.recall.current = Some(review_card.clone());
     }
-    let warmup_card_id = state.guided.as_ref().unwrap().recall.queue[0].id;
+    let warmup_card_id = state.curriculum.guided.as_ref().unwrap().recall.queue[0].id;
     let aborted_warmup_wav = state
         .guided_warmup_start_recording_with_fake(FakeMicrophone::sine(440.0, 0.3))
         .unwrap();
@@ -1041,6 +1041,7 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     }
     assert_eq!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -1052,6 +1053,7 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     state.guided_next_step();
     assert!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -1113,9 +1115,29 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     let g_wav_2 = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
     std::fs::write(&g_wav_1, b"RIFF-guided-stale-1").unwrap();
     std::fs::write(&g_wav_2, b"RIFF-guided-active-2").unwrap();
-    let (stale_g_seq, _g_flag) = state.guided.as_mut().unwrap().recall.voice_slot.begin();
-    state.guided.as_mut().unwrap().recall.voice_slot.cancel();
-    state.guided.as_mut().unwrap().recall.voice_audio_path = Some(g_wav_2.clone());
+    let (stale_g_seq, _g_flag) = state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .recall
+        .voice_slot
+        .begin();
+    state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .recall
+        .voice_slot
+        .cancel();
+    state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .recall
+        .voice_audio_path = Some(g_wav_2.clone());
     state
         .event_tx
         .send(AppEvent::WarmupVoiceTranscribed {
@@ -1128,6 +1150,7 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     state.drain_events();
     assert_eq!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()

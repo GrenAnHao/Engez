@@ -10,7 +10,7 @@ use crate::views::word_lookup::cefr_tag_color;
 
 pub fn render_drawer(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let qd = &s.quick_dict;
+    let qd = &s.lexicon.quick_dict;
 
     let search_row = row()
         .w_full()
@@ -22,7 +22,7 @@ pub fn render_drawer(s: &AppState, ui: &UiCtx) -> El {
                     .prefix_icon(&icons::SEARCH)
                     .placeholder("输入英文单词、词形变化或常见短语，回车即查...")
                     .allow_clear(true)
-                    .on_edit(|st: &mut AppState| &mut st.quick_dict.query_edit)
+                    .on_edit(|st: &mut AppState| &mut st.lexicon.quick_dict.query_edit)
                     .on_change(|st: &mut AppState, tx| st.on_quick_dict_query_changed(tx))
                     .on_submit(|st: &mut AppState, _| st.submit_quick_dict_lookup())
                     .on_clear(|st: &mut AppState, _| st.clear_quick_dict())
@@ -42,7 +42,7 @@ pub fn render_drawer(s: &AppState, ui: &UiCtx) -> El {
         .align(FlexAlign::Center)
         .gap(FlexGap::Px(6.0))
         .child(
-            Tag::new(format!("本地 {} 词典 + CMUdict", s.lexicon_count))
+            Tag::new(format!("本地 {} 词典 + CMUdict", s.lexicon.lexicon_count))
                 .color(TagColor::Processing)
                 .build(ui),
         )
@@ -126,8 +126,9 @@ fn render_initial_hints(s: &AppState, ui: &UiCtx) -> El {
             .build(ui)
     });
 
-    let recent_block = (!s.quick_dict.recent_queries.is_empty()).then(|| {
+    let recent_block = (!s.lexicon.quick_dict.recent_queries.is_empty()).then(|| {
         let chips = s
+            .lexicon
             .quick_dict
             .recent_queries
             .iter()

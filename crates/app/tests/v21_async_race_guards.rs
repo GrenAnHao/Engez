@@ -46,8 +46,8 @@ fn lexicon_lookup_late_results_never_replace_newer_popover() {
     let mut state = new_state(dir.path());
 
     // Simulate two rapid token clicks: seq1 (apple) then seq2 (banana).
-    let seq1 = state.lexicon_lookup_guard.begin();
-    let seq2 = state.lexicon_lookup_guard.begin();
+    let seq1 = state.lexicon.lexicon_lookup_guard.begin();
+    let seq2 = state.lexicon.lexicon_lookup_guard.begin();
 
     // Latest (seq2) arrives first and opens popover for banana.
     send_ev(
@@ -64,6 +64,7 @@ fn lexicon_lookup_late_results_never_replace_newer_popover() {
     );
     assert_eq!(
         state
+            .lexicon
             .reader_lookup_popover
             .as_ref()
             .map(|p| p.surface.as_str()),
@@ -85,19 +86,21 @@ fn lexicon_lookup_late_results_never_replace_newer_popover() {
     );
     assert_eq!(
         state
+            .lexicon
             .reader_lookup_popover
             .as_ref()
             .map(|p| p.surface.as_str()),
         Some("banana"),
         "stale LexiconLookupReady must not overwrite newer popover"
     );
-    assert!(state.resolved_lemmas.contains_key("banana"));
+    assert!(state.lexicon.resolved_lemmas.contains_key("banana"));
 
     // Real background dispatch end-to-end: second call wins once tasks settle.
     state.lookup_word_token("apple".to_owned(), "apple pie".to_owned(), 0, 0);
     state.lookup_word_token("banana".to_owned(), "banana bread".to_owned(), 0, 1);
     common::wait_until(&mut state, "latest lookup popover shows banana", |s| {
-        s.reader_lookup_popover
+        s.lexicon
+            .reader_lookup_popover
             .as_ref()
             .is_some_and(|p| p.surface.eq_ignore_ascii_case("banana"))
     });
@@ -290,8 +293,8 @@ fn ai_draft_guard_filters_stale_success_and_stale_failure_and_close_invalidate()
     let dir = tempdir().unwrap();
     let mut state = new_state(dir.path());
 
-    let s1 = state.ai_draft_guard.begin();
-    let s2 = state.ai_draft_guard.begin();
+    let s1 = state.lexicon.ai_draft_guard.begin();
+    let s2 = state.lexicon.ai_draft_guard.begin();
 
     let exp_word = |w: &str| WordExplanation {
         word: w.to_owned(),
@@ -311,9 +314,9 @@ fn ai_draft_guard_filters_stale_success_and_stale_failure_and_close_invalidate()
             request_seq: s2,
         },
     );
-    assert_eq!(state.draft_front_edit.text, "newword");
-    assert!(state.ai_draft_open);
-    let status_after = format!("{:?}", state.ai_status);
+    assert_eq!(state.lexicon.draft_front_edit.text, "newword");
+    assert!(state.lexicon.ai_draft_open);
+    let status_after = format!("{:?}", state.lexicon.ai_status);
 
     // Stale s1 success and stale s1 failure arriving later must be ignored.
     send_ev(
@@ -333,14 +336,14 @@ fn ai_draft_guard_filters_stale_success_and_stale_failure_and_close_invalidate()
             retryable: true,
         },
     );
-    assert_eq!(state.draft_front_edit.text, "newword");
-    assert_eq!(format!("{:?}", state.ai_status), status_after);
+    assert_eq!(state.lexicon.draft_front_edit.text, "newword");
+    assert_eq!(format!("{:?}", state.lexicon.ai_status), status_after);
     assert!(!has_toast_containing(&state, "old timeout"));
 
     // Closing panel invalidates in-flight request so late result cannot reopen it.
-    let s3 = state.ai_draft_guard.begin();
+    let s3 = state.lexicon.ai_draft_guard.begin();
     state.close_ai_explain_panel();
-    assert!(!state.ai_draft_open);
+    assert!(!state.lexicon.ai_draft_open);
     send_ev(
         &mut state,
         AppEvent::AiWordExplained {
@@ -351,14 +354,14 @@ fn ai_draft_guard_filters_stale_success_and_stale_failure_and_close_invalidate()
         },
     );
     assert!(
-        !state.ai_draft_open,
+        !state.lexicon.ai_draft_open,
         "closed AI draft must not be reopened by late result"
     );
-    assert_eq!(state.draft_front_edit.text, "newword");
+    assert_eq!(state.lexicon.draft_front_edit.text, "newword");
 
     // Sentence split after newer word explain shares the same guard.
-    let old_split = state.ai_draft_guard.begin();
-    let new_explain = state.ai_draft_guard.begin();
+    let old_split = state.lexicon.ai_draft_guard.begin();
+    let new_explain = state.lexicon.ai_draft_guard.begin();
     send_ev(
         &mut state,
         AppEvent::AiSentenceSplit {
@@ -372,7 +375,7 @@ fn ai_draft_guard_filters_stale_success_and_stale_failure_and_close_invalidate()
             request_seq: old_split,
         },
     );
-    assert_ne!(state.draft_front_edit.text, "过期句子");
+    assert_ne!(state.lexicon.draft_front_edit.text, "过期句子");
     send_ev(
         &mut state,
         AppEvent::AiWordExplained {
@@ -382,7 +385,7 @@ fn ai_draft_guard_filters_stale_success_and_stale_failure_and_close_invalidate()
             request_seq: new_explain,
         },
     );
-    assert_eq!(state.draft_front_edit.text, "finalword");
+    assert_eq!(state.lexicon.draft_front_edit.text, "finalword");
 }
 
 #[test]
@@ -517,7 +520,7 @@ fn roleplay_issue_save_failure_rolls_back_and_releases_key_for_retry() {
     );
 
     let mistakes_before = state.storage.lock().unwrap().list_mistakes().unwrap().len();
-    let items_before = state.items.len();
+    let items_before = state.lexicon.items.len();
     state.save_roleplay_issue_to_mistake(issue.clone(), true);
     assert!(state.roleplay.saved_issue_keys.contains(&key));
 
@@ -538,7 +541,7 @@ fn roleplay_issue_save_failure_rolls_back_and_releases_key_for_retry() {
             "mistake insert must roll back with failed card insert"
         );
     }
-    assert_eq!(state.items.len(), items_before);
+    assert_eq!(state.lexicon.items.len(), items_before);
     assert!(
         !state
             .mistakes

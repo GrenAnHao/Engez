@@ -1835,7 +1835,7 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
     let has_user_wav = sh.last_user_audio_path.is_some();
 
     let mut source_opts: Vec<SelectOption> = Vec::new();
-    for u in s.curriculum_units.iter().take(6) {
+    for u in s.curriculum.curriculum_units.iter().take(6) {
         for (li, line) in u.payload.lines.iter().take(2).enumerate() {
             source_opts.push(SelectOption::new(
                 format!("unit|{}|{li}", u.id),
@@ -1895,7 +1895,7 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                                             ["unit", uid, li_s] => {
                                                 if let Ok(li) = li_s.parse::<usize>()
                                                     && let Some(u) = st
-                                                        .curriculum_units
+                                                        .curriculum.curriculum_units
                                                         .iter()
                                                         .find(|x| x.id == *uid)
                                                     && let Some(line) = u.payload.lines.get(li)
