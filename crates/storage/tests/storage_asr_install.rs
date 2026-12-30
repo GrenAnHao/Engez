@@ -7,7 +7,6 @@ use english_storage::{
     AsrBundleFormat, AsrBundleLimits, GGML_FILE_MAGIC, StorageError, WHISPER_MODEL_FILENAME,
     WHISPER_SMALL_EN_FILENAME, WHISPER_TINY_EN_FILENAME, commit_prepared_whisper_bin,
     install_verified_whisper_model, prepare_whisper_bundle_from_archive,
-    probe_whisper_cli_candidates,
 };
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -623,6 +622,7 @@ fn tier_model_filenames_coexist_and_failed_install_preserves_previous() {
 #[cfg(unix)]
 #[test]
 fn probe_whisper_cli_candidates_handles_symlink_exitcode_timeout_and_permissions() {
+    use english_storage::probe_whisper_cli_candidates;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
