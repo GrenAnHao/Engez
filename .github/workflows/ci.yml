@@ -70,12 +70,10 @@ jobs:
         run: python3 scripts/verify-workspace-boundaries.py
 
   test-cross:
-    runs-on: ${{ matrix.os }}
+    # Run non-UI crates on Linux (Ubuntu) for POSIX coverage alongside Windows full-workspace tests.
+    # macOS runners were removed due to persistent GitHub hosted arm64 capacity queue timeouts.
+    runs-on: ubuntu-latest
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -86,7 +84,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "cross-${{ matrix.os }}"
+          shared-key: "cross-ubuntu-latest"
 
       - name: Test non-UI crates (core, storage, ai)
         run: cargo test --locked -p english-core -p english-storage -p english-ai
