@@ -549,6 +549,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 Button::new("回放")
                     .key("rp-replay-btn")
                     .on_press(move |st: &mut AppState| {
+                        st.stop_local_tts();
                         if let Ok(mut hybrid) = st.hybrid_audio.lock()
                             && hybrid.audio_mut().load_audio(&p).is_ok()
                         {

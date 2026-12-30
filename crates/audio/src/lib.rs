@@ -4,6 +4,7 @@ pub mod analysis;
 pub mod hybrid;
 pub mod phoneme_audio;
 pub mod tts;
+pub mod tts_queue;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,6 +23,10 @@ pub use analysis::{
 pub use hybrid::{HybridAudioPlayer, PhonemePlaybackOutcome, PlaybackBackend};
 pub use phoneme_audio::{ExtractionReport, PHONEME_AUDIO_ZIP, PhonemeAudioStore};
 pub use tts::{TtsBoundaryUpdate, TtsEngine};
+pub use tts_queue::{
+    LocalTtsClient, LocalTtsFailure, LocalTtsService, LocalTtsServiceConfig, SpeakOrigin,
+    TtsCommand, TtsEnvelope, TtsWorkerEvent,
+};
 
 pub const MIN_PLAYBACK_RATE: f64 = 0.5;
 pub const MAX_PLAYBACK_RATE: f64 = 1.5;

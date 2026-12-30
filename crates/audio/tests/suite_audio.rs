@@ -4,3 +4,5 @@ mod analysis_tests;
 mod audio_tests;
 #[path = "tts_hybrid_tests.rs"]
 mod tts_hybrid_tests;
+#[path = "tts_queue_tests.rs"]
+mod tts_queue_tests;

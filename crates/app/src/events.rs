@@ -296,6 +296,8 @@ pub enum AppEvent {
         reason: String,
         line_idx: Option<usize>,
     },
+    /// Asynchronous status/catalog/highlight event from the dedicated local TTS worker thread.
+    LocalTts(english_audio::TtsWorkerEvent),
     /// Emitted after a corrupt cached TTS file finishes background deletion so the path can be
     /// synthesized cleanly on the next playback click.
     TtsBadCacheCleaned(PathBuf),

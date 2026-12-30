@@ -1,5 +1,7 @@
 mod common;
 
+#[path = "local_tts_background.rs"]
+mod local_tts_background;
 #[path = "v11_offline_asr_install.rs"]
 mod v11_offline_asr_install;
 #[path = "v23_stale_temp_cleanup_and_tts_cooldown.rs"]

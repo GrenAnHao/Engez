@@ -260,20 +260,27 @@ impl AppState {
             .map(|e| e.word.clone())
             .unwrap_or_else(|| entry.id.clone());
 
-        let mut fell_back = false;
-        let mut play_err = None;
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.set_rate(self.phonetics.drill_rate);
-            match hybrid.play_phoneme_clip(&clip_path, &fallback_word) {
-                Ok(out) => fell_back = out.fell_back_to_word,
-                Err(e) => play_err = Some(e.to_string()),
-            }
-        }
-        if fell_back {
+        let played_file = if clip_path.is_file()
+            && let Ok(mut hybrid) = self.hybrid_audio.lock()
+        {
+            hybrid.audio_mut().set_rate(self.phonetics.drill_rate);
+            hybrid.play_phoneme_clip_file(&clip_path)
+        } else {
+            false
+        };
+        if played_file {
+            self.stop_local_tts();
+            self.listening_is_playing = true;
+        } else {
+            let rate = self.phonetics.drill_rate;
+            self.speak_local_with_origin(
+                &fallback_word,
+                rate,
+                None,
+                english_audio::SpeakOrigin::Drill,
+            );
             self.messages
                 .info(format!("音素音频暂不可用，已回退示范例词：{fallback_word}"));
-        } else if let Some(msg) = play_err {
-            self.messages.warning(format!("音频播放失败：{msg}"));
         }
 
         // Persist play count asynchronously.
@@ -357,11 +364,7 @@ impl AppState {
     }
 
     pub fn set_phonetics_rate(&mut self, rate: f64) {
-        let clamped = rate.clamp(0.5, 1.5);
-        self.phonetics.drill_rate = clamped;
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.set_rate(clamped);
-        }
+        self.phonetics.drill_rate = rate.clamp(0.5, 1.5);
     }
 
     pub fn set_minimal_pair_drill_kind(&mut self, kind: MinimalPairDrillKind) {
@@ -549,18 +552,22 @@ impl AppState {
         else {
             return;
         };
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.set_rate(self.phonetics.drill_rate);
-            let res = match q.drill_kind {
-                MinimalPairDrillKind::AbChoice => {
-                    hybrid.tts_mut().speak(&q.spoken_pair.0).map(|_| ())
-                }
-                MinimalPairDrillKind::SameDifferent => {
-                    hybrid.play_word_pair_sequence(&q.spoken_pair.0, &q.spoken_pair.1)
-                }
-            };
-            if let Err(e) = res {
-                self.messages.warning(format!("语音播放失败：{e}"));
+        let rate = self.phonetics.drill_rate;
+        match q.drill_kind {
+            MinimalPairDrillKind::AbChoice => {
+                self.speak_local_with_origin(
+                    &q.spoken_pair.0,
+                    rate,
+                    None,
+                    english_audio::SpeakOrigin::Drill,
+                );
+            }
+            MinimalPairDrillKind::SameDifferent => {
+                self.speak_lines_with_origin(
+                    &[q.spoken_pair.0, q.spoken_pair.1],
+                    rate,
+                    english_audio::SpeakOrigin::Drill,
+                );
             }
         }
     }
@@ -581,10 +588,8 @@ impl AppState {
         else {
             return;
         };
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.set_rate(self.phonetics.drill_rate);
-            let _ = hybrid.tts_mut().speak(&word);
-        }
+        let rate = self.phonetics.drill_rate;
+        self.speak_local_with_origin(&word, rate, None, english_audio::SpeakOrigin::Drill);
     }
 
     pub fn replay_minimal_pair_both(&mut self) {
@@ -597,10 +602,8 @@ impl AppState {
         else {
             return;
         };
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.set_rate(self.phonetics.drill_rate);
-            let _ = hybrid.play_word_pair_sequence(&wa, &wb);
-        }
+        let rate = self.phonetics.drill_rate;
+        self.speak_lines_with_origin(&[wa, wb], rate, english_audio::SpeakOrigin::Drill);
     }
 
     pub fn submit_minimal_pair_choice(&mut self, choice: usize) {
@@ -735,12 +738,8 @@ impl AppState {
         else {
             return;
         };
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.set_rate(self.phonetics.drill_rate);
-            if let Err(e) = hybrid.tts_mut().speak(&word) {
-                self.messages.warning(format!("语音播放失败：{e}"));
-            }
-        }
+        let rate = self.phonetics.drill_rate;
+        self.speak_local_with_origin(&word, rate, None, english_audio::SpeakOrigin::Drill);
     }
 
     pub fn submit_diagnostic_choice(&mut self, choice: usize) {
