@@ -2297,6 +2297,7 @@ mod external_audio_unit_tests {
         let f_managed = audio_dir.join("already.wav");
         std::fs::write(&f_managed, b"MANAGED").unwrap();
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut raw_refs = vec![
             RawExternalAudioRef {
                 raw_path: f_cn.to_string_lossy().into_owned(),
