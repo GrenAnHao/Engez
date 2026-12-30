@@ -55,9 +55,9 @@
 
 ## 9. 跨组集成与工作区硬约束门禁（仅集成校验）
 
-- [ ] 9.1 运行完整 Rust 工作区格式化与测试门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（全部 0 失败、0 警告）。
-- [ ] 9.2 运行 crate 边界与 unsafe 红线校验：`cargo tree -p english-core --locked` 与 `cargo tree -p english-storage --locked` 输出均不含 `rune`/`antd-rune`，`head -n 1 crates/app/src/lib.rs` 与 `head -n 1 crates/audio/src/lib.rs` 均为 `#![forbid(unsafe_code)]`，且 `git diff --stat -- Cargo.toml Cargo.lock crates/core/Cargo.toml crates/storage/Cargo.toml` 为空（确认未新增依赖或改 schema 迁移文件：`git diff --stat -- crates/storage/` 无迁移/schema 变更）。
-- [ ] 9.3 运行 Agent Notes 三线门禁与 OpenSpec 严格校验：`npx --yes tsx .agents/skills/write-notes-like-deepseek/scripts/verify-agent-note-tree.ts`、`verify-agent-note-format.ts`、`verify-archived-agent-notes.ts` 三个脚本退出码均为 0；`node /home/agent/.dsh/tooling-cache/npm-cache/_npx/abab5bd700860149/node_modules/@fission-ai/openspec/bin/openspec.js validate unify-recall-session-and-domain-state --type change --strict --no-interactive` 退出码为 0，并运行 `cargo test -p english-app --lib` 复验核心单元测试通过。
+- [x] 9.1 运行完整 Rust 工作区格式化与测试门禁：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（全部 0 失败、0 警告）。
+- [x] 9.2 运行 crate 边界与 unsafe 红线校验：`cargo tree -p english-core --locked` 与 `cargo tree -p english-storage --locked` 输出均不含 `rune`/`antd-rune`，`head -n 1 crates/app/src/lib.rs` 与 `head -n 1 crates/audio/src/lib.rs` 均为 `#![forbid(unsafe_code)]`，且 `git diff --stat -- Cargo.toml Cargo.lock crates/core/Cargo.toml crates/storage/Cargo.toml` 为空（确认未新增依赖或改 schema 迁移文件：`git diff --stat -- crates/storage/` 无迁移/schema 变更）。
+- [x] 9.3 运行 Agent Notes 三线门禁与 OpenSpec 严格校验：`npx --yes tsx .agents/skills/write-notes-like-deepseek/scripts/verify-agent-note-tree.ts`、`verify-agent-note-format.ts`、`verify-archived-agent-notes.ts` 三个脚本退出码均为 0；`node /home/agent/.dsh/tooling-cache/npm-cache/_npx/abab5bd700860149/node_modules/@fission-ai/openspec/bin/openspec.js validate unify-recall-session-and-domain-state --type change --strict --no-interactive` 退出码为 0，并运行 `cargo test -p english-app --lib` 复验核心单元测试通过。
 
 ## Workflow follow-up
 
