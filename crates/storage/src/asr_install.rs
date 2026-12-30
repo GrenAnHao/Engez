@@ -11,9 +11,10 @@
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -33,6 +34,17 @@ pub const WHISPER_LINUX_X64_TAR_GZ_SHA256: &str =
     "46811a3ecf584307480a220b9ef5ff81b7b22dc41577cbc274ce3afc61f753b1";
 pub const WHISPER_LINUX_X64_TAR_GZ_BYTES: u64 = 9_497_583;
 
+/// Immutable HuggingFace commit in `ggerganov/whisper.cpp` pinning all three English ggml tiers.
+pub const WHISPER_HF_COMMIT: &str = "5359861c739e955e79d9a303bcbc70fb988958b1";
+
+/// Immutable HuggingFace commit-pinned URL for `ggml-tiny.en.bin` (ggerganov/whisper.cpp).
+pub const WHISPER_TINY_EN_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en.bin";
+pub const WHISPER_TINY_EN_FILENAME: &str = "ggml-tiny.en.bin";
+/// Verified both by full download `sha256sum` (`b"lmgg"` magic) and HuggingFace LFS `oid`.
+pub const WHISPER_TINY_EN_SHA256: &str =
+    "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f";
+pub const WHISPER_TINY_EN_BYTES: u64 = 77_704_715;
+
 /// Immutable HuggingFace commit-pinned URL for `ggml-base.en.bin` (ggerganov/whisper.cpp).
 pub const WHISPER_MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en.bin";
 pub const WHISPER_MODEL_FILENAME: &str = "ggml-base.en.bin";
@@ -40,6 +52,118 @@ pub const WHISPER_MODEL_FILENAME: &str = "ggml-base.en.bin";
 pub const WHISPER_MODEL_SHA256: &str =
     "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002";
 pub const WHISPER_MODEL_BYTES: u64 = 147_964_211;
+
+/// Immutable HuggingFace commit-pinned URL for `ggml-small.en.bin` (ggerganov/whisper.cpp).
+pub const WHISPER_SMALL_EN_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.en.bin";
+pub const WHISPER_SMALL_EN_FILENAME: &str = "ggml-small.en.bin";
+/// Verified both by full download `sha256sum` (`b"lmgg"` magic) and HuggingFace LFS `oid`.
+pub const WHISPER_SMALL_EN_SHA256: &str =
+    "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d";
+pub const WHISPER_SMALL_EN_BYTES: u64 = 487_614_201;
+
+/// Official macOS Homebrew candidate locations for `whisper-cli` (Apple Silicon first, then Intel).
+pub const HOMEBREW_WHISPER_CANDIDATES: &[&str] = &[
+    "/opt/homebrew/bin/whisper-cli",
+    "/usr/local/bin/whisper-cli",
+];
+
+/// Bounded timeout per Homebrew `whisper-cli --help` probe.
+pub const HOMEBREW_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Selectable offline whisper.cpp English ggml model tiers (all pinned to `WHISPER_HF_COMMIT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WhisperModelTier {
+    Tiny,
+    #[default]
+    Base,
+    Small,
+}
+
+impl WhisperModelTier {
+    pub const ALL: [Self; 3] = [Self::Tiny, Self::Base, Self::Small];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tiny => "tiny",
+            Self::Base => "base",
+            Self::Small => "small",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tiny" | "tiny.en" | "ggml-tiny.en.bin" => Self::Tiny,
+            "small" | "small.en" | "ggml-small.en.bin" => Self::Small,
+            _ => Self::Base,
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Tiny => "tiny.en · 极速轻量（约 74 MB，CPU 最快）",
+            Self::Base => "base.en · 均衡默认（约 141 MB，速度与准确率均衡）",
+            Self::Small => "small.en · 高精度（约 465 MB，准确率更高但 CPU 较慢）",
+        }
+    }
+
+    pub const fn model_file_name(self) -> &'static str {
+        match self {
+            Self::Tiny => WHISPER_TINY_EN_FILENAME,
+            Self::Base => WHISPER_MODEL_FILENAME,
+            Self::Small => WHISPER_SMALL_EN_FILENAME,
+        }
+    }
+
+    pub const fn model_url(self) -> &'static str {
+        match self {
+            Self::Tiny => WHISPER_TINY_EN_URL,
+            Self::Base => WHISPER_MODEL_URL,
+            Self::Small => WHISPER_SMALL_EN_URL,
+        }
+    }
+
+    pub const fn model_sha256(self) -> &'static str {
+        match self {
+            Self::Tiny => WHISPER_TINY_EN_SHA256,
+            Self::Base => WHISPER_MODEL_SHA256,
+            Self::Small => WHISPER_SMALL_EN_SHA256,
+        }
+    }
+
+    pub const fn model_bytes(self) -> u64 {
+        match self {
+            Self::Tiny => WHISPER_TINY_EN_BYTES,
+            Self::Base => WHISPER_MODEL_BYTES,
+            Self::Small => WHISPER_SMALL_EN_BYTES,
+        }
+    }
+
+    pub fn infer_from_model_path(path: Option<&Path>) -> Self {
+        let Some(fname) = path
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+        else {
+            return Self::Base;
+        };
+        if fname == WHISPER_TINY_EN_FILENAME {
+            Self::Tiny
+        } else if fname == WHISPER_SMALL_EN_FILENAME {
+            Self::Small
+        } else {
+            Self::Base
+        }
+    }
+
+    /// Returns whether `path` matches one of the three built-in managed model filenames inside
+    /// `<asr_root>/models/`.
+    pub fn is_managed_model_path(asr_root: &Path, path: &Path) -> bool {
+        let models_dir = asr_root.join("models");
+        Self::ALL
+            .iter()
+            .any(|tier| path == models_dir.join(tier.model_file_name()))
+    }
+}
 
 /// Little-endian GGML file magic on disk (`0x67676d6c` written LE -> bytes `l`, `m`, `g`, `g`).
 pub const GGML_FILE_MAGIC: &[u8; 4] = b"lmgg";
@@ -667,9 +791,182 @@ pub fn install_verified_whisper_model(
     Ok(target_model)
 }
 
+/// Probes a bounded list of candidate `whisper-cli` binaries (e.g. Homebrew stable symlink paths
+/// `/opt/homebrew/bin/whisper-cli` and `/usr/local/bin/whisper-cli`), following symlinks when
+/// checking file type/permissions while returning the **original stable candidate path** on hit.
+///
+/// Each candidate is verified to be an executable regular file (post-symlink) whose `--help`
+/// invocation exits with code 0 within `probe_timeout`. Hanging or cancelled children are killed
+/// and reaped before returning.
+pub fn probe_whisper_cli_candidates(
+    candidates: &[PathBuf],
+    probe_timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
+) -> (Option<PathBuf>, Vec<String>) {
+    let mut diagnostics = Vec::new();
+    let timeout = if probe_timeout.is_zero() {
+        Duration::from_millis(50)
+    } else {
+        probe_timeout
+    };
+
+    for candidate in candidates {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            diagnostics.push("已取消检测".to_owned());
+            return (None, diagnostics);
+        }
+
+        let meta = match std::fs::metadata(candidate) {
+            Ok(m) => m,
+            Err(e) => {
+                diagnostics.push(format!("{}：不存在或不可访问（{e}）", candidate.display()));
+                continue;
+            }
+        };
+        if !meta.is_file() {
+            diagnostics.push(format!("{}：不是普通可执行文件", candidate.display()));
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                diagnostics.push(format!("{}：缺少可执行权限", candidate.display()));
+                continue;
+            }
+        }
+
+        let mut child = match Command::new(candidate)
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                diagnostics.push(format!("{}：无法启动进程（{e}）", candidate.display()));
+                continue;
+            }
+        };
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                diagnostics.push(format!("{}：检测已取消", candidate.display()));
+                return (None, diagnostics);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        diagnostics.push(format!(
+                            "{}：探测通过（--help 退出码 0）",
+                            candidate.display()
+                        ));
+                        return (Some(candidate.clone()), diagnostics);
+                    }
+                    diagnostics.push(format!(
+                        "{}：--help 返回非零状态（{status}）",
+                        candidate.display()
+                    ));
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        diagnostics.push(format!(
+                            "{}：--help 探测超时（>{}ms）已终止",
+                            candidate.display(),
+                            timeout.as_millis()
+                        ));
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    diagnostics.push(format!("{}：等待进程失败（{e}）", candidate.display()));
+                    break;
+                }
+            }
+        }
+    }
+
+    (None, diagnostics)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whisper_model_tiers_constants_are_pinned_and_consistent() {
+        let limits = AsrBundleLimits::default();
+        let expected_suffix_prefix = format!("/resolve/{WHISPER_HF_COMMIT}/");
+        let mut seen_names = std::collections::HashSet::new();
+        let mut seen_shas = std::collections::HashSet::new();
+
+        for tier in WhisperModelTier::ALL {
+            let fname = tier.model_file_name();
+            let url = tier.model_url();
+            let sha = tier.model_sha256();
+            let bytes = tier.model_bytes();
+
+            assert!(
+                url.ends_with(&format!("{expected_suffix_prefix}{fname}")),
+                "tier {:?} URL must pin immutable HF commit: {url}",
+                tier
+            );
+            assert_eq!(sha.len(), 64, "tier {:?} sha256 length must be 64", tier);
+            assert!(
+                sha.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "tier {:?} sha256 must be lowercase hex",
+                tier
+            );
+            assert!(
+                sha.bytes().any(|b| b != b'0'),
+                "tier {:?} sha256 must not be placeholder zeros",
+                tier
+            );
+            assert!(bytes > 8 && bytes <= limits.max_model_bytes);
+            assert!(seen_names.insert(fname));
+            assert!(seen_shas.insert(sha));
+        }
+
+        // Base tier must match legacy WHISPER_MODEL_* constants verbatim.
+        assert_eq!(WhisperModelTier::default(), WhisperModelTier::Base);
+        assert_eq!(WhisperModelTier::Base.model_url(), WHISPER_MODEL_URL);
+        assert_eq!(
+            WhisperModelTier::Base.model_file_name(),
+            WHISPER_MODEL_FILENAME
+        );
+        assert_eq!(WhisperModelTier::Base.model_sha256(), WHISPER_MODEL_SHA256);
+        assert_eq!(WhisperModelTier::Base.model_bytes(), WHISPER_MODEL_BYTES);
+        assert_eq!(WhisperModelTier::Tiny.model_bytes(), 77_704_715);
+        assert_eq!(WhisperModelTier::Small.model_bytes(), 487_614_201);
+
+        assert_eq!(
+            WhisperModelTier::infer_from_model_path(Some(Path::new("/a/ggml-tiny.en.bin"))),
+            WhisperModelTier::Tiny
+        );
+        assert_eq!(
+            WhisperModelTier::infer_from_model_path(Some(Path::new("/a/ggml-small.en.bin"))),
+            WhisperModelTier::Small
+        );
+        assert_eq!(
+            WhisperModelTier::infer_from_model_path(Some(Path::new("/a/custom.bin"))),
+            WhisperModelTier::Base
+        );
+        assert_eq!(
+            WhisperModelTier::infer_from_model_path(None),
+            WhisperModelTier::Base
+        );
+    }
 
     #[test]
     fn safe_archive_name_rejects_traversal_and_absolute_paths() {

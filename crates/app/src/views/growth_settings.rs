@@ -10,6 +10,7 @@ use english_core::{
 };
 use rune::{El, col, el, row, text};
 
+use crate::asr_manager::SMALL_TIER_RECOMMENDED_TIMEOUT_SECS;
 use crate::events::AsyncStatus;
 use crate::state::{AppState, GrowthTab, now_utc_ms};
 use crate::state_phonetics::PhoneticsSubTab;
@@ -1011,13 +1012,15 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             &s.settings_draft.api_key_edit,
                             s.settings_draft.api_key_visible,
                         )
-                        .placeholder(if s.settings_draft.api_key_from_env
-                            && s.settings_draft.api_key_edit.text.trim().is_empty()
-                        {
-                            "由环境变量提供（保存不会写入文件）"
-                        } else {
-                            "sk-...（留空仅用离线；Ollama 填 ollama）"
-                        })
+                        .placeholder(
+                            if s.settings_draft.api_key_from_env
+                                && s.settings_draft.api_key_edit.text.trim().is_empty()
+                            {
+                                "由环境变量提供（保存不会写入文件）"
+                            } else {
+                                "sk-...（留空仅用离线；Ollama 填 ollama）"
+                            },
+                        )
                         .width(420.0)
                         .on_edit(|st: &mut AppState| {
                             st.settings_draft.api_key_dirty = true;
@@ -1070,75 +1073,14 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                         )
                         .placeholder("例如：ggml-base.en.bin（配合本地 whisper.cpp 使用）")
                         .width(420.0)
+                        .disabled(s.asr_installing || s.homebrew_whisper_detecting)
                         .on_edit(|st: &mut AppState| {
                             st.settings_draft.whisper_paths_dirty = true;
                             &mut st.settings_draft.whisper_cpp_model_edit
                         })
                         .build(ui),
                     ))
-                    .child(
-                        col()
-                            .w_full()
-                            .gap(8.0)
-                            .child(
-                                row()
-                                    .gap(8.0)
-                                    .center_y()
-                                    .child(
-                                        Button::new(if s.asr_installing {
-                                            "正在安装离线转写..."
-                                        } else if s.ai_config.whisper_cpp_bin.is_some() {
-                                            "重新下载/修复离线转写组件"
-                                        } else {
-                                            "一键下载离线转写组件"
-                                        })
-                                        .key("set-download-offline-asr")
-                                        .primary()
-                                        .disabled(s.asr_installing)
-                                        .on_press(|st: &mut AppState| {
-                                            st.download_and_install_offline_asr();
-                                        })
-                                        .build(ui),
-                                    )
-                                    .child(
-                                        Button::new("取消下载")
-                                            .key("set-cancel-offline-asr")
-                                            .disabled(!s.asr_installing)
-                                            .on_press(|st: &mut AppState| {
-                                                st.cancel_offline_asr_install();
-                                            })
-                                            .build(ui),
-                                    ),
-                            )
-                            .children(s.asr_installing.then(|| {
-                                Progress::new(s.asr_install_pct).show_info(true).build(ui)
-                            }))
-                            .children(s.asr_install_stage.as_deref().map(|stage| {
-                                text(stage)
-                                    .font(theme.font_sm())
-                                    .color(theme.color_text_secondary)
-                                    .wrap()
-                            }))
-                            .children(s.asr_install_notice.as_ref().map(|(ok, msg)| {
-                                Alert::new(msg)
-                                    .key("set-asr-install-notice")
-                                    .alert_type(if *ok {
-                                        AlertType::Success
-                                    } else {
-                                        AlertType::Warning
-                                    })
-                                    .show_icon(true)
-                                    .build(ui)
-                            }))
-                            .child(
-                                text(
-                                    "自动下载经 SHA-256 校验的官方 whisper.cpp（v1.9.2）与 ggml-base.en.bin（约 148 MB）到 assets/asr/ 并立即生效，离线转写无需 API Key。机器路径只写入 config.toml，绝不入库或进入备份；模型安装阶段失败不会破坏旧模型或修改配置路径。",
-                                )
-                                .font(theme.font_sm())
-                                .color(theme.color_text_secondary)
-                                .wrap(),
-                            ),
-                    )
+                    .child(render_offline_whisper_controls(s, ui, src))
                     .child(config_field(
                         ui,
                         "超时秒数",
@@ -1169,6 +1111,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .child(
                                 Button::new("仅保存配置")
                                     .key("set-ai-save-only")
+                                    .disabled(s.asr_installing || s.homebrew_whisper_detecting)
                                     .on_press(|st: &mut AppState| st.save_and_test_ai_config(false))
                                     .build(ui),
                             )
@@ -1176,7 +1119,11 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                 Button::new("保存并测试连接")
                                     .key("set-ai-save-test")
                                     .primary()
-                                    .disabled(s.settings_draft.test_status.is_loading())
+                                    .disabled(
+                                        s.settings_draft.test_status.is_loading()
+                                            || s.asr_installing
+                                            || s.homebrew_whisper_detecting,
+                                    )
                                     .on_press(|st: &mut AppState| st.save_and_test_ai_config(true))
                                     .build(ui),
                             ),
@@ -1456,4 +1403,204 @@ fn config_field(ui: &UiCtx, label: &str, source: ConfigValueSource, control: El)
             ),
         )
         .child(control)
+}
+
+#[cfg(target_os = "macos")]
+fn render_macos_homebrew_whisper_button(s: &AppState, ui: &UiCtx) -> Option<El> {
+    Some(
+        Button::new(if s.homebrew_whisper_detecting {
+            "正在检测 Homebrew whisper-cli..."
+        } else {
+            "自动检测 Homebrew whisper-cli"
+        })
+        .key("set-detect-homebrew-whisper")
+        .disabled(s.homebrew_whisper_detecting || s.asr_installing)
+        .on_press(|st: &mut AppState| {
+            st.detect_homebrew_whisper_cli();
+        })
+        .build(ui),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn render_macos_homebrew_whisper_button(_s: &AppState, _ui: &UiCtx) -> Option<El> {
+    None
+}
+
+fn render_offline_whisper_controls(
+    s: &AppState,
+    ui: &UiCtx,
+    src: &english_ai::AiConfigSources,
+) -> El {
+    let theme = ui.theme();
+    let busy = s.asr_installing || s.homebrew_whisper_detecting;
+    let asr_root = s.paths.assets_dir.join("asr");
+    let custom_model_path = s
+        .ai_config
+        .whisper_cpp_model
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .filter(|p| !english_storage::WhisperModelTier::is_managed_model_path(&asr_root, p));
+
+    let tier_options: Vec<SelectOption> = english_storage::WhisperModelTier::ALL
+        .iter()
+        .map(|tier| SelectOption::new(tier.as_str(), tier.label_zh()))
+        .collect();
+
+    let download_label = if s.asr_installing {
+        "正在下载并应用离线模型..."
+    } else if english_storage::official_bin_bundle_for_current_platform().is_some() {
+        if s.ai_config.whisper_cpp_bin.is_some() {
+            "下载并应用所选模型档位（含校验程序包）"
+        } else {
+            "一键下载离线转写组件（应用所选档位）"
+        }
+    } else {
+        "下载并应用所选离线模型档位"
+    };
+
+    let small_timeout_hint: Option<El> = if s.selected_whisper_model_tier
+        == english_storage::WhisperModelTier::Small
+        && s.ai_config.whisper_timeout_secs < SMALL_TIER_RECOMMENDED_TIMEOUT_SECS
+    {
+        let cur = s.ai_config.whisper_timeout_secs;
+        let el_hint = match src.whisper_timeout_secs {
+            ConfigValueSource::Default => col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    Alert::new(format!(
+                        "small.en 模型在纯 CPU 上推理较慢，当前使用默认本地转写超时 {cur} 秒，建议提高至 {SMALL_TIER_RECOMMENDED_TIMEOUT_SECS} 秒（系统绝不会静默改写超时，点击下方按钮才会写入 config.toml）。"
+                    ))
+                    .key("set-whisper-small-timeout-hint")
+                    .alert_type(AlertType::Info)
+                    .show_icon(true)
+                    .build(ui),
+                )
+                .child(
+                    row().child(
+                        Button::new("采用建议超时 300 秒")
+                            .key("set-apply-whisper-timeout-300")
+                            .disabled(busy)
+                            .on_press(|st: &mut AppState| {
+                                st.apply_whisper_timeout_suggestion_300();
+                            })
+                            .build(ui),
+                    ),
+                ),
+            ConfigValueSource::File => Alert::new(format!(
+                "small.en 模型在纯 CPU 上推理较慢；检测到 config.toml 已自定义本地转写超时 {cur} 秒，系统已保留你的设置，建议按需手动调高至 ≥{SMALL_TIER_RECOMMENDED_TIMEOUT_SECS} 秒。"
+            ))
+            .key("set-whisper-small-timeout-hint")
+            .alert_type(AlertType::Warning)
+            .show_icon(true)
+            .build(ui),
+            ConfigValueSource::Env => Alert::new(format!(
+                "small.en 模型在纯 CPU 上推理较慢；当前本地转写超时 {cur} 秒由环境变量 ENGLISH_STUDIO_WHISPER_TIMEOUT_SECS 覆盖，系统不会写入 config.toml，建议将环境变量调高至 ≥{SMALL_TIER_RECOMMENDED_TIMEOUT_SECS} 秒。"
+            ))
+            .key("set-whisper-small-timeout-hint")
+            .alert_type(AlertType::Warning)
+            .show_icon(true)
+            .build(ui),
+        };
+        Some(el_hint)
+    } else {
+        None
+    };
+
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .gap(12.0)
+                .center_y()
+                .child(el().w(200.0).child(Text::new("离线模型档位（仅本地）").build(ui)))
+                .child(
+                    Select::new("set-offline-whisper-tier", tier_options)
+                        .value(Some(s.selected_whisper_model_tier.as_str()))
+                        .width(420.0)
+                        .disabled(busy)
+                        .on_choose::<AppState>(|st, val, _| {
+                            st.select_whisper_model_tier(
+                                english_storage::WhisperModelTier::from_str_lossy(val),
+                            );
+                        })
+                        .build(ui),
+                ),
+        )
+        .children(custom_model_path.map(|p| {
+            text(format!(
+                "当前使用自定义模型路径：{}（仅切换上方档位下拉框不会覆盖；点击下载并应用成功后才会切换为托管模型路径）",
+                p.display()
+            ))
+            .font(theme.font_sm())
+            .color(theme.seed.color_warning)
+            .wrap()
+        }))
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Button::new(download_label)
+                        .key("set-download-offline-asr")
+                        .primary()
+                        .disabled(busy)
+                        .on_press(|st: &mut AppState| {
+                            st.download_and_install_offline_asr();
+                        })
+                        .build(ui),
+                )
+                .child(
+                    Button::new("取消下载")
+                        .key("set-cancel-offline-asr")
+                        .disabled(!s.asr_installing && !s.homebrew_whisper_detecting)
+                        .on_press(|st: &mut AppState| {
+                            st.cancel_offline_asr_install();
+                        })
+                        .build(ui),
+                )
+                .children(render_macos_homebrew_whisper_button(s, ui)),
+        )
+        .children(s.asr_installing.then(|| {
+            Progress::new(s.asr_install_pct).show_info(true).build(ui)
+        }))
+        .children(s.asr_install_stage.as_deref().map(|stage| {
+            text(stage)
+                .font(theme.font_sm())
+                .color(theme.color_text_secondary)
+                .wrap()
+        }))
+        .children(s.asr_install_notice.as_ref().map(|(ok, msg)| {
+            Alert::new(msg)
+                .key("set-asr-install-notice")
+                .alert_type(if *ok {
+                    AlertType::Success
+                } else {
+                    AlertType::Warning
+                })
+                .show_icon(true)
+                .build(ui)
+        }))
+        .children(s.homebrew_whisper_notice.as_ref().map(|(ok, msg)| {
+            Alert::new(msg)
+                .key("set-homebrew-whisper-notice")
+                .alert_type(if *ok {
+                    AlertType::Success
+                } else {
+                    AlertType::Warning
+                })
+                .show_icon(true)
+                .build(ui)
+        }))
+        .children(small_timeout_hint)
+        .child(
+            text(
+                "支持 tiny.en（约 74 MB）、base.en（约 141 MB，默认）、small.en（约 465 MB）三档经 SHA-256 与 GGML 头校验的官方模型；仅点击「下载并应用」且校验全部通过后才会把本地模型路径切到 assets/asr/models/ 下的对应文件（保留其他已下载档位，不覆盖自定义路径直到显式应用）。机器路径仅写入 config.toml，绝不入库或进入备份。",
+            )
+            .font(theme.font_sm())
+            .color(theme.color_text_secondary)
+            .wrap(),
+        )
 }

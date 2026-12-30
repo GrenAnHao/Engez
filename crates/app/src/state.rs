@@ -312,6 +312,10 @@ pub struct AppState {
     pub asr_install_stage: Option<String>,
     pub asr_install_notice: Option<(bool, String)>,
     pub asr_cancel_flag: Option<Arc<AtomicBool>>,
+    pub selected_whisper_model_tier: english_storage::WhisperModelTier,
+    pub homebrew_whisper_detecting: bool,
+    pub homebrew_whisper_notice: Option<(bool, String)>,
+    pub homebrew_whisper_cancel_flag: Option<Arc<AtomicBool>>,
     pub lexicon_count: usize,
     pub asr_speaking: TranscribeSlot,
     pub asr_guided: TranscribeSlot,
@@ -605,6 +609,9 @@ impl AppState {
             // Non-blocking startup warm-up of OS voice catalog & availability cache.
             local_tts.client().refresh_voices(false);
         }
+        let initial_whisper_tier = english_storage::WhisperModelTier::infer_from_model_path(
+            ai_config.whisper_cpp_model.as_deref(),
+        );
         Self {
             storage: Arc::new(Mutex::new(storage)),
             logger: logger_handle,
@@ -695,6 +702,10 @@ impl AppState {
             asr_install_stage: None,
             asr_install_notice: None,
             asr_cancel_flag: None,
+            selected_whisper_model_tier: initial_whisper_tier,
+            homebrew_whisper_detecting: false,
+            homebrew_whisper_notice: None,
+            homebrew_whisper_cancel_flag: None,
             lexicon_count: 0,
             asr_speaking: TranscribeSlot::default(),
             asr_guided: TranscribeSlot::default(),
@@ -2163,6 +2174,8 @@ impl AppState {
                 self.tts_state.notice = None;
                 let seq = self.local_tts.client().allocate_seq();
                 self.local_tts_notice_watermark_seq = self.local_tts_notice_watermark_seq.max(seq);
+                self.settings_draft.whisper_timeout_secs_edit =
+                    TextEdit::new(config.whisper_timeout_secs.to_string());
                 self.settings_draft
                     .mark_ai_config_saved_sync(&config, &sources);
                 self.ai_config_sources = sources;
@@ -2494,19 +2507,23 @@ impl AppState {
                 self.asr_cancel_flag = None;
                 self.asr_install_notice = Some((ok, message.clone()));
                 if ok {
-                    if let (Some(bin), Some(model)) = (bin_path, model_path) {
-                        let mut cfg_for_reload = self.ai_config.clone();
-                        cfg_for_reload.whisper_cpp_bin = Some(bin.clone());
-                        cfg_for_reload.whisper_cpp_model = Some(model.clone());
+                    if let Some(model) = model_path {
                         let (cfg, sources) =
                             AiConfig::load_with_sources(Some(&self.paths.config_path));
                         if let Ok(client) = AiClient::from_config(cfg.clone()) {
                             self.ai = Arc::new(client);
                         }
-                        self.settings_draft.whisper_cpp_bin_edit =
-                            TextEdit::new(bin.to_string_lossy().into_owned());
+                        if let Some(bin) = bin_path {
+                            self.settings_draft.whisper_cpp_bin_edit =
+                                TextEdit::new(bin.to_string_lossy().into_owned());
+                        }
                         self.settings_draft.whisper_cpp_model_edit =
                             TextEdit::new(model.to_string_lossy().into_owned());
+                        self.settings_draft.whisper_paths_dirty = false;
+                        self.settings_draft.whisper_paths_baseline =
+                            self.settings_draft.current_whisper_paths();
+                        self.selected_whisper_model_tier =
+                            english_storage::WhisperModelTier::infer_from_model_path(Some(&model));
                         self.ai_config = cfg;
                         self.ai_config_sources = sources;
                     }
@@ -2521,6 +2538,40 @@ impl AppState {
                     self.logger
                         .warn(&format!("Offline ASR install failed: {message}"));
                     self.messages.error(message.clone());
+                }
+            }
+            AppEvent::HomebrewWhisperDetectFinished {
+                bin_path,
+                model_path,
+                message,
+            } => {
+                self.homebrew_whisper_detecting = false;
+                self.homebrew_whisper_cancel_flag = None;
+                let ok = bin_path.is_some();
+                self.homebrew_whisper_notice = Some((ok, message.clone()));
+                if let Some(bin) = bin_path {
+                    let (cfg, sources) = AiConfig::load_with_sources(Some(&self.paths.config_path));
+                    if let Ok(client) = AiClient::from_config(cfg.clone()) {
+                        self.ai = Arc::new(client);
+                    }
+                    self.settings_draft.whisper_cpp_bin_edit =
+                        TextEdit::new(bin.to_string_lossy().into_owned());
+                    if let Some(model) = model_path {
+                        self.settings_draft.whisper_cpp_model_edit =
+                            TextEdit::new(model.to_string_lossy().into_owned());
+                    }
+                    self.settings_draft.whisper_paths_dirty = false;
+                    self.settings_draft.whisper_paths_baseline =
+                        self.settings_draft.current_whisper_paths();
+                    self.ai_config = cfg;
+                    self.ai_config_sources = sources;
+                    self.logger
+                        .info(&format!("Homebrew whisper-cli detected: {message}"));
+                    self.messages.success(message);
+                } else {
+                    self.logger
+                        .warn(&format!("Homebrew whisper-cli detection missed: {message}"));
+                    self.messages.warning(message);
                 }
             }
             AppEvent::StartupRecoveryFinished {

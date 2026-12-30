@@ -27,12 +27,17 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use asr_install::{
-    AsrBundleFormat, AsrBundleLimits, GGML_FILE_MAGIC, PreparedWhisperBundle,
+    AsrBundleFormat, AsrBundleLimits, GGML_FILE_MAGIC, HOMEBREW_PROBE_TIMEOUT,
+    HOMEBREW_WHISPER_CANDIDATES, PreparedWhisperBundle, WHISPER_HF_COMMIT,
     WHISPER_LINUX_X64_TAR_GZ_BYTES, WHISPER_LINUX_X64_TAR_GZ_SHA256, WHISPER_LINUX_X64_TAR_GZ_URL,
     WHISPER_MODEL_BYTES, WHISPER_MODEL_FILENAME, WHISPER_MODEL_SHA256, WHISPER_MODEL_URL,
-    WHISPER_OFFICIAL_RELEASE, WHISPER_WIN_X64_ZIP_BYTES, WHISPER_WIN_X64_ZIP_SHA256,
-    WHISPER_WIN_X64_ZIP_URL, commit_prepared_whisper_bin, install_verified_whisper_model,
+    WHISPER_OFFICIAL_RELEASE, WHISPER_SMALL_EN_BYTES, WHISPER_SMALL_EN_FILENAME,
+    WHISPER_SMALL_EN_SHA256, WHISPER_SMALL_EN_URL, WHISPER_TINY_EN_BYTES, WHISPER_TINY_EN_FILENAME,
+    WHISPER_TINY_EN_SHA256, WHISPER_TINY_EN_URL, WHISPER_WIN_X64_ZIP_BYTES,
+    WHISPER_WIN_X64_ZIP_SHA256, WHISPER_WIN_X64_ZIP_URL, WhisperModelTier,
+    commit_prepared_whisper_bin, install_verified_whisper_model,
     official_bin_bundle_for_current_platform, prepare_whisper_bundle_from_archive,
+    probe_whisper_cli_candidates,
 };
 pub use backup::{
     PreparedZipImport, ZipBackupLimits, ZipExportReport, ZipImportReport, ZipTransferProgress,

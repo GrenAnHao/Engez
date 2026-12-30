@@ -440,6 +440,11 @@ pub enum AppEvent {
         bin_path: Option<PathBuf>,
         model_path: Option<PathBuf>,
     },
+    HomebrewWhisperDetectFinished {
+        bin_path: Option<PathBuf>,
+        model_path: Option<PathBuf>,
+        message: String,
+    },
     StartupRecoveryFinished {
         seq: u64,
         target_paths: AppPaths,

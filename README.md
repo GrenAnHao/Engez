@@ -59,7 +59,7 @@
 - **LingQ 式四态词汇追踪与语境固定搭配识别**：分级阅读与引导课文本按 `陌生 / 学习中 / 已掌握 / 已忽略` 自动着色，点击任意单词即可离线查词、发音并一键加入 FSRS 复习队列；引导课 Step 3 与分级精读均支持**一键将本课核心词组全部加入复习**（自动去重并汇总新增/已有数量）。同时自动识别句子中的本课词组与 100+ 高频动词短语/固定搭配（如 `pay by card`、`turn left`、`in terms of`），支持短语整组朗读与入库复习，实时估算词汇量。
 - **混合有声引擎（离线优先 + 可选缓存）**：基于 `rune::Speech` 封装本地英语 TTS（支持 `0.5×–1.5×` 调速、音色选择与整段朗读队列）；可选 OpenAI 兼容 `/v1/audio/speech` 在线神经语音（独立选择在线音色与模型，支持 `tts-1` / `tts-1-hd` / `gpt-4o-mini-tts` 等）。在线合成固定以 `1.0×` 生成单份缓存、播放时由本地播放器应用一次目标语速（改语速无需重复请求合成），本地系统音色与在线音色独立保存互不串扰；TTS 语速（`tts_rate`）与听力材料语速（`listening_material_rate`）独立设置、各自持久化互不干扰；断网或未配置时自动无感回退本地语音。TTS 缓存清理由后台任务执行，不阻塞界面。
 - **本地学习日与个性化复习参数**：默认按**本地时区凌晨 `04:00` 切日**（熬夜到凌晨 4 点前的学习计入前一天），可在设置改为 `00:00`（午夜）至 `23:00` 任意整点切日；12 周热力图、连续学习天数、今日/本周复习与口语统计、每日目标进度、错题近 7 日洞察与错题 3 天跨日连对全部统一使用本地学习日。FSRS **期望记忆保持率 `desired_retention`** 可在 `75%–95%`（默认 `90%`）间调节并真实作用于每次复习评分。
-- **一键托管离线 `whisper.cpp` 语音识别（免 API Key）**：「成长与设置 → AI 对话与语音接口」支持一键下载并自动安装离线转写组件——使用钉死的官方正式版 `ggml-org/whisper.cpp` `v1.9.2` 预编译包（Windows x64 `whisper-bin-x64.zip` 约 8.2 MB / Linux x64 `whisper-bin-ubuntu-x64.tar.gz` 约 9.5 MB）与 HuggingFace 固定 commit 的 `ggml-base.en.bin` 模型（精确 `147,964,211` 字节，约 141.1 MiB），经 **SHA-256、精确字节与 GGML 魔数** 三重校验后整目录/原子替换到 `<data_dir>/assets/asr/`（安装后磁盘总占用约 **158 MiB**）。提供进度条、阶段提示与中途取消；哈希不符、压缩包损坏或下载到 HTML 错误页时保留原有可用文件与配置并自动清理临时文件。安装完成即自动写入本地 `config.toml` 并重载客户端（路径绝不写入数据库或备份），Unix 子进程自动加载同级 `.so` 共享库，离线口语转写开箱即用（macOS 等上游无官方预编译 CLI 包的平台给出清晰的本地安装提示）。
+- **一键托管离线 `whisper.cpp` 语音识别（免 API Key，三档模型可选）**：「成长与设置 → AI 对话与语音接口」支持按需选择 `tiny.en`（约 74.1 MiB / `77,704,715` 字节，最快）、`base.en`（约 141.1 MiB / `147,964,211` 字节，默认均衡）、`small.en`（约 465.0 MiB / `487,614,201` 字节，更高精度）三档钉死于 HuggingFace 不可变提交的官方 `ggml` 模型，并搭配官方正式版 `ggml-org/whisper.cpp` `v1.9.2` 预编译包（Windows x64 `whisper-bin-x64.zip` 约 8.2 MB / Linux x64 `whisper-bin-ubuntu-x64.tar.gz` 约 9.5 MB；macOS 提供「自动检测 Homebrew `whisper-cli`」入口按序探测 `/opt/homebrew/bin/whisper-cli` 与 `/usr/local/bin/whisper-cli`，并支持仅模型下载）。所有程序包与模型均经 **SHA-256、精确字节与 `b"lmgg"` 魔数** 三重校验后原子替换到 `<data_dir>/assets/asr/`（不同档位模型互不删除）；下拉切档不覆盖自定义模型路径，仅显式点击「下载并应用」成功后才经加锁原子写更新 `config.toml`（路径绝不入库或入备份）；选择 `small.en` 时不静默改写本地转写超时，仅在默认超时 `< 300s` 时提供显式确认应用建议按钮。提供进度条、阶段提示与中途取消，Unix 子进程自动加载同级 `.so` 共享库。
 - **可选 AI 教练（BYOK，凭据不入库）**：内置 DeepSeek（默认）、DeepSeek R1、OpenAI、硅基流动、OpenRouter、Ollama 本地等预设，支持按已知词与错题生成 `i+1` 定制微课、多轮情景角色扮演（表达与语法改写，不做音素级发音评分）、AI 语境查词与长难句拆解；「专项练 → 我的素材」同样支持个人文章**无 AI 离线划词查词与搭配识别**，以及 MP3/WAV + SRT/VTT 听力材料的**红色波浪线听写标错与手动标为通过**。阅读/听力材料、词句条目与单张卡片、跟读历史均支持二次确认后的非阻塞删除：仅自动回收应用个人音频目录内无其他引用且以 UUID 命名的文件，绝不删除外部原始音频、共享引用音频或参考音频。
 
 ## 项目结构
@@ -120,9 +120,9 @@ cargo run -p english-app -- --data-dir ./my-engez-app --user-dir ./my-engez-user
 │   │   └── ecdict.sqlite         # 可选下载的完整 ECDICT 静态词典（~340 万词）
 │   ├── phonetics/
 │   │   └── audio/                # 首次进入音标页惰性解压的 48 真人音素 MP3（可重建）
-│   └── asr/                      # 一键托管的离线语音转写组件（bin/ 下 whisper-cli 与依赖库 + models/ggml-base.en.bin）
+│   └── asr/                      # 一键托管的离线语音转写组件（bin/ 下 whisper-cli 与依赖库 + models/ggml-*.en.bin）
 │       ├── bin/                  # whisper-cli(.exe) 与同级 .dll / .so*（Unix 自动加入子进程 LD_LIBRARY_PATH）
-│       └── models/               # 校验后的 ggml-base.en.bin 语音模型（不入用户数据库或备份）
+│       └── models/               # 校验后的 ggml-{tiny,base,small}.en.bin 语音模型（不入用户数据库或备份）
 └── config.toml                   # 本地 AI API Key（[ai]）与麦克风设备绑定（[audio].input_device_id），与个人数据与备份隔离
 ```
 
