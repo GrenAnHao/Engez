@@ -4,8 +4,9 @@ use std::str::FromStr;
 
 use english_core::{
     Card, CardType, CefrLevel, CurriculumUnit, DialogueMode, DialogueRole, DialogueSession,
-    DialogueTurn, Item, ItemKind, LearnerGoal, LearnerProfile, LexiconEntry, TtsMode, UnitOrigin,
-    UnitPayload, UnitProgress, UnitStage, UserWordState, WordFamiliarity, Wordbook,
+    DialogueTurn, ExamWordbookScope, ExamWordbookScopes, Item, ItemKind, LearnerGoal,
+    LearnerProfile, LexiconEntry, TtsMode, UnitOrigin, UnitPayload, UnitProgress, UnitStage,
+    UserWordState, WordFamiliarity, Wordbook, effective_exam_wordbook_scope, is_exam_wordbook_slug,
     lemmatize_candidates,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
@@ -33,8 +34,18 @@ pub struct SeedReport {
     pub lexicon_inserted: usize,
     pub wordbooks_inserted: usize,
     pub wordbook_words_inserted: usize,
+    pub wordbook_words_pruned: usize,
     pub units_inserted: usize,
     pub scenarios_available: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExamWordbookScopeReconcileItem {
+    pub slug: String,
+    pub scope: ExamWordbookScope,
+    pub total: usize,
+    pub inserted: usize,
+    pub pruned: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -130,9 +141,21 @@ impl ImportBackupReport {
 }
 
 impl Storage {
-    /// Idempotently seeds bundled offline lexicon, wordbooks, curriculum units, and validates
-    /// bundled roleplay scenarios. Never overwrites existing user progress or profile rows.
+    /// Idempotently seeds bundled offline lexicon, wordbooks (using default Core 2,000 scope for
+    /// exam wordbooks), curriculum units, and validates bundled roleplay scenarios. Never
+    /// overwrites existing user progress or profile rows.
     pub fn seed_builtin_assets(&self, now_ms: i64) -> Result<SeedReport> {
+        self.seed_builtin_assets_with_exam_scopes(now_ms, &ExamWordbookScopes::new())
+    }
+
+    /// Idempotently seeds bundled assets while reconciling the three exam wordbooks
+    /// (`cet4-core`, `cet6-core`, `ky-core`) to the configured `exam_scopes` within the same
+    /// transaction. Never overwrites or deletes `user_word_states`, `items`, `cards`, or `reviews`.
+    pub fn seed_builtin_assets_with_exam_scopes(
+        &self,
+        now_ms: i64,
+        exam_scopes: &ExamWordbookScopes,
+    ) -> Result<SeedReport> {
         let lexicon = seeds::load_builtin_lexicon()?;
         let wordbooks = seeds::load_builtin_wordbooks()?;
         let units = seeds::load_builtin_units()?;
@@ -168,6 +191,11 @@ impl Storage {
         }
 
         {
+            tx.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS exam_scope_target_lemmas (
+                     lemma TEXT PRIMARY KEY
+                 ) WITHOUT ROWID;",
+            )?;
             let mut wb_stmt = tx.prepare(
                 "INSERT OR IGNORE INTO wordbooks
                  (id, slug, title, description, cefr_range, goal_tag, word_count)
@@ -177,12 +205,26 @@ impl Storage {
                 "INSERT OR IGNORE INTO wordbook_words (wordbook_id, lemma, ord)
                  VALUES (?1, ?2, ?3)",
             )?;
+            let mut tmp_insert_stmt = tx.prepare(
+                "INSERT OR IGNORE INTO temp.exam_scope_target_lemmas (lemma) VALUES (?1)",
+            )?;
+            let mut prune_stmt = tx.prepare(
+                "DELETE FROM wordbook_words
+                 WHERE wordbook_id = ?1
+                   AND lemma NOT IN (SELECT lemma FROM temp.exam_scope_target_lemmas)",
+            )?;
             let mut count_update_stmt = tx.prepare(
                 "UPDATE wordbooks SET word_count = ?2 WHERE id = ?1 AND word_count != ?2",
             )?;
             for wb in &wordbooks {
                 let wb_id = &wb.slug;
-                let expanded_lemmas = seeds::expanded_wordbook_lemmas(wb);
+                let is_exam = is_exam_wordbook_slug(&wb.slug);
+                let scope = if is_exam {
+                    effective_exam_wordbook_scope(exam_scopes, &wb.slug)
+                } else {
+                    ExamWordbookScope::Core
+                };
+                let expanded_lemmas = seeds::expanded_wordbook_lemmas_for_scope(wb, scope);
                 let inserted = wb_stmt.execute(params![
                     wb_id,
                     wb.slug,
@@ -194,13 +236,21 @@ impl Storage {
                 ])?;
                 report.wordbooks_inserted += inserted;
 
+                if is_exam {
+                    tx.execute("DELETE FROM temp.exam_scope_target_lemmas", [])?;
+                }
                 for (idx, lemma) in expanded_lemmas.iter().enumerate() {
-                    let link_inserted = link_stmt.execute(params![
-                        wb_id,
-                        lemma.to_ascii_lowercase(),
-                        idx as i32
-                    ])?;
+                    let lower = lemma.to_ascii_lowercase();
+                    let link_inserted = link_stmt.execute(params![wb_id, &lower, idx as i32])?;
                     report.wordbook_words_inserted += link_inserted;
+                    if is_exam {
+                        tmp_insert_stmt.execute(params![&lower])?;
+                    }
+                }
+                if is_exam {
+                    let pruned = prune_stmt.execute(params![wb_id])?;
+                    report.wordbook_words_pruned += pruned;
+                    tx.execute("DELETE FROM temp.exam_scope_target_lemmas", [])?;
                 }
                 let actual_count: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM wordbook_words WHERE wordbook_id = ?1",
@@ -253,6 +303,94 @@ impl Storage {
 
         tx.commit()?;
         Ok(report)
+    }
+
+    /// Reconciles ONLY the three exam wordbooks (`cet4-core`, `cet6-core`, `ky-core`) in a single
+    /// transaction according to `exam_scopes`. Inserts missing entries via `INSERT OR IGNORE`,
+    /// prunes out-of-scope links for exam wordbooks via a `WITHOUT ROWID` temporary target table,
+    /// and updates `wordbooks.word_count` to actual `COUNT(*)`. Non-exam wordbooks and user
+    /// learning data (`user_word_states`, `items`, `cards`, `reviews`) are never touched.
+    pub fn apply_exam_wordbook_scopes(
+        &self,
+        exam_scopes: &ExamWordbookScopes,
+    ) -> Result<Vec<ExamWordbookScopeReconcileItem>> {
+        let wordbooks = seeds::load_builtin_wordbooks()?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS exam_scope_target_lemmas (
+                 lemma TEXT PRIMARY KEY
+             ) WITHOUT ROWID;",
+        )?;
+
+        let mut results = Vec::new();
+        {
+            let mut wb_stmt = tx.prepare(
+                "INSERT OR IGNORE INTO wordbooks
+                 (id, slug, title, description, cefr_range, goal_tag, word_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            let mut link_stmt = tx.prepare(
+                "INSERT OR IGNORE INTO wordbook_words (wordbook_id, lemma, ord)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            let mut tmp_insert_stmt = tx.prepare(
+                "INSERT OR IGNORE INTO temp.exam_scope_target_lemmas (lemma) VALUES (?1)",
+            )?;
+            let mut prune_stmt = tx.prepare(
+                "DELETE FROM wordbook_words
+                 WHERE wordbook_id = ?1
+                   AND lemma NOT IN (SELECT lemma FROM temp.exam_scope_target_lemmas)",
+            )?;
+            let mut count_update_stmt = tx.prepare(
+                "UPDATE wordbooks SET word_count = ?2 WHERE id = ?1 AND word_count != ?2",
+            )?;
+
+            for wb in &wordbooks {
+                if !is_exam_wordbook_slug(&wb.slug) {
+                    continue;
+                }
+                let wb_id = &wb.slug;
+                let scope = effective_exam_wordbook_scope(exam_scopes, &wb.slug);
+                let expanded_lemmas = seeds::expanded_wordbook_lemmas_for_scope(wb, scope);
+                wb_stmt.execute(params![
+                    wb_id,
+                    wb.slug,
+                    wb.title,
+                    wb.description,
+                    wb.cefr_range,
+                    wb.goal_tag,
+                    expanded_lemmas.len() as i32,
+                ])?;
+
+                tx.execute("DELETE FROM temp.exam_scope_target_lemmas", [])?;
+                let mut inserted = 0usize;
+                for (idx, lemma) in expanded_lemmas.iter().enumerate() {
+                    let lower = lemma.to_ascii_lowercase();
+                    inserted += link_stmt.execute(params![wb_id, &lower, idx as i32])?;
+                    tmp_insert_stmt.execute(params![&lower])?;
+                }
+                let pruned = prune_stmt.execute(params![wb_id])?;
+                tx.execute("DELETE FROM temp.exam_scope_target_lemmas", [])?;
+
+                let actual_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM wordbook_words WHERE wordbook_id = ?1",
+                    params![wb_id],
+                    |row| row.get(0),
+                )?;
+                count_update_stmt.execute(params![wb_id, actual_count])?;
+
+                results.push(ExamWordbookScopeReconcileItem {
+                    slug: wb.slug.clone(),
+                    scope,
+                    total: actual_count.max(0) as usize,
+                    inserted,
+                    pruned,
+                });
+            }
+        }
+
+        tx.commit()?;
+        Ok(results)
     }
 
     pub fn count_lexicon_entries(&self) -> Result<usize> {

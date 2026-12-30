@@ -18,3 +18,5 @@ mod v3_phonetics;
 mod v5_quick_dict_heatmap_polish;
 #[path = "v8_rate_and_day_preferences.rs"]
 mod v8_rate_and_day_preferences;
+#[path = "wordbook_scope_and_gloss_app.rs"]
+mod wordbook_scope_and_gloss_app;

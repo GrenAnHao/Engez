@@ -12,5 +12,7 @@ mod download_resume_tests;
 mod download_tests;
 #[path = "http_resilience_tests.rs"]
 mod http_resilience_tests;
+#[path = "section_config_patch_tests.rs"]
+mod section_config_patch_tests;
 #[path = "url_and_error_redaction_tests.rs"]
 mod url_and_error_redaction_tests;

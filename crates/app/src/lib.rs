@@ -16,6 +16,7 @@ pub mod state_phonetics;
 pub mod state_quick_dict;
 pub mod state_shadowing;
 pub mod state_v2;
+pub mod state_wordbook;
 pub mod views;
 pub mod wordbook_study;
 

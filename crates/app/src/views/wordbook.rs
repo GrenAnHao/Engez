@@ -1,6 +1,9 @@
 use antd_rune::icons;
 use antd_rune::prelude::*;
-use english_core::{WordFamiliarity, compare_dictation, goal_tag_label_zh, primary_pos_label};
+use english_core::{
+    ExamWordbookScope, WordFamiliarity, compare_dictation, exam_full_word_count, goal_tag_label_zh,
+    is_exam_wordbook_slug, primary_pos_label,
+};
 use rune::{Cursor, El, TextStyle, col, el, row, text};
 
 use crate::state::AppState;
@@ -9,6 +12,19 @@ use crate::views::common::{
     wavy_error_input,
 };
 use crate::wordbook_study::WordbookQuizMode;
+
+fn format_thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
 
 pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
@@ -21,6 +37,8 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let wb_cols = s.wordbooks.iter().map(|wb| {
         let selected = wb.id == active_wb_id;
         let wb_id = wb.id.clone();
+        let is_exam = is_exam_wordbook_slug(&wb.slug);
+        let exam_scope = is_exam.then(|| s.effective_exam_wordbook_scope(&wb.slug));
         let card = soft_shadow(
             el().key(format!("wb-card-{}", wb.id))
                 .w_full()
@@ -61,15 +79,30 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                     ),
                                 )
                                 .child(
-                                    el().shrink_by(0.0).child(
-                                        Tag::new(&wb.cefr_range)
-                                            .color(if selected {
-                                                TagColor::Processing
-                                            } else {
-                                                TagColor::Default
-                                            })
-                                            .build(ui),
-                                    ),
+                                    row()
+                                        .shrink_by(0.0)
+                                        .center_y()
+                                        .gap(4.0)
+                                        .children(exam_scope.map(|sc| {
+                                            el().key(format!("wb-scope-badge-{}", wb.id)).child(
+                                                Tag::new(sc.label_zh())
+                                                    .color(if sc == ExamWordbookScope::Full {
+                                                        TagColor::Success
+                                                    } else {
+                                                        TagColor::Default
+                                                    })
+                                                    .build(ui),
+                                            )
+                                        }))
+                                        .child(
+                                            Tag::new(&wb.cefr_range)
+                                                .color(if selected {
+                                                    TagColor::Processing
+                                                } else {
+                                                    TagColor::Default
+                                                })
+                                                .build(ui),
+                                        ),
                                 ),
                         )
                         .child(
@@ -93,6 +126,74 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         Col::new(12, card)
     });
 
+    let exam_scope_bar = is_exam_wordbook_slug(active_wb_id).then(|| {
+        let active_scope = s.effective_exam_wordbook_scope(active_wb_id);
+        let full_count = exam_full_word_count(active_wb_id).unwrap_or(0);
+        let current_count = s
+            .wordbooks
+            .iter()
+            .find(|w| w.id == active_wb_id || w.slug == active_wb_id)
+            .map(|w| w.word_count as usize)
+            .unwrap_or(match active_scope {
+                ExamWordbookScope::Core => english_core::EXAM_WORDBOOK_CORE_CAP,
+                ExamWordbookScope::Full => full_count,
+            });
+        let slug_core = active_wb_id.to_owned();
+        let slug_full = active_wb_id.to_owned();
+
+        let mut core_btn = Button::new("核心 2,000")
+            .key(format!("wb-scope-core-{active_wb_id}"))
+            .size(ComponentSize::Small)
+            .disabled(s.wordbook_scope_applying)
+            .on_press(move |st: &mut AppState| {
+                st.set_exam_wordbook_scope(slug_core.clone(), ExamWordbookScope::Core);
+            });
+        if active_scope == ExamWordbookScope::Core {
+            core_btn = core_btn.primary();
+        }
+
+        let mut full_btn = Button::new(format!("完整考纲（{} 词）", format_thousands(full_count)))
+            .key(format!("wb-scope-full-{active_wb_id}"))
+            .size(ComponentSize::Small)
+            .disabled(s.wordbook_scope_applying)
+            .on_press(move |st: &mut AppState| {
+                st.set_exam_wordbook_scope(slug_full.clone(), ExamWordbookScope::Full);
+            });
+        if active_scope == ExamWordbookScope::Full {
+            full_btn = full_btn.primary();
+        }
+
+        let status_el = if s.wordbook_scope_applying {
+            el().key("wb-scope-applying")
+                .child(Text::new("应用中…").secondary().build(ui))
+        } else {
+            Text::new(format!(
+                "当前词表共 {} 词 · 保留全部词态与复习进度",
+                format_thousands(current_count)
+            ))
+            .secondary()
+            .build(ui)
+        };
+
+        el().key(format!("wb-scope-bar-{active_wb_id}"))
+            .w_full()
+            .radius(8.0)
+            .fill(theme.color_fill_quaternary)
+            .px(12.0)
+            .py(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .center_y()
+                    .gap(8.0)
+                    .child(Text::new("词书范围：").strong(true).build(ui))
+                    .child(core_btn.build(ui))
+                    .child(full_btn.build(ui))
+                    .child(status_el),
+            )
+    });
+
     let selector_card = elevated_card(
         Card::new()
             .key("wb-selector-card")
@@ -104,7 +205,13 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         .build(ui),
                 ),
             )
-            .child(Row::new().gutter(12.0, 12.0).cols(wb_cols).build(ui)),
+            .child(
+                col()
+                    .w_full()
+                    .gap(12.0)
+                    .children(exam_scope_bar)
+                    .child(Row::new().gutter(12.0, 12.0).cols(wb_cols).build(ui)),
+            ),
         ui,
     );
 
@@ -525,12 +632,18 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                                                 .build(ui),
                                         )
                                 }))
-                                .children(word.example_zh.as_deref().map(|ez| {
-                                    Paragraph::new(ez)
-                                        .key(format!("wb-example-zh-{}", word.lemma))
-                                        .secondary()
-                                        .build(ui)
-                                })),
+                                .children(
+                                    word.example_zh
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|z| !z.is_empty())
+                                        .map(|ez| {
+                                            Paragraph::new(ez)
+                                                .key(format!("wb-example-zh-{}", word.lemma))
+                                                .secondary()
+                                                .build(ui)
+                                        }),
+                                ),
                         ),
                 )
                 .child(
@@ -617,7 +730,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         ui,
         Some("专项练 · 分级词汇（先测后学）".to_owned()),
         "背词书",
-        Some("9 本内置词书（6 本分级主题 + 3 本四六级/考研考试词书），扩充至 1,000–2,500 词，先测再记、一键入库 FSRS".to_owned()),
+        Some("9 本内置词书（6 本分级主题词书 + 3 本四六级/考研考试词书支持核心 2,000 / 完整考纲切换），先测再记、一键入库 FSRS".to_owned()),
         None,
         content,
     )

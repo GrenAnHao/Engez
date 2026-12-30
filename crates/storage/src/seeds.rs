@@ -1,11 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::str::FromStr;
 use std::sync::OnceLock;
 
 use english_core::{
-    CefrLevel, CmuEntry, CurriculumUnitSeed, LexiconEntry, MinimalPairPack, PhonemeEntry,
-    PlacementQuestion, RoleplayScenario, WordbookSeed, entry_has_tag, lemmatize_candidates,
+    CefrLevel, CmuEntry, CurriculumUnitSeed, EXAM_WORDBOOK_CORE_CAP, ExamWordbookScope,
+    LexiconEntry, MinimalPairPack, PhonemeEntry, PlacementQuestion, RoleplayScenario, WordbookSeed,
+    entry_has_tag, exam_tag_for_wordbook_slug, lemmatize_candidates,
 };
 use flate2::read::GzDecoder;
 
@@ -13,6 +14,8 @@ use crate::error::{Result, StorageError};
 
 pub const CORE_LEXICON_JSON: &str = include_str!("../../../assets/lexicon/core_lexicon.json");
 pub const ECDICT_CORE_TSV_GZ: &[u8] = include_bytes!("../../../assets/lexicon/ecdict_core.tsv.gz");
+pub const EXAMPLE_TRANSLATIONS_JSON: &str =
+    include_str!("../../../assets/lexicon/example_translations.json");
 pub const WORDBOOKS_JSON: &str = include_str!("../../../assets/curriculum/wordbooks.json");
 pub const UNITS_JSON: &str = include_str!("../../../assets/curriculum/units.json");
 pub const ROLEPLAY_SCENARIOS_JSON: &str =
@@ -28,6 +31,8 @@ pub const CMUDICT_CORE_TSV_GZ: &[u8] =
 static CORE_LEXICON_LEMMAS: OnceLock<HashSet<String>> = OnceLock::new();
 static EXTENDED_LEXICON: OnceLock<HashMap<String, LexiconEntry>> = OnceLock::new();
 static CURRICULUM_EXAMPLES: OnceLock<HashMap<String, (String, Option<String>)>> = OnceLock::new();
+static COURSE_EXACT_TRANSLATIONS: OnceLock<HashMap<String, String>> = OnceLock::new();
+static EXAMPLE_TRANSLATIONS: OnceLock<HashMap<String, String>> = OnceLock::new();
 static PHONEME_CATALOG: OnceLock<Vec<PhonemeEntry>> = OnceLock::new();
 static MINIMAL_PAIR_PACKS: OnceLock<Vec<MinimalPairPack>> = OnceLock::new();
 static CMUDICT_ENTRIES: OnceLock<Vec<CmuEntry>> = OnceLock::new();
@@ -188,6 +193,58 @@ fn curriculum_examples() -> &'static HashMap<String, (String, Option<String>)> {
     })
 }
 
+fn normalize_example_sentence(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn course_exact_translations() -> &'static HashMap<String, String> {
+    COURSE_EXACT_TRANSLATIONS.get_or_init(|| {
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        if let Ok(units) = load_builtin_units() {
+            for u in &units {
+                for l in &u.payload.lines {
+                    let en = normalize_example_sentence(&l.text);
+                    let zh = l.translation.trim();
+                    if !en.is_empty() && !zh.is_empty() {
+                        pairs.push((en, zh.to_owned()));
+                    }
+                }
+            }
+        }
+        if let Ok(scenarios) = load_builtin_scenarios() {
+            for sc in &scenarios {
+                let en = normalize_example_sentence(&sc.starter_line);
+                let zh = sc.starter_translation.trim();
+                if !en.is_empty() && !zh.is_empty() {
+                    pairs.push((en, zh.to_owned()));
+                }
+            }
+        }
+        pairs.sort_by_key(|(en, _)| en.len());
+        let mut map = HashMap::with_capacity(pairs.len());
+        for (en, zh) in pairs {
+            map.entry(en).or_insert(zh);
+        }
+        map
+    })
+}
+
+fn example_translations() -> &'static HashMap<String, String> {
+    EXAMPLE_TRANSLATIONS.get_or_init(|| {
+        let raw: BTreeMap<String, String> =
+            serde_json::from_str(EXAMPLE_TRANSLATIONS_JSON).unwrap_or_default();
+        let mut map = HashMap::with_capacity(raw.len());
+        for (k, v) in raw {
+            let en = normalize_example_sentence(&k);
+            let zh = v.trim();
+            if !en.is_empty() && !zh.is_empty() {
+                map.insert(en, zh.to_owned());
+            }
+        }
+        map
+    })
+}
+
 pub(crate) fn enrich_lexicon_entry_meta(e: &mut LexiconEntry) {
     if let Some(ext) = lookup_extended_lexicon_exact(&e.lemma) {
         if e.tag.is_none() {
@@ -196,11 +253,23 @@ pub(crate) fn enrich_lexicon_entry_meta(e: &mut LexiconEntry) {
         if e.exchange.is_none() {
             e.exchange = ext.exchange;
         }
-        if e.example_en.is_none() {
+        let existing_en = e.example_en.as_deref().map(str::trim).unwrap_or("");
+        if existing_en.is_empty() {
             e.example_en = ext.example_en;
-        }
-        if e.example_zh.is_none() {
             e.example_zh = ext.example_zh;
+        } else {
+            let existing_zh = e.example_zh.as_deref().map(str::trim).unwrap_or("");
+            if existing_zh.is_empty()
+                && let Some(ext_en) = ext.example_en.as_deref()
+                && normalize_example_sentence(ext_en) == normalize_example_sentence(existing_en)
+            {
+                e.example_zh = ext
+                    .example_zh
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|z| !z.is_empty())
+                    .map(str::to_owned);
+            }
         }
     }
 }
@@ -264,6 +333,8 @@ fn parse_extended_lexicon() -> HashMap<String, LexiconEntry> {
     }
 
     let examples = curriculum_examples();
+    let course_zh = course_exact_translations();
+    let static_zh = example_translations();
     for entry in map.values_mut() {
         let hit = examples.get(&entry.lemma).or_else(|| {
             lemmatize_candidates(&entry.lemma)
@@ -271,8 +342,15 @@ fn parse_extended_lexicon() -> HashMap<String, LexiconEntry> {
                 .find_map(|c| examples.get(c))
         });
         if let Some((en, zh)) = hit {
+            let resolved_zh = zh
+                .as_deref()
+                .map(str::trim)
+                .filter(|z| !z.is_empty())
+                .or_else(|| course_zh.get(en).map(String::as_str))
+                .or_else(|| static_zh.get(en).map(String::as_str))
+                .map(str::to_owned);
             entry.example_en = Some(en.clone());
-            entry.example_zh = zh.clone();
+            entry.example_zh = resolved_zh;
         }
     }
 
@@ -380,7 +458,18 @@ pub fn load_builtin_placement_bank() -> Result<Vec<PlacementQuestion>> {
 
 /// Expands a built-in wordbook's curated core lemmas with deterministically ranked entries
 /// from the bundled 29k ECDICT lexicon while keeping the curated core lemmas first.
+/// Uses the default Core (2,000) scope for exam wordbooks.
 pub fn expanded_wordbook_lemmas(wb: &WordbookSeed) -> Vec<String> {
+    expanded_wordbook_lemmas_for_scope(wb, ExamWordbookScope::Core)
+}
+
+/// Expands a built-in wordbook's lemmas according to `scope` for the three exam wordbooks
+/// (`cet4-core`, `cet6-core`, `ky-core`). Non-exam wordbooks ignore `scope` and retain their
+/// fixed selector and capacity.
+pub fn expanded_wordbook_lemmas_for_scope(
+    wb: &WordbookSeed,
+    scope: ExamWordbookScope,
+) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<String> = Vec::new();
     for lemma in &wb.lemmas {
@@ -388,6 +477,36 @@ pub fn expanded_wordbook_lemmas(wb: &WordbookSeed) -> Vec<String> {
         if !clean.is_empty() && seen.insert(clean.clone()) {
             out.push(clean);
         }
+    }
+
+    if let Some(exam_tag) = exam_tag_for_wordbook_slug(&wb.slug) {
+        let cap = match scope {
+            ExamWordbookScope::Core => EXAM_WORDBOOK_CORE_CAP,
+            ExamWordbookScope::Full => usize::MAX,
+        };
+        if out.len() >= cap {
+            return out;
+        }
+        let mut candidates: Vec<((u8, i32), String)> = extended_lexicon()
+            .values()
+            .filter(|e| !seen.contains(&e.lemma) && entry_has_tag(e, exam_tag))
+            .map(|e| {
+                (
+                    (0u8, e.freq_rank.filter(|&r| r > 0).unwrap_or(999_999)),
+                    e.lemma.clone(),
+                )
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, lemma) in candidates {
+            if out.len() >= cap {
+                break;
+            }
+            if seen.insert(lemma.clone()) {
+                out.push(lemma);
+            }
+        }
+        return out;
     }
 
     type WordbookSelector = fn(&str, &LexiconEntry) -> Option<(u8, i32)>;
@@ -408,15 +527,6 @@ pub fn expanded_wordbook_lemmas(wb: &WordbookSeed) -> Vec<String> {
             Some(CefrLevel::C1) => Some((0, e.freq_rank.unwrap_or(999_999))),
             Some(CefrLevel::B2) => Some((1, e.freq_rank.unwrap_or(999_999))),
             _ => None,
-        }),
-        "cet4-core" => (2_000, |_, e| {
-            entry_has_tag(e, "cet4").then(|| (0, e.freq_rank.filter(|&r| r > 0).unwrap_or(999_999)))
-        }),
-        "cet6-core" => (2_000, |_, e| {
-            entry_has_tag(e, "cet6").then(|| (0, e.freq_rank.filter(|&r| r > 0).unwrap_or(999_999)))
-        }),
-        "ky-core" => (2_000, |_, e| {
-            entry_has_tag(e, "ky").then(|| (0, e.freq_rank.filter(|&r| r > 0).unwrap_or(999_999)))
         }),
         "b1-c1-career-tech" => (1_500, |_, e| {
             if !matches!(e.cefr, Some(CefrLevel::B1 | CefrLevel::B2 | CefrLevel::C1)) {
@@ -652,6 +762,190 @@ mod tests {
                 .filter(|l| ext.get(l.as_str()).is_some_and(|e| entry_has_tag(e, tag)))
                 .count();
             assert_eq!(tagged, lemmas.len(), "{slug} has words without tag {tag}");
+        }
+    }
+
+    #[test]
+    fn exam_wordbook_scope_expansion_counts_prefix_and_tag_purity() {
+        let ext = extended_lexicon();
+        let wordbooks = load_builtin_wordbooks().unwrap();
+        for (slug, tag, expected_full) in [
+            (
+                "cet4-core",
+                "cet4",
+                english_core::EXAM_WORDBOOK_CET4_FULL_COUNT,
+            ),
+            (
+                "cet6-core",
+                "cet6",
+                english_core::EXAM_WORDBOOK_CET6_FULL_COUNT,
+            ),
+            ("ky-core", "ky", english_core::EXAM_WORDBOOK_KY_FULL_COUNT),
+        ] {
+            let wb = wordbooks.iter().find(|w| w.slug == slug).unwrap();
+            let core = expanded_wordbook_lemmas_for_scope(wb, ExamWordbookScope::Core);
+            let full = expanded_wordbook_lemmas_for_scope(wb, ExamWordbookScope::Full);
+            assert_eq!(
+                core.len(),
+                english_core::EXAM_WORDBOOK_CORE_CAP,
+                "{slug} core"
+            );
+            assert_eq!(full.len(), expected_full, "{slug} full");
+            assert!(
+                full.starts_with(&core),
+                "{slug} full syllabus must preserve exact core-2000 prefix"
+            );
+            let uniq: HashSet<&str> = full.iter().map(String::as_str).collect();
+            assert_eq!(uniq.len(), full.len(), "{slug} full contains duplicates");
+            for lemma in &full {
+                assert!(
+                    ext.get(lemma.as_str())
+                        .is_some_and(|e| entry_has_tag(e, tag)),
+                    "{slug} full word {lemma} lacks tag {tag}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn example_translations_json_parses_and_values_are_chinese() {
+        let raw_val: serde_json::Value = serde_json::from_str(EXAMPLE_TRANSLATIONS_JSON).unwrap();
+        let obj = raw_val
+            .as_object()
+            .expect("example_translations.json must be a JSON object");
+        let parsed: BTreeMap<String, String> =
+            serde_json::from_str(EXAMPLE_TRANSLATIONS_JSON).unwrap();
+        assert_eq!(obj.len(), parsed.len(), "duplicate keys detected");
+        assert!(parsed.len() >= 100, "entries={}", parsed.len());
+        for (k, v) in &parsed {
+            let trimmed = v.trim();
+            assert!(!k.trim().is_empty(), "empty key");
+            assert!(!trimmed.is_empty(), "empty translation for {k}");
+            assert!(
+                trimmed
+                    .chars()
+                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "translation for {k} lacks CJK: {trimmed}"
+            );
+            assert!(
+                trimmed.chars().count() <= 200,
+                "translation too long for {k}: {trimmed}"
+            );
+        }
+    }
+
+    #[test]
+    fn example_translations_asset_integrity_and_extended_coverage_floors() {
+        let ext = extended_lexicon();
+        let used_en: HashSet<String> = ext
+            .values()
+            .filter_map(|e| e.example_en.as_deref())
+            .map(normalize_example_sentence)
+            .collect();
+
+        let raw_val: serde_json::Value = serde_json::from_str(EXAMPLE_TRANSLATIONS_JSON).unwrap();
+        let obj = raw_val.as_object().unwrap();
+        let parsed: BTreeMap<String, String> =
+            serde_json::from_str(EXAMPLE_TRANSLATIONS_JSON).unwrap();
+        assert_eq!(obj.len(), parsed.len(), "zero duplicate keys");
+        assert!(
+            parsed.len() >= 100,
+            "expected >= 100 entries, got {}",
+            parsed.len()
+        );
+
+        let orphans: Vec<&String> = parsed
+            .keys()
+            .filter(|k| !used_en.contains(&normalize_example_sentence(k)))
+            .collect();
+        assert!(
+            orphans.is_empty(),
+            "orphan keys not referenced by extended_lexicon ({}): {:?}",
+            orphans.len(),
+            orphans
+        );
+
+        let with_en = ext.values().filter(|e| e.example_en.is_some()).count();
+        let with_zh = ext
+            .values()
+            .filter(|e| {
+                e.example_en.is_some()
+                    && e.example_zh
+                        .as_deref()
+                        .is_some_and(|z| !z.trim().is_empty())
+            })
+            .count();
+        assert_eq!(with_en, 1_381, "English example selection must not drift");
+        assert!(
+            with_zh * 100 >= 95 * with_en,
+            "extended translation coverage below 95%: {with_zh}/{with_en}"
+        );
+        assert_eq!(
+            with_zh, with_en,
+            "expected 100% coverage of extended examples"
+        );
+
+        let freq_with_en = ext
+            .values()
+            .filter(|e| e.freq_rank.is_some() && e.example_en.is_some())
+            .count();
+        let freq_with_zh = ext
+            .values()
+            .filter(|e| {
+                e.freq_rank.is_some()
+                    && e.example_en.is_some()
+                    && e.example_zh
+                        .as_deref()
+                        .is_some_and(|z| !z.trim().is_empty())
+            })
+            .count();
+        assert!(
+            freq_with_zh * 100 >= 95 * freq_with_en,
+            "freq subset translation coverage below 95%: {freq_with_zh}/{freq_with_en}"
+        );
+        assert_eq!(freq_with_zh, freq_with_en);
+
+        let map = example_translations();
+        for (word, expected_en) in [
+            ("menu", "Could we see the menu for one more minute?"),
+            ("cash", "Can I pay with cash?"),
+            (
+                "deadline",
+                "Could we confirm the deadline for design review?",
+            ),
+            ("latte", "Can I have an iced latte?"),
+            ("vegetarian", "Do you have vegetarian options?"),
+            ("peanut", "I am allergic to peanuts."),
+            ("receipt", "Here is my receipt."),
+        ] {
+            let entry = lookup_extended_lexicon_exact(word).unwrap();
+            assert_eq!(
+                entry.example_en.as_deref(),
+                Some(expected_en),
+                "word={word}"
+            );
+            let expected_zh = map.get(expected_en).unwrap_or_else(|| {
+                panic!("missing static translation for {word} -> {expected_en}")
+            });
+            assert_eq!(entry.example_zh.as_deref(), Some(expected_zh.as_str()));
+        }
+
+        // Core 510 curated bilingual examples remain intact.
+        let core = load_builtin_lexicon().unwrap();
+        assert_eq!(core.len(), 510);
+        for c in &core {
+            if c.example_en
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                assert!(
+                    c.example_zh
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    "core entry {} lost bilingual translation",
+                    c.lemma
+                );
+            }
         }
     }
 }
