@@ -1280,10 +1280,35 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .gap(10.0)
                             .child(
                                 Paragraph::new(
-                                    "JSON 仅含个人学习记录且剥离内置静态数据、本机绝对路径与 AI Key；完整 ZIP 额外打包 user/audio/ 下全部个人音频文件。恢复时会在写库前自动生成 .pre-import.bak 快照，保留较新的本机记录，且绝不覆盖本地已存在的同名音频文件。",
+                                    "JSON 仅含个人学习记录且剥离内置静态数据、本机绝对路径与 AI Key；完整 ZIP 额外打包 user/audio/ 下全部个人音频文件。默认关闭外部音频副本开关时，ZIP 与旧版双向完全兼容；开启后会以只读方式将引用的外部普通音频复制进 external_audio/（超预算或不可读文件自动跳过且绝不移动原文件），恢复时写入本机 user/audio/ 下新的 UUID 文件并映射引用，且含外部副本的 ZIP 仅新版可完整恢复、旧版会拒绝导入。恢复前自动生成 .pre-import.bak 快照，保留较新的本机记录，且绝不覆盖已有同名音频文件。",
                                 )
                                 .secondary()
                                 .build(ui),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .gap(10.0)
+                                    .center_y()
+                                    .child(
+                                        Switch::new(
+                                            "set-export-include-external-audio",
+                                            s.include_external_audio_in_zip,
+                                        )
+                                        .disabled(backup_busy)
+                                        .on_change(|st: &mut AppState| {
+                                            st.include_external_audio_in_zip =
+                                                !st.include_external_audio_in_zip;
+                                        })
+                                        .build(ui),
+                                    )
+                                    .child(
+                                        Text::new(
+                                            "包含引用的外部音频副本（本次会话有效，默认关闭以兼容旧版）",
+                                        )
+                                        .secondary()
+                                        .build(ui),
+                                    ),
                             )
                             .child(
                                 row()

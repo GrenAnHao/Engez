@@ -242,8 +242,12 @@ impl AppState {
                 .warning("当前有导入或导出正在进行，请稍后再导出");
             return;
         }
-        self.export_status =
-            AsyncStatus::Loading("正在导出完整 ZIP 备份（含个人音频）...".to_owned());
+        let include_external = self.include_external_audio_in_zip;
+        self.export_status = AsyncStatus::Loading(if include_external {
+            "正在导出完整 ZIP 备份（含个人音频与外部音频副本）...".to_owned()
+        } else {
+            "正在导出完整 ZIP 备份（含个人音频）...".to_owned()
+        });
         let cancel = Arc::new(AtomicBool::new(false));
         self.backup_cancel_flag = Some(Arc::clone(&cancel));
         let storage = Arc::clone(&self.storage);
@@ -256,27 +260,30 @@ impl AppState {
             let waker_prog = waker.clone();
             let res = tokio::task::spawn_blocking(
                 move || -> Result<english_storage::ZipExportReport, english_storage::StorageError> {
-                    // Phase 1 (short lock): snapshot personal database records only.
-                    let (export, user_dir) = {
+                    // Phase 1 (short lock): snapshot personal database records (and raw external
+                    // audio refs when enabled) without doing filesystem IO under the mutex.
+                    let (export, user_dir, external_refs) = {
                         let st = storage.lock().map_err(|e| {
                             english_storage::StorageError::InvalidBackup(format!(
                                 "获取数据库锁失败：{e}"
                             ))
                         })?;
-                        (
-                            st.export_user_data(now_utc_ms())?,
-                            st.user_dir().to_path_buf(),
-                        )
+                        let (export, ext_refs) =
+                            st.export_user_data_with_external_refs(now_utc_ms(), include_external)?;
+                        (export, st.user_dir().to_path_buf(), ext_refs)
                     };
-                    // Phase 2 (lock-free): stream JSON + audio into temp ZIP and replace atomically.
+                    // Phase 2 (lock-free): stream JSON + audio (+ optional external copies) into
+                    // temp ZIP and replace atomically.
                     let mut last_emit = std::time::Instant::now()
                         .checked_sub(std::time::Duration::from_secs(1))
                         .unwrap_or_else(std::time::Instant::now);
                     let mut last_files_done = usize::MAX;
-                    english_storage::write_user_data_zip_from_export(
+                    english_storage::write_user_data_zip_from_export_with_options(
                         &export,
                         &user_dir,
                         &out_for_worker,
+                        &external_refs,
+                        &english_storage::ZipBackupLimits::default(),
                         Some(&cancel),
                         |prog| {
                             let now = std::time::Instant::now();
@@ -305,6 +312,9 @@ impl AppState {
                     let _ = tx.send(AppEvent::ZipBackupExported {
                         path: out_path,
                         audio_files: rep.audio_files,
+                        external_audio_files: rep.external_audio_files,
+                        skipped_external_audio_files: rep.skipped_external_audio_files,
+                        include_external_audio: include_external,
                     });
                 }
                 Ok(Err(english_storage::StorageError::Cancelled)) => {
@@ -398,6 +408,8 @@ impl AppState {
                         report: rep.records,
                         extracted_audio: rep.extracted_audio_files,
                         skipped_audio: rep.skipped_existing_audio_files,
+                        extracted_external_audio: rep.extracted_external_audio_files,
+                        skipped_external_audio: rep.skipped_existing_external_audio_files,
                     });
                 }
                 Ok(Err(english_storage::StorageError::Cancelled)) => {

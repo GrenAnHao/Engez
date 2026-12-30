@@ -416,11 +416,16 @@ pub enum AppEvent {
     ZipBackupExported {
         path: PathBuf,
         audio_files: usize,
+        external_audio_files: usize,
+        skipped_external_audio_files: usize,
+        include_external_audio: bool,
     },
     ZipBackupImported {
         report: ImportBackupReport,
         extracted_audio: usize,
         skipped_audio: usize,
+        extracted_external_audio: usize,
+        skipped_external_audio: usize,
     },
     BackupTransferProgress {
         is_import: bool,

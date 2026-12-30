@@ -40,8 +40,11 @@ pub use asr_install::{
     probe_whisper_cli_candidates,
 };
 pub use backup::{
-    PreparedZipImport, ZipBackupLimits, ZipExportReport, ZipImportReport, ZipTransferProgress,
+    EXTERNAL_AUDIO_MANIFEST_VERSION, ExternalAudioBundleEntry, ExternalAudioManifest,
+    ExternalAudioRef, ExternalAudioRefField, PreparedZipImport, RawExternalAudioRef,
+    ZipBackupLimits, ZipExportReport, ZipImportReport, ZipTransferProgress,
     parse_backup_json_from_reader, prepare_backup_zip_import, write_user_data_zip_from_export,
+    write_user_data_zip_from_export_with_options,
 };
 pub use ecdict::{
     ECDICT_MAX_UNCOMPRESSED_BYTES, ECDICT_MAX_ZIP_BYTES, ECDICT_MIN_ENTRIES,
@@ -283,6 +286,8 @@ pub struct DatabaseExport {
     pub phonetics_diagnostics: Vec<PhoneticsDiagnosticRecord>,
     #[serde(default)]
     pub shadowing_attempts: Vec<ShadowingAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_audio: Option<ExternalAudioManifest>,
 }
 
 /// Synchronous SQLite repository. Callers on async UI runtimes wrap calls in `spawn_blocking`.
@@ -1466,6 +1471,7 @@ impl Storage {
             phoneme_confusion_stats,
             phonetics_diagnostics,
             shadowing_attempts,
+            external_audio: None,
         })
     }
 
@@ -1477,6 +1483,19 @@ impl Storage {
     /// Exports only personal user-owned records (`BackupScope::UserData`), excluding
     /// static built-in lexicon/wordbooks/units and machine-local filesystem paths.
     pub fn export_user_data(&self, exported_at_ms: i64) -> Result<DatabaseExport> {
+        self.export_user_data_with_external_refs(exported_at_ms, false)
+            .map(|(export, _)| export)
+    }
+
+    /// Atomically snapshots personal user-owned records and (when `include_external_audio` is
+    /// `true`) extracts raw external audio references from the **same** SQLite read transaction
+    /// before path sanitization, guaranteeing canonical lowercase UUID target IDs and snapshot
+    /// consistency with `backup.json`.
+    pub fn export_user_data_with_external_refs(
+        &self,
+        exported_at_ms: i64,
+        include_external_audio: bool,
+    ) -> Result<(DatabaseExport, Vec<RawExternalAudioRef>)> {
         let tx = self.conn.unchecked_transaction()?;
         let materials = query_materials(&tx)?;
         let segments = query_all_segments(&tx)?;
@@ -1500,34 +1519,39 @@ impl Storage {
         let shadowing_attempts = mistakes_v4::query_all_shadowing_attempts(&tx)?;
         tx.commit()?;
 
-        Ok(crate::backup::sanitize_user_export(
-            &self.user_dir,
-            DatabaseExport {
-                schema_version: SCHEMA_VERSION,
-                exported_at_ms,
-                backup_scope: BackupScope::UserData,
-                materials,
-                segments,
-                items,
-                cards,
-                reviews,
-                mistakes,
-                speaking_sessions,
-                learner_profile,
-                lexicon_entries: Vec::new(),
-                user_word_states,
-                wordbooks: Vec::new(),
-                wordbook_words: Vec::new(),
-                curriculum_units,
-                unit_progress,
-                dialogue_sessions,
-                dialogue_turns,
-                phoneme_progress,
-                phoneme_confusion_stats,
-                phonetics_diagnostics,
-                shadowing_attempts,
-            },
-        ))
+        let raw_export = DatabaseExport {
+            schema_version: SCHEMA_VERSION,
+            exported_at_ms,
+            backup_scope: BackupScope::UserData,
+            materials,
+            segments,
+            items,
+            cards,
+            reviews,
+            mistakes,
+            speaking_sessions,
+            learner_profile,
+            lexicon_entries: Vec::new(),
+            user_word_states,
+            wordbooks: Vec::new(),
+            wordbook_words: Vec::new(),
+            curriculum_units,
+            unit_progress,
+            dialogue_sessions,
+            dialogue_turns,
+            phoneme_progress,
+            phoneme_confusion_stats,
+            phonetics_diagnostics,
+            shadowing_attempts,
+            external_audio: None,
+        };
+        let external_refs = if include_external_audio {
+            crate::backup::extract_raw_external_audio_refs_from_export(&self.user_dir, &raw_export)
+        } else {
+            Vec::new()
+        };
+        let sanitized = crate::backup::sanitize_user_export(&self.user_dir, raw_export);
+        Ok((sanitized, external_refs))
     }
 
     pub fn export_user_data_json(&self, exported_at_ms: i64) -> Result<String> {

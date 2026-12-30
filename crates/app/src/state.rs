@@ -471,6 +471,9 @@ pub struct AppState {
     pub export_status: AsyncStatus<PathBuf>,
     pub import_status: AsyncStatus<ImportBackupReport>,
     pub pending_restore_path: Option<PathBuf>,
+    /// Session-only toggle for bundling referenced external audio copies into ZIP backups.
+    /// Defaults to `false` on every launch and is never persisted to config.toml or SQLite.
+    pub include_external_audio_in_zip: bool,
     pub(crate) backup_cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -835,6 +838,7 @@ impl AppState {
             export_status: AsyncStatus::Idle,
             import_status: AsyncStatus::Idle,
             pending_restore_path: None,
+            include_external_audio_in_zip: false,
             backup_cancel_flag: None,
         }
     }
@@ -1852,29 +1856,65 @@ impl AppState {
                 self.messages.success(format!("备份恢复完成：{summary}"));
                 self.refresh_all();
             }
-            AppEvent::ZipBackupExported { path, audio_files } => {
+            AppEvent::ZipBackupExported {
+                path,
+                audio_files,
+                external_audio_files,
+                skipped_external_audio_files,
+                include_external_audio,
+            } => {
                 self.backup_cancel_flag = None;
                 self.logger.info(&format!(
-                    "ZIP backup exported ({} audio files) to {}",
-                    audio_files,
+                    "ZIP backup exported (audio={audio_files}, external_audio={external_audio_files}, skipped_external={skipped_external_audio_files}, include_external={include_external_audio}) to {}",
                     path.display()
                 ));
                 self.export_status = AsyncStatus::Ready(path);
-                self.messages.success(format!(
-                    "完整 ZIP 备份已导出（含 {audio_files} 个个人音频文件）"
-                ));
+                let msg = if include_external_audio {
+                    if external_audio_files > 0 && skipped_external_audio_files > 0 {
+                        format!(
+                            "完整 ZIP 备份已导出（含 {audio_files} 个个人音频、{external_audio_files} 个外部音频副本，跳过 {skipped_external_audio_files} 个超预算或不可读外部文件）"
+                        )
+                    } else if external_audio_files > 0 {
+                        format!(
+                            "完整 ZIP 备份已导出（含 {audio_files} 个个人音频、{external_audio_files} 个外部音频副本）"
+                        )
+                    } else if skipped_external_audio_files > 0 {
+                        format!(
+                            "完整 ZIP 备份已导出（含 {audio_files} 个个人音频，0 个外部音频副本被复制，跳过 {skipped_external_audio_files} 个超预算或不可读外部文件）"
+                        )
+                    } else {
+                        format!(
+                            "完整 ZIP 备份已导出（含 {audio_files} 个个人音频，无外部音频副本被复制）"
+                        )
+                    }
+                } else {
+                    format!("完整 ZIP 备份已导出（含 {audio_files} 个个人音频文件）")
+                };
+                self.messages.success(msg);
             }
             AppEvent::ZipBackupImported {
                 report,
                 extracted_audio,
                 skipped_audio,
+                extracted_external_audio,
+                skipped_external_audio,
             } => {
                 self.backup_cancel_flag = None;
-                self.logger.info(&format!("ZIP backup imported: extracted_audio={extracted_audio}, skipped_audio={skipped_audio}, records={}", report.summary_zh()));
-                self.import_status = AsyncStatus::Ready(report);
-                self.messages.success(format!(
-                    "ZIP 备份恢复完成：新增 {extracted_audio} 个音频文件、跳过已存在 {skipped_audio} 个；本机较新记录已保留"
+                self.logger.info(&format!(
+                    "ZIP backup imported: extracted_audio={extracted_audio}, skipped_audio={skipped_audio}, extracted_external_audio={extracted_external_audio}, skipped_external_audio={skipped_external_audio}, records={}",
+                    report.summary_zh()
                 ));
+                self.import_status = AsyncStatus::Ready(report);
+                let msg = if extracted_external_audio > 0 || skipped_external_audio > 0 {
+                    format!(
+                        "ZIP 备份恢复完成：个人音频新增 {extracted_audio} 个、跳过已存在 {skipped_audio} 个；外部音频副本恢复 {extracted_external_audio} 个、复用已存在 {skipped_external_audio} 个；本机较新记录已保留"
+                    )
+                } else {
+                    format!(
+                        "ZIP 备份恢复完成：新增 {extracted_audio} 个音频文件、跳过已存在 {skipped_audio} 个；本机较新记录已保留"
+                    )
+                };
+                self.messages.success(msg);
                 self.refresh_all();
             }
             AppEvent::BackupTransferProgress { is_import, message } => {
