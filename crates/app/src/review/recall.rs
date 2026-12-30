@@ -752,6 +752,29 @@ impl RecallSession {
         {
             return self.reclaim_effects(vec![audio_path]);
         }
+        self.apply_voice_transcript_inner(audio_path, transcript)
+    }
+
+    /// Direct transcript application helper (for legacy `apply_warmup_voice_transcript` /
+    /// `WarmupVoiceTranscribed` compatibility callers that simulate transcript arrival without
+    /// first entering `AsyncStatus::Loading`).
+    pub fn apply_voice_transcript_direct(
+        &mut self,
+        card_id: Uuid,
+        audio_path: PathBuf,
+        transcript: String,
+    ) -> Vec<RecallEffect> {
+        if self.target_card().map(|c| c.id) != Some(card_id) {
+            return self.reclaim_effects(vec![audio_path]);
+        }
+        self.apply_voice_transcript_inner(audio_path, transcript)
+    }
+
+    fn apply_voice_transcript_inner(
+        &mut self,
+        audio_path: PathBuf,
+        transcript: String,
+    ) -> Vec<RecallEffect> {
         let expected = self
             .challenge
             .as_ref()
@@ -771,6 +794,38 @@ impl RecallSession {
         self.attempt = Some(outcome);
         self.answer_shown = true;
         self.reclaim_effects(candidates)
+    }
+
+    /// Collects all recording paths currently referenced by this session (active voice slot,
+    /// last recording fallback, and any optimistic rollback snapshots / deferred reclaim paths).
+    pub fn collect_all_recording_paths(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(p) = &self.voice_audio_path {
+            out.push(p.clone());
+        }
+        if let Some(p) = &self.last_recording_path {
+            out.push(p.clone());
+        }
+        for pending in self.pending_ratings.values() {
+            if let Some(p) = &pending.snapshot.voice_audio_path {
+                out.push(p.clone());
+            }
+            if let Some(p) = &pending.snapshot.last_recording_path {
+                out.push(p.clone());
+            }
+            out.extend(pending.deferred_reclaim_paths.iter().cloned());
+        }
+        out
+    }
+
+    /// Detaches an abandoned recording path from active session slots so it can be reclaimed.
+    pub fn detach_recording_path(&mut self, path: &std::path::Path) {
+        if self.voice_audio_path.as_deref() == Some(path) {
+            self.voice_audio_path = None;
+        }
+        if self.last_recording_path.as_deref() == Some(path) {
+            self.last_recording_path = None;
+        }
     }
 
     /// Applies an asynchronous ASR error only when all four guards hold (stale or cancelled

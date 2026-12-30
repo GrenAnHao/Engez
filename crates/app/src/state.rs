@@ -34,8 +34,8 @@ use crate::state_mistakes::MistakesUiState;
 use crate::state_phonetics::PhoneticsState;
 use crate::state_shadowing::ShadowingState;
 use crate::state_v2::{
-    GradedListeningState, GuidedSessionState, GuidedWarmupRateSnapshot, OnboardingState,
-    RoleplayState, SettingsDraft, TtsRuntimeState, WordLookupState,
+    GradedListeningState, GuidedSessionState, OnboardingState, RoleplayState, SettingsDraft,
+    TtsRuntimeState, WordLookupState,
 };
 use crate::wordbook_study::WordbookStudyState;
 
@@ -396,7 +396,7 @@ pub struct AppState {
     // Review Queue state
     pub review_queue: Vec<Card>,
     pub review_rating_pending: HashSet<Uuid>,
-    pub guided_rate_snapshots: HashMap<Uuid, GuidedWarmupRateSnapshot>,
+    pub(crate) next_recall_session_epoch: u64,
     pub lexicon_lookup_guard: crate::LatestRequestGuard,
     pub tts_play_guard: crate::LatestRequestGuard,
     pub tts_fallback_allowed: bool,
@@ -410,7 +410,6 @@ pub struct AppState {
     pub wordbook_pending_known: HashSet<String>,
     pub roleplay_session_guard: crate::LatestRequestGuard,
     pub roleplay_turn_guard: crate::LatestRequestGuard,
-    pub(crate) guided_warmup_last_rated_card: Option<Uuid>,
     pub(crate) standalone_last_rated_card: Option<Uuid>,
     pub review_answer_shown: bool,
     pub review_session_done: usize,
@@ -465,7 +464,7 @@ pub struct AppState {
     pub review_is_recording: bool,
     pub review_recording_elapsed_ms: u64,
     pub review_last_recording_path: Option<PathBuf>,
-    pub(crate) active_recording_kind: Option<ActiveRecordingKind>,
+    pub recording_owner: Option<RecordingOwner>,
 
     // JSON/ZIP export & restore state
     pub export_status: AsyncStatus<PathBuf>,
@@ -481,13 +480,12 @@ pub struct AppState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ActiveRecordingKind {
+pub enum RecordingOwner {
     Shadowing,
     SpeakingPractice,
     Roleplay,
     GuidedSpeaking,
-    GuidedWarmup,
-    ReviewVoice,
+    Recall(crate::review::RecallHost),
     ReviewSpeaking,
 }
 
@@ -803,7 +801,7 @@ impl AppState {
             draft_source_material_id: None,
             review_queue: Vec::new(),
             review_rating_pending: HashSet::new(),
-            guided_rate_snapshots: HashMap::new(),
+            next_recall_session_epoch: 0,
             lexicon_lookup_guard: crate::LatestRequestGuard::new(),
             tts_play_guard: crate::LatestRequestGuard::new(),
             tts_fallback_allowed: true,
@@ -817,7 +815,6 @@ impl AppState {
             wordbook_pending_known: HashSet::new(),
             roleplay_session_guard: crate::LatestRequestGuard::new(),
             roleplay_turn_guard: crate::LatestRequestGuard::new(),
-            guided_warmup_last_rated_card: None,
             standalone_last_rated_card: None,
             review_answer_shown: false,
             review_session_done: 0,
@@ -858,7 +855,7 @@ impl AppState {
             review_is_recording: false,
             review_recording_elapsed_ms: 0,
             review_last_recording_path: None,
-            active_recording_kind: None,
+            recording_owner: None,
             review_recall: ActiveRecallState::default(),
             wordbook_study: WordbookStudyState::default(),
             recording_level: 0.0,
@@ -1237,26 +1234,70 @@ impl AppState {
                 self.listening_is_playing = playing;
                 dirty = true;
             }
-            if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
-                if self.speaking_is_recording {
-                    self.speaking_is_recording = false;
-                    self.speaking_recording_elapsed_ms = 0;
-                    dirty = true;
+            match self.recording_owner {
+                Some(RecordingOwner::Shadowing) => {
+                    if self.speaking_is_recording {
+                        self.speaking_is_recording = false;
+                        self.speaking_recording_elapsed_ms = 0;
+                        dirty = true;
+                    }
                 }
-            } else if self.route == NavRoute::ReviewQueue {
-                if recording != self.review_is_recording
-                    || elapsed != self.review_recording_elapsed_ms
-                {
-                    self.review_is_recording = recording;
-                    self.review_recording_elapsed_ms = elapsed;
-                    dirty = true;
+                Some(RecordingOwner::Recall(crate::review::RecallHost::GuidedWarmup)) => {
+                    if let Some(gs) = self.guided.as_mut()
+                        && (recording != gs.recall.is_recording
+                            || elapsed != gs.recall.recording_elapsed_ms)
+                    {
+                        gs.recall.is_recording = recording;
+                        gs.recall.recording_elapsed_ms = elapsed;
+                        dirty = true;
+                    }
                 }
-            } else if recording != self.speaking_is_recording
-                || elapsed != self.speaking_recording_elapsed_ms
-            {
-                self.speaking_is_recording = recording;
-                self.speaking_recording_elapsed_ms = elapsed;
-                dirty = true;
+                Some(
+                    RecordingOwner::Recall(crate::review::RecallHost::StandaloneReview)
+                    | RecordingOwner::ReviewSpeaking,
+                ) => {
+                    if recording != self.review_is_recording
+                        || elapsed != self.review_recording_elapsed_ms
+                    {
+                        self.review_is_recording = recording;
+                        self.review_recording_elapsed_ms = elapsed;
+                        dirty = true;
+                    }
+                }
+                Some(
+                    RecordingOwner::SpeakingPractice
+                    | RecordingOwner::Roleplay
+                    | RecordingOwner::GuidedSpeaking,
+                ) => {
+                    if recording != self.speaking_is_recording
+                        || elapsed != self.speaking_recording_elapsed_ms
+                    {
+                        self.speaking_is_recording = recording;
+                        self.speaking_recording_elapsed_ms = elapsed;
+                        dirty = true;
+                    }
+                }
+                None => {
+                    if !recording {
+                        if self.speaking_is_recording || self.speaking_recording_elapsed_ms != 0 {
+                            self.speaking_is_recording = false;
+                            self.speaking_recording_elapsed_ms = 0;
+                            dirty = true;
+                        }
+                        if self.review_is_recording || self.review_recording_elapsed_ms != 0 {
+                            self.review_is_recording = false;
+                            self.review_recording_elapsed_ms = 0;
+                            dirty = true;
+                        }
+                        if let Some(gs) = self.guided.as_mut()
+                            && (gs.recall.is_recording || gs.recall.recording_elapsed_ms != 0)
+                        {
+                            gs.recall.is_recording = false;
+                            gs.recall.recording_elapsed_ms = 0;
+                            dirty = true;
+                        }
+                    }
+                }
             }
             if playing || recording || tts_active {
                 tx.wake_after(Duration::from_millis(50));
@@ -1268,7 +1309,7 @@ impl AppState {
             dirty = true;
         }
         if let Some(err_msg) = recorder_failure {
-            self.active_recording_kind = None;
+            let prev_owner = self.recording_owner.take();
             if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
                 self.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
                 self.shadowing.recording_elapsed_ms = 0;
@@ -1277,17 +1318,34 @@ impl AppState {
             self.speaking_recording_elapsed_ms = 0;
             self.review_is_recording = false;
             self.review_recording_elapsed_ms = 0;
+            let mut failed_warmup_path = None;
+            if let Some(gs) = self.guided.as_mut() {
+                gs.recall.is_recording = false;
+                gs.recall.recording_elapsed_ms = 0;
+                if prev_owner
+                    == Some(RecordingOwner::Recall(
+                        crate::review::RecallHost::GuidedWarmup,
+                    ))
+                {
+                    failed_warmup_path = gs.recall.voice_audio_path.take();
+                }
+            }
+            self.reclaim_unreferenced_owned_recordings(failed_warmup_path);
             self.recording_level = 0.0;
             self.recorder_starting = false;
             self.messages
                 .error(format!("无法启动麦克风录音：{err_msg}"));
             dirty = true;
         } else if let Some((reason, saved_res)) = recorder_interrupted {
-            self.active_recording_kind = None;
+            self.recording_owner = None;
             self.speaking_is_recording = false;
             self.speaking_recording_elapsed_ms = 0;
             self.review_is_recording = false;
             self.review_recording_elapsed_ms = 0;
+            if let Some(gs) = self.guided.as_mut() {
+                gs.recall.is_recording = false;
+                gs.recall.recording_elapsed_ms = 0;
+            }
             self.recording_level = 0.0;
             self.recorder_starting = false;
             if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
@@ -1564,6 +1622,7 @@ impl AppState {
                 self.rebuild_review_queue_if_idle();
                 self.sync_wordbook_quiz_for_current();
                 self.prune_review_queue_to_existing_cards();
+                self.prune_guided_recall_to_existing_cards();
                 self.snapshot_seq = self.snapshot_seq.saturating_add(1);
             }
             AppEvent::CardsAndStatsRefreshed(snap) => {
@@ -1597,6 +1656,7 @@ impl AppState {
                 }
                 self.rebuild_review_queue_if_idle();
                 self.prune_review_queue_to_existing_cards();
+                self.prune_guided_recall_to_existing_cards();
             }
             AppEvent::MistakesRefreshed(snap) => {
                 if snap.refresh_id < self.last_applied_mistakes_refresh_id {
@@ -1724,7 +1784,6 @@ impl AppState {
                 captured_mistake,
             } => {
                 self.review_rating_pending.remove(&card_id);
-                self.guided_rate_snapshots.remove(&card_id);
                 if from_review_queue && self.review_queue.iter().any(|c| c.id == card_id) {
                     self.review_queue.retain(|c| c.id != card_id);
                     if let Some(card) = requeue_card {
@@ -1754,14 +1813,67 @@ impl AppState {
                 self.review_rating_pending.remove(&card_id);
                 self.logger
                     .error(&format!("复习评分写库失败 (card={card_id}): {message}"));
-                if let Some(snap) = self.guided_rate_snapshots.remove(&card_id) {
-                    self.apply_guided_warmup_rate_rollback(snap);
-                    self.messages
-                        .error(format!("热身评分保存失败，已恢复本题，请重试：{message}"));
-                } else {
-                    self.messages
-                        .error(format!("评分保存失败，本题未提交，请重试：{message}"));
-                }
+                self.messages
+                    .error(format!("评分保存失败，本题未提交，请重试：{message}"));
+            }
+            AppEvent::RatingSettled {
+                host,
+                card_id,
+                session_epoch,
+                attempt_id,
+                applied_optimistically: _,
+                captured_mistake,
+                result,
+            } => {
+                self.apply_recall_rating_settled(
+                    host,
+                    card_id,
+                    session_epoch,
+                    attempt_id,
+                    captured_mistake,
+                    result,
+                );
+            }
+            AppEvent::RecallVoiceTranscribed {
+                host,
+                session_epoch,
+                seq,
+                card_id,
+                audio_path,
+                transcript,
+            } => {
+                self.apply_recall_voice_transcribed(
+                    host,
+                    session_epoch,
+                    seq,
+                    card_id,
+                    audio_path,
+                    transcript,
+                );
+            }
+            AppEvent::RecallAsrCancelled {
+                host,
+                session_epoch,
+                seq,
+            } => {
+                self.apply_recall_asr_cancelled(host, session_epoch, seq);
+            }
+            AppEvent::RecallVoiceTranscribeFailed {
+                host,
+                session_epoch,
+                seq,
+                card_id,
+                message,
+                retryable,
+            } => {
+                self.apply_recall_voice_failed(
+                    host,
+                    session_epoch,
+                    seq,
+                    card_id,
+                    message,
+                    retryable,
+                );
             }
             AppEvent::VocabUpdated {
                 item_id,
@@ -2384,7 +2496,11 @@ impl AppState {
                 transcript,
                 asr_seq,
             } => {
-                if !self.asr_guided.is_active(asr_seq) {
+                let active = self
+                    .guided
+                    .as_ref()
+                    .is_some_and(|gs| gs.recall.voice_slot.is_active(asr_seq));
+                if !active {
                     self.reclaim_unreferenced_owned_recordings([audio_path]);
                     return;
                 }
@@ -2792,12 +2908,6 @@ impl AppState {
                 if scope == ErrorScope::Guided
                     && let Some(gs) = self.guided.as_mut()
                 {
-                    if gs.warmup_voice_status.is_loading() {
-                        gs.warmup_voice_status = AsyncStatus::Error {
-                            message: message.clone(),
-                            retryable,
-                        };
-                    }
                     if gs.speaking_asr_status.is_loading() {
                         gs.speaking_asr_status = AsyncStatus::Error {
                             message: message.clone(),
@@ -3583,15 +3693,18 @@ impl AppState {
         if self.route != route {
             self.asr_shadowing.cancel();
         }
+        let warmup_recording = self.guided.as_ref().is_some_and(|g| g.recall.is_recording);
         if self.route != route
             && (self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording
                 || self.speaking_is_recording
-                || self.review_is_recording)
+                || self.review_is_recording
+                || warmup_recording
+                || self.recording_owner.is_some())
         {
             if let Ok(mut hybrid) = self.hybrid_audio.lock() {
                 hybrid.audio_mut().cancel_recording();
             }
-            self.active_recording_kind = None;
+            let prev_owner = self.recording_owner.take();
             if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
                 self.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
                 self.shadowing.recording_elapsed_ms = 0;
@@ -3600,6 +3713,19 @@ impl AppState {
             self.speaking_recording_elapsed_ms = 0;
             self.review_is_recording = false;
             self.review_recording_elapsed_ms = 0;
+            let mut aborted_warmup_path = None;
+            if let Some(gs) = self.guided.as_mut() {
+                gs.recall.is_recording = false;
+                gs.recall.recording_elapsed_ms = 0;
+                if prev_owner
+                    == Some(RecordingOwner::Recall(
+                        crate::review::RecallHost::GuidedWarmup,
+                    ))
+                {
+                    aborted_warmup_path = gs.recall.voice_audio_path.take();
+                }
+            }
+            self.reclaim_unreferenced_owned_recordings(aborted_warmup_path);
             self.recording_level = 0.0;
             self.recorder_starting = false;
         }
@@ -4687,7 +4813,7 @@ impl AppState {
             None => audio.start_recording(&out),
         };
         res.map_err(|e| e.to_string())?;
-        self.active_recording_kind = Some(ActiveRecordingKind::SpeakingPractice);
+        self.recording_owner = Some(RecordingOwner::SpeakingPractice);
         self.speaking_is_recording = true;
         self.speaking_recording_elapsed_ms = 0;
         let old_audio = self.speaking_last_audio_path.replace(out.clone());
@@ -4707,7 +4833,7 @@ impl AppState {
                 .stop_recording()
                 .map_err(|e| e.to_string())?
         };
-        self.active_recording_kind = None;
+        self.recording_owner = None;
         self.speaking_is_recording = false;
         self.speaking_recording_elapsed_ms = 0;
         self.recording_level = 0.0;
@@ -4729,7 +4855,7 @@ impl AppState {
                 .lock()
                 .map_err(|e| e.to_string())
                 .and_then(|mut h| h.audio_mut().stop_recording().map_err(|e| e.to_string()));
-            self.active_recording_kind = None;
+            self.recording_owner = None;
             self.speaking_is_recording = false;
             self.speaking_recording_elapsed_ms = 0;
             self.recorder_starting = false;
@@ -4755,7 +4881,7 @@ impl AppState {
                 });
             match start_res {
                 Ok(()) => {
-                    self.active_recording_kind = Some(ActiveRecordingKind::Roleplay);
+                    self.recording_owner = Some(RecordingOwner::Roleplay);
                     self.speaking_is_recording = true;
                     self.speaking_recording_elapsed_ms = 0;
                     self.recording_level = 0.0;
@@ -4788,9 +4914,9 @@ impl AppState {
         saved_path: PathBuf,
         max_duration: Option<Duration>,
     ) {
-        let kind = self.active_recording_kind.take().or_else(|| {
+        let kind = self.recording_owner.take().or_else(|| {
             if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
-                Some(ActiveRecordingKind::Shadowing)
+                Some(RecordingOwner::Shadowing)
             } else {
                 None
             }
@@ -4799,6 +4925,10 @@ impl AppState {
         self.speaking_recording_elapsed_ms = 0;
         self.review_is_recording = false;
         self.review_recording_elapsed_ms = 0;
+        if let Some(gs) = self.guided.as_mut() {
+            gs.recall.is_recording = false;
+            gs.recall.recording_elapsed_ms = 0;
+        }
         self.recording_level = 0.0;
         self.recorder_starting = false;
         if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
@@ -4810,43 +4940,43 @@ impl AppState {
             max_duration.unwrap_or(english_audio::DEFAULT_MAX_RECORDING_DURATION),
         );
         match kind {
-            Some(ActiveRecordingKind::Shadowing) => {
+            Some(RecordingOwner::Shadowing) => {
                 self.finalize_shadowing_recording(saved_path);
                 self.messages.warning(format!(
                     "已达到单次录音时长上限（{limit_label}），已自动停止并开始声学分析"
                 ));
             }
-            Some(ActiveRecordingKind::SpeakingPractice) => {
+            Some(RecordingOwner::SpeakingPractice) => {
                 self.finish_speaking_recording(saved_path);
                 self.messages.warning(format!(
                     "已达到单次录音时长上限（{limit_label}），已自动停止并提交转写与分析"
                 ));
             }
-            Some(ActiveRecordingKind::Roleplay) => {
+            Some(RecordingOwner::Roleplay) => {
                 self.finish_roleplay_recording(saved_path, true);
                 self.messages.warning(format!(
                     "已达到单次录音时长上限（{limit_label}），已自动停止并保存录音"
                 ));
             }
-            Some(ActiveRecordingKind::GuidedSpeaking) => {
+            Some(RecordingOwner::GuidedSpeaking) => {
                 self.finish_guided_speaking_recording(saved_path, true);
                 self.messages.warning(format!(
                     "已达到单次录音时长上限（{limit_label}），已自动停止并保存录音"
                 ));
             }
-            Some(ActiveRecordingKind::GuidedWarmup) => {
+            Some(RecordingOwner::Recall(crate::review::RecallHost::GuidedWarmup)) => {
                 self.finish_guided_warmup_recording(saved_path, true);
                 self.messages.warning(format!(
                     "已达到单次录音时长上限（{limit_label}），已自动停止并保存录音"
                 ));
             }
-            Some(ActiveRecordingKind::ReviewVoice) => {
+            Some(RecordingOwner::Recall(crate::review::RecallHost::StandaloneReview)) => {
                 self.finish_review_voice_recording(saved_path, true);
                 self.messages.warning(format!(
                     "已达到单次录音时长上限（{limit_label}），已自动停止并保存录音"
                 ));
             }
-            Some(ActiveRecordingKind::ReviewSpeaking) => {
+            Some(RecordingOwner::ReviewSpeaking) => {
                 let old_rec = self.review_last_recording_path.replace(saved_path);
                 self.reclaim_unreferenced_owned_recordings(old_rec);
                 self.messages.warning(format!(
@@ -5256,7 +5386,7 @@ impl AppState {
                 .lock()
                 .map_err(|e| e.to_string())
                 .and_then(|mut h| h.audio_mut().stop_recording().map_err(|e| e.to_string()));
-            self.active_recording_kind = None;
+            self.recording_owner = None;
             match res {
                 Ok(path) => {
                     self.review_is_recording = false;
@@ -5288,7 +5418,7 @@ impl AppState {
                 });
             match res {
                 Ok(()) => {
-                    self.active_recording_kind = Some(ActiveRecordingKind::ReviewSpeaking);
+                    self.recording_owner = Some(RecordingOwner::ReviewSpeaking);
                     self.review_is_recording = true;
                     self.review_recording_elapsed_ms = 0;
                     let old_rec = self.review_last_recording_path.replace(out);

@@ -3,6 +3,7 @@ use english_core::{
 };
 use rune::{Key, KeyEvent, Tx};
 
+use crate::review::RecallHost;
 use crate::state::{AppState, LibraryTab, NavRoute, PracticeTab, SegmentPracticeStatus};
 use crate::state_v2::graded_listening_choice_options;
 use crate::wordbook_study::WordbookQuizMode;
@@ -36,14 +37,16 @@ impl AppState {
         }
 
         match self.route {
-            NavRoute::ReviewQueue => self.handle_review_shortcut(&ev.key),
+            NavRoute::ReviewQueue => {
+                self.handle_recall_shortcut(RecallHost::StandaloneReview, &ev.key)
+            }
             NavRoute::GuidedSession => {
                 let on_warmup = self
                     .guided
                     .as_ref()
                     .is_some_and(|g| g.session.current_step() == Some(&GuidedStep::WarmupReview));
                 if on_warmup {
-                    self.handle_guided_warmup_shortcut(&ev.key)
+                    self.handle_recall_shortcut(RecallHost::GuidedWarmup, &ev.key)
                 } else {
                     false
                 }
@@ -61,23 +64,70 @@ impl AppState {
         }
     }
 
-    fn handle_review_shortcut(&mut self, key: &Key) -> bool {
-        if self.current_review.is_none() {
+    fn handle_recall_shortcut(&mut self, host: RecallHost, key: &Key) -> bool {
+        let Some((drill_kind, evaluated, is_incorrect, suggested, can_rate)) = (match host {
+            RecallHost::GuidedWarmup => self.guided.as_ref().and_then(|gs| {
+                let ch = gs.recall.challenge.as_ref()?;
+                let suggested = gs
+                    .recall
+                    .attempt
+                    .as_ref()
+                    .map(|a| a.suggested_rating(gs.recall.hint_level > 0))
+                    .unwrap_or(Rating::Good);
+                let is_incorrect = matches!(
+                    gs.recall.attempt,
+                    Some(english_core::WarmupEvalOutcome::Incorrect { .. })
+                );
+                Some((
+                    Some(ch.drill_kind),
+                    gs.recall.answer_shown,
+                    is_incorrect,
+                    suggested,
+                    gs.recall.can_rate_current(),
+                ))
+            }),
+            RecallHost::StandaloneReview => self.current_review.as_ref().map(|card| {
+                let drill_kind = self.review_recall.challenge.as_ref().map(|c| c.drill_kind);
+                let suggested = self
+                    .review_recall
+                    .attempt
+                    .as_ref()
+                    .map(|a| a.suggested_rating(self.review_recall.hint_level > 0))
+                    .unwrap_or(Rating::Good);
+                let is_incorrect = matches!(
+                    self.review_recall.attempt,
+                    Some(english_core::WarmupEvalOutcome::Incorrect { .. })
+                );
+                let can_rate = !(self.standalone_last_rated_card == Some(card.id)
+                    && self.review_rating_pending.contains(&card.id));
+                (
+                    drill_kind,
+                    self.review_answer_shown,
+                    is_incorrect,
+                    suggested,
+                    can_rate,
+                )
+            }),
+        }) else {
             return false;
-        }
-        let drill_kind = self.review_recall.challenge.as_ref().map(|c| c.drill_kind);
-        let evaluated = self.review_answer_shown;
+        };
 
         match key {
             Key::Text(t) if t == " " => {
-                self.review_play_audio();
+                match host {
+                    RecallHost::GuidedWarmup => self.guided_warmup_play_audio(),
+                    RecallHost::StandaloneReview => self.review_play_audio(),
+                }
                 true
             }
             Key::Text(t) if !evaluated && drill_kind == Some(WarmupDrillKind::Choice) => {
                 let Some(idx) = parse_choice_key(t) else {
                     return false;
                 };
-                self.review_choose_option(idx);
+                match host {
+                    RecallHost::GuidedWarmup => self.guided_warmup_choose_option(idx),
+                    RecallHost::StandaloneReview => self.review_choose_option(idx),
+                }
                 true
             }
             Key::Text(t)
@@ -85,106 +135,45 @@ impl AppState {
                     && drill_kind == Some(WarmupDrillKind::Typing)
                     && t.eq_ignore_ascii_case("h") =>
             {
-                self.review_request_hint();
-                true
-            }
-            Key::Enter if !evaluated => {
-                self.review_reveal_answer();
-                true
-            }
-            Key::Text(t) if evaluated => {
-                if t.eq_ignore_ascii_case("r")
-                    && matches!(
-                        self.review_recall.attempt,
-                        Some(english_core::WarmupEvalOutcome::Incorrect { .. })
-                    )
-                {
-                    self.review_retry_current();
-                    return true;
+                match host {
+                    RecallHost::GuidedWarmup => self.guided_warmup_request_hint(),
+                    RecallHost::StandaloneReview => self.review_request_hint(),
                 }
-                let Some(rating) = parse_rating_key(t) else {
-                    return false;
-                };
-                self.rate_current_card(rating);
-                true
-            }
-            Key::Enter if evaluated => {
-                let suggested = self
-                    .review_recall
-                    .attempt
-                    .as_ref()
-                    .map(|a| a.suggested_rating(self.review_recall.hint_level > 0))
-                    .unwrap_or(Rating::Good);
-                self.rate_current_card(suggested);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn handle_guided_warmup_shortcut(&mut self, key: &Key) -> bool {
-        let Some((drill_kind, evaluated, hint_level, is_incorrect, suggested)) =
-            self.guided.as_ref().and_then(|gs| {
-                let ch = gs.warmup_challenge.as_ref()?;
-                let suggested = gs
-                    .warmup_attempt
-                    .as_ref()
-                    .map(|a| a.suggested_rating(gs.warmup_hint_level > 0))
-                    .unwrap_or(Rating::Good);
-                let is_incorrect = matches!(
-                    gs.warmup_attempt,
-                    Some(english_core::WarmupEvalOutcome::Incorrect { .. })
-                );
-                Some((
-                    ch.drill_kind,
-                    gs.warmup_answer_shown,
-                    gs.warmup_hint_level,
-                    is_incorrect,
-                    suggested,
-                ))
-            })
-        else {
-            return false;
-        };
-        let _ = hint_level;
-
-        match key {
-            Key::Text(t) if t == " " => {
-                self.guided_warmup_play_audio();
-                true
-            }
-            Key::Text(t) if !evaluated && drill_kind == WarmupDrillKind::Choice => {
-                let Some(idx) = parse_choice_key(t) else {
-                    return false;
-                };
-                self.guided_warmup_choose_option(idx);
-                true
-            }
-            Key::Text(t)
-                if !evaluated
-                    && drill_kind == WarmupDrillKind::Typing
-                    && t.eq_ignore_ascii_case("h") =>
-            {
-                self.guided_warmup_request_hint();
                 true
             }
             Key::Enter if !evaluated => {
-                self.guided_warmup_reveal_answer();
+                match host {
+                    RecallHost::GuidedWarmup => self.guided_warmup_reveal_answer(),
+                    RecallHost::StandaloneReview => self.review_reveal_answer(),
+                }
                 true
             }
             Key::Text(t) if evaluated => {
                 if t.eq_ignore_ascii_case("r") && is_incorrect {
-                    self.guided_warmup_retry_current();
+                    match host {
+                        RecallHost::GuidedWarmup => self.guided_warmup_retry_current(),
+                        RecallHost::StandaloneReview => self.review_retry_current(),
+                    }
                     return true;
                 }
                 let Some(rating) = parse_rating_key(t) else {
                     return false;
                 };
-                self.guided_rate_warmup_card(rating);
+                if can_rate {
+                    match host {
+                        RecallHost::GuidedWarmup => self.guided_rate_warmup_card(rating),
+                        RecallHost::StandaloneReview => self.rate_current_card(rating),
+                    }
+                }
                 true
             }
             Key::Enter if evaluated => {
-                self.guided_rate_warmup_card(suggested);
+                if can_rate {
+                    match host {
+                        RecallHost::GuidedWarmup => self.guided_rate_warmup_card(suggested),
+                        RecallHost::StandaloneReview => self.rate_current_card(suggested),
+                    }
+                }
                 true
             }
             _ => false,

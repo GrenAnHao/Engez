@@ -193,13 +193,22 @@ impl AppState {
     }
 
     pub(crate) fn stop_review_recording_if_active(&mut self) {
-        if self.review_is_recording {
+        if self.review_is_recording
+            || matches!(
+                self.recording_owner,
+                Some(
+                    crate::state::RecordingOwner::Recall(
+                        crate::review::RecallHost::StandaloneReview
+                    ) | crate::state::RecordingOwner::ReviewSpeaking
+                )
+            )
+        {
             let abandoned = self
                 .hybrid_audio
                 .lock()
                 .ok()
                 .and_then(|mut hybrid| hybrid.audio_mut().stop_recording().ok());
-            self.active_recording_kind = None;
+            self.recording_owner = None;
             self.review_is_recording = false;
             self.review_recording_elapsed_ms = 0;
             self.recording_level = 0.0;
@@ -246,7 +255,9 @@ impl AppState {
             };
             res.map_err(|e| e.to_string())?;
         }
-        self.active_recording_kind = Some(crate::state::ActiveRecordingKind::ReviewVoice);
+        self.recording_owner = Some(crate::state::RecordingOwner::Recall(
+            crate::review::RecallHost::StandaloneReview,
+        ));
         self.review_is_recording = true;
         self.review_recording_elapsed_ms = 0;
         self.recording_level = 0.0;
@@ -270,7 +281,7 @@ impl AppState {
                     .stop_recording()
                     .map_err(|e| e.to_string())
             });
-        self.active_recording_kind = None;
+        self.recording_owner = None;
         self.review_is_recording = false;
         self.review_recording_elapsed_ms = 0;
         self.recording_level = 0.0;

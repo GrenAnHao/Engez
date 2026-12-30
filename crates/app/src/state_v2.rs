@@ -15,20 +15,22 @@ use english_core::{
     Card, CardType, CefrLevel, CurriculumUnit, DialogueMode, DialogueRole, DialogueSession,
     DialogueTurn, DictationDiff, ExerciseKind, GuidedSession, GuidedStep, Item, ItemKind,
     LearnerGoal, LearnerProfile, LexiconEntry, ListeningCardFront, ListeningDrillKind, Mistake,
-    MistakeSource, PlacementEngine, PlacementResult, Rating, Review, RoleplayScenario,
-    SpeakingPromptCheck, StageProfile, TtsMode, UnitExercise, UnitKeyExpression, UnitLine,
-    UnitOrigin, UnitPayload, UnitProgress, UnitSpeakingPrompt, UnitStage, UserWordState,
-    WarmupChallenge, WarmupEvalOutcome, WarmupModePreference, WordFamiliarity,
-    build_guided_session, build_warmup_challenge, check_warmup_choice, check_warmup_typing,
-    check_warmup_voice, compare_dictation, estimate_vocab_from_counts, evaluate_speaking_response,
-    normalize_tokens, schedule, select_next_recommended_unit_by_progress,
+    MistakeSource, PlacementEngine, PlacementResult, Rating, RoleplayScenario, SpeakingPromptCheck,
+    StageProfile, TtsMode, UnitExercise, UnitKeyExpression, UnitLine, UnitOrigin, UnitPayload,
+    UnitProgress, UnitSpeakingPrompt, UnitStage, UserWordState, WarmupModePreference,
+    WordFamiliarity, build_guided_session, compare_dictation, estimate_vocab_from_counts,
+    evaluate_speaking_response, normalize_tokens, select_next_recommended_unit_by_progress,
 };
 use rune::{FakeMicrophone, TextEdit};
 use uuid::Uuid;
 
 use crate::events::{AppEvent, AsyncStatus, ErrorScope};
+use crate::review::{
+    PersistRatingOutcome, RatingPersistJob, RecallContext, RecallHost, RecallPolicy, RecallSession,
+};
 use crate::state::{
-    AppState, GrowthTab, LibraryTab, NavRoute, PracticeTab, SegmentPracticeStatus, now_utc_ms,
+    AppState, GrowthTab, LibraryTab, NavRoute, PracticeTab, RecordingOwner, SegmentPracticeStatus,
+    now_utc_ms,
 };
 
 #[derive(Debug, Clone)]
@@ -194,21 +196,18 @@ pub fn resolve_exercise_compare_target(ex: &UnitExercise, user_answer: &str) -> 
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct WarmupAdvanceRollback {
+    pub prev_step_idx: usize,
+    pub advanced_step_idx: usize,
+    pub previous_unit_progress: Option<UnitProgress>,
+}
+
+#[derive(Debug, Clone)]
 pub struct GuidedSessionState {
     pub session: GuidedSession,
     pub unit: CurriculumUnit,
-    pub warmup_queue: Vec<Card>,
-    pub warmup_answer_shown: bool,
-    pub warmup_done: usize,
-    pub warmup_mode_pref: WarmupModePreference,
-    pub warmup_challenge: Option<WarmupChallenge>,
-    pub warmup_input_edit: TextEdit,
-    pub warmup_selected_choice: Option<usize>,
-    pub warmup_hint_level: u8,
-    pub warmup_attempt: Option<WarmupEvalOutcome>,
-    pub warmup_voice_audio_path: Option<PathBuf>,
-    pub warmup_voice_status: AsyncStatus<String>,
-    pub warmup_card_started_at_ms: i64,
+    pub recall: RecallSession,
+    pub(crate) warmup_advance_rollback: Option<WarmupAdvanceRollback>,
     pub show_translation: bool,
     pub exercise_idx: usize,
     pub exercise_results: HashMap<String, GuidedExerciseOutcome>,
@@ -224,14 +223,6 @@ pub struct GuidedSessionState {
     pub lookup_popover: Option<WordLookupState>,
     pub words_added_count: usize,
     pub final_score: Option<i32>,
-}
-
-/// Snapshot captured before a guided warmup card is optimistically rated so a failed
-/// database write can restore the queue order, completion count, and session step exactly.
-#[derive(Debug, Clone)]
-pub struct GuidedWarmupRateSnapshot {
-    pub previous_gs: GuidedSessionState,
-    pub previous_unit_progress: Option<UnitProgress>,
 }
 
 impl GuidedSessionState {
@@ -1688,39 +1679,37 @@ impl AppState {
             return;
         };
         let stage = StageProfile::for_level(unit.cefr);
-        let session = build_guided_session(&self.plan, Some(&unit), unit.cefr, 8, now_utc_ms());
+        let now_ms = now_utc_ms();
+        let session = build_guided_session(&self.plan, Some(&unit), unit.cefr, 8, now_ms);
         let warmup_queue = session.warmup_cards.clone();
 
+        self.stop_warmup_recording_if_active();
+        self.stop_guided_speaking_recording_if_active();
         self.set_listening_material_rate(stage.default_rate as f32);
         self.set_tts_rate(stage.default_rate as f32);
         self.stop_all_audio();
-        let started_ms = now_utc_ms();
-        let old_guided_recordings: Vec<PathBuf> = self
-            .guided
-            .as_ref()
-            .into_iter()
-            .flat_map(|g| {
-                g.warmup_voice_audio_path
-                    .iter()
-                    .chain(g.speaking_last_audio_path.iter())
-                    .cloned()
-            })
-            .collect();
+
+        let mut old_guided_recordings = Vec::new();
+        if let Some(old) = self.guided.as_mut() {
+            old.recall.voice_slot.cancel();
+            old_guided_recordings.extend(old.recall.collect_all_recording_paths());
+            if let Some(p) = old.speaking_last_audio_path.clone() {
+                old_guided_recordings.push(p);
+            }
+        }
+
+        let epoch = self.next_recall_epoch();
+        let mut recall = RecallSession::new(RecallPolicy::guided_warmup_default());
+        let start_effects = {
+            let ctx = self.build_recall_context(Some(unit.id.as_str()), now_ms);
+            recall.start_queue(warmup_queue, epoch, &ctx)
+        };
+
         self.guided = Some(GuidedSessionState {
             session,
             unit: unit.clone(),
-            warmup_queue,
-            warmup_answer_shown: false,
-            warmup_done: 0,
-            warmup_mode_pref: WarmupModePreference::Auto,
-            warmup_challenge: None,
-            warmup_input_edit: TextEdit::default(),
-            warmup_selected_choice: None,
-            warmup_hint_level: 0,
-            warmup_attempt: None,
-            warmup_voice_audio_path: None,
-            warmup_voice_status: AsyncStatus::Idle,
-            warmup_card_started_at_ms: started_ms,
+            recall,
+            warmup_advance_rollback: None,
             show_translation: stage.show_translation_default,
             exercise_idx: 0,
             exercise_results: HashMap::new(),
@@ -1738,35 +1727,43 @@ impl AppState {
             final_score: None,
         });
         self.asr_guided.cancel();
+        self.execute_recall_effects(RecallHost::GuidedWarmup, start_effects);
         self.reclaim_unreferenced_owned_recordings(old_guided_recordings);
-        self.refresh_guided_warmup_challenge();
         self.navigate(NavRoute::GuidedSession);
         self.persist_unit_progress(unit.id, UnitStage::InProgress, None, 0, None);
     }
 
     pub fn exit_guided_session(&mut self) {
         self.stop_warmup_recording_if_active();
+        self.stop_guided_speaking_recording_if_active();
         self.stop_all_audio();
         self.asr_guided.cancel();
-        let old_guided_recordings: Vec<PathBuf> = self
-            .guided
-            .take()
-            .into_iter()
-            .flat_map(|g| {
-                g.warmup_voice_audio_path
-                    .into_iter()
-                    .chain(g.speaking_last_audio_path)
-            })
-            .collect();
+        let mut old_guided_recordings = Vec::new();
+        if let Some(mut old) = self.guided.take() {
+            old.recall.voice_slot.cancel();
+            old_guided_recordings.extend(old.recall.collect_all_recording_paths());
+            if let Some(p) = old.speaking_last_audio_path {
+                old_guided_recordings.push(p);
+            }
+        }
         self.reclaim_unreferenced_owned_recordings(old_guided_recordings);
         self.navigate(NavRoute::Learn);
     }
 
     pub fn guided_next_step(&mut self) {
+        self.guided_next_step_inner(false);
+    }
+
+    pub(crate) fn guided_next_step_inner(&mut self, from_warmup_auto: bool) {
         self.stop_warmup_recording_if_active();
+        self.stop_guided_speaking_recording_if_active();
         type ProgressSaveArgs = (String, UnitStage, Option<i32>, i32, Option<i64>);
         let mut save_args: Option<ProgressSaveArgs> = None;
         if let Some(gs) = self.guided.as_mut() {
+            if !from_warmup_auto {
+                gs.recall.mark_guided_post_warmup_progressed();
+                gs.warmup_advance_rollback = None;
+            }
             gs.lookup_popover = None;
             if gs.session.advance() {
                 let step = gs.session.current_step();
@@ -1818,7 +1815,10 @@ impl AppState {
 
     pub fn guided_prev_step(&mut self) {
         self.stop_warmup_recording_if_active();
+        self.stop_guided_speaking_recording_if_active();
         if let Some(gs) = self.guided.as_mut() {
+            gs.recall.mark_guided_post_warmup_progressed();
+            gs.warmup_advance_rollback = None;
             gs.lookup_popover = None;
             if gs.session.current_step_idx > 0 {
                 gs.session.current_step_idx -= 1;
@@ -1834,17 +1834,21 @@ impl AppState {
                 .iter()
                 .position(|st| *st == GuidedStep::UnitDrill)
         {
+            gs.recall.mark_guided_post_warmup_progressed();
+            gs.warmup_advance_rollback = None;
             gs.session.current_step_idx = pos;
         }
     }
 
     pub fn guided_switch_speaking_prompt(&mut self, next_idx: usize) {
-        self.stop_warmup_recording_if_active();
+        self.stop_guided_speaking_recording_if_active();
         self.asr_guided.cancel();
         let mut old_audio = None;
         if let Some(gs) = self.guided.as_mut()
             && next_idx < gs.unit.payload.speaking_prompts.len()
         {
+            gs.recall.mark_guided_post_warmup_progressed();
+            gs.warmup_advance_rollback = None;
             gs.speaking_idx = next_idx;
             gs.speaking_user_edit = TextEdit::default();
             old_audio = gs.speaking_last_audio_path.take();
@@ -1859,6 +1863,8 @@ impl AppState {
         let Some(gs) = self.guided.as_mut() else {
             return;
         };
+        gs.recall.mark_guided_post_warmup_progressed();
+        gs.warmup_advance_rollback = None;
         let Some(sp) = gs
             .unit
             .payload
@@ -1904,6 +1910,8 @@ impl AppState {
             return;
         }
         if let Some(gs) = self.guided.as_mut() {
+            gs.recall.mark_guided_post_warmup_progressed();
+            gs.warmup_advance_rollback = None;
             gs.speaking_ai_status = AsyncStatus::Loading("AI 正在点评你的表达与语法...".to_owned());
         }
         let ai = Arc::clone(&self.ai);
@@ -1929,57 +1937,77 @@ impl AppState {
     }
 
     pub fn guided_speaking_toggle_recording(&mut self) {
-        if self.speaking_is_recording {
-            let stop_res = self
-                .hybrid_audio
-                .lock()
-                .map_err(|e| e.to_string())
-                .and_then(|mut hybrid| {
-                    hybrid
-                        .audio_mut()
-                        .stop_recording()
-                        .map_err(|e| e.to_string())
-                });
-            self.active_recording_kind = None;
-            self.speaking_is_recording = false;
-            self.speaking_recording_elapsed_ms = 0;
-            self.recording_level = 0.0;
-            match stop_res {
-                Ok(path) => {
-                    self.finish_guided_speaking_recording(path, false);
-                }
-                Err(err) => {
-                    self.messages.error(format!("停止录音失败：{err}"));
-                }
+        let guided_speaking_recording = self.speaking_is_recording
+            && self.recording_owner == Some(RecordingOwner::GuidedSpeaking);
+        if guided_speaking_recording {
+            if let Err(err) = self.guided_speaking_stop_recording() {
+                self.messages.error(format!("停止录音失败：{err}"));
             }
-        } else if let Err(err) = self.paths.ensure_dirs() {
-            self.messages.error(format!("创建录音目录失败：{err}"));
-        } else {
-            let out = self.paths.next_recording_path();
-            let start_res = self
-                .hybrid_audio
-                .lock()
-                .map_err(|e| e.to_string())
-                .and_then(|mut hybrid| {
-                    hybrid
-                        .audio_mut()
-                        .start_recording(&out)
-                        .map_err(|e| e.to_string())
-                });
-            match start_res {
-                Ok(()) => {
-                    self.active_recording_kind =
-                        Some(crate::state::ActiveRecordingKind::GuidedSpeaking);
-                    self.speaking_is_recording = true;
-                    self.speaking_recording_elapsed_ms = 0;
-                    self.recording_level = 0.0;
-                    self.asr_guided.cancel();
-                }
-                Err(err) => {
-                    self.messages.error(format!("启动录音失败：{err}"));
-                }
-            }
+        } else if let Err(err) = self.guided_speaking_start_recording_inner(None) {
+            self.messages.error(err);
         }
+    }
+
+    pub fn guided_speaking_start_recording_with_fake(
+        &mut self,
+        mic: FakeMicrophone,
+    ) -> Result<PathBuf, String> {
+        self.guided_speaking_start_recording_inner(Some(mic))
+    }
+
+    fn guided_speaking_start_recording_inner(
+        &mut self,
+        fake: Option<FakeMicrophone>,
+    ) -> Result<PathBuf, String> {
+        self.stop_warmup_recording_if_active();
+        if let Some(gs) = self.guided.as_mut() {
+            gs.recall.mark_guided_post_warmup_progressed();
+            gs.warmup_advance_rollback = None;
+        }
+        self.paths
+            .ensure_dirs()
+            .map_err(|err| format!("创建录音目录失败：{err}"))?;
+        let out = self.paths.next_recording_path();
+        {
+            let mut hybrid = self
+                .hybrid_audio
+                .lock()
+                .map_err(|e| format!("启动录音失败：{e}"))?;
+            let audio = hybrid.audio_mut();
+            let res = match fake {
+                Some(mic) => audio.start_recording_with_fake(&out, mic),
+                None => audio.start_recording(&out),
+            };
+            res.map_err(|e| format!("启动录音失败：{e}"))?;
+        }
+        self.recording_owner = Some(RecordingOwner::GuidedSpeaking);
+        self.speaking_is_recording = true;
+        self.speaking_recording_elapsed_ms = 0;
+        self.recording_level = 0.0;
+        self.asr_guided.cancel();
+        Ok(out)
+    }
+
+    pub fn guided_speaking_stop_recording(&mut self) -> Result<PathBuf, String> {
+        let stop_res = self
+            .hybrid_audio
+            .lock()
+            .map_err(|e| e.to_string())
+            .and_then(|mut hybrid| {
+                hybrid
+                    .audio_mut()
+                    .stop_recording()
+                    .map_err(|e| e.to_string())
+            });
+        if self.recording_owner == Some(RecordingOwner::GuidedSpeaking) {
+            self.recording_owner = None;
+        }
+        self.speaking_is_recording = false;
+        self.speaking_recording_elapsed_ms = 0;
+        self.recording_level = 0.0;
+        let path = stop_res?;
+        self.finish_guided_speaking_recording(path.clone(), false);
+        Ok(path)
     }
 
     pub(crate) fn finish_guided_speaking_recording(&mut self, path: PathBuf, auto_stopped: bool) {
@@ -2065,198 +2093,153 @@ impl AppState {
         self.ai.has_asr_backend()
     }
 
-    fn stop_warmup_recording_if_active(&mut self) {
-        if self.speaking_is_recording {
+    pub(crate) fn stop_warmup_recording_if_active(&mut self) {
+        let warmup_active = self.recording_owner
+            == Some(RecordingOwner::Recall(RecallHost::GuidedWarmup))
+            || self.guided.as_ref().is_some_and(|g| g.recall.is_recording);
+        if warmup_active {
             let abandoned = self
                 .hybrid_audio
                 .lock()
                 .ok()
                 .and_then(|mut hybrid| hybrid.audio_mut().stop_recording().ok());
-            self.active_recording_kind = None;
-            self.speaking_is_recording = false;
-            self.speaking_recording_elapsed_ms = 0;
+            if self.recording_owner == Some(RecordingOwner::Recall(RecallHost::GuidedWarmup)) {
+                self.recording_owner = None;
+            }
+            self.recording_level = 0.0;
+            if let Some(gs) = self.guided.as_mut() {
+                gs.recall.is_recording = false;
+                gs.recall.recording_elapsed_ms = 0;
+            }
             if let Some(path) = abandoned {
                 self.detach_and_reclaim_abandoned_recording(path);
             }
         }
     }
 
-    fn refresh_guided_warmup_challenge(&mut self) {
-        self.asr_guided.cancel();
-        let old_warmup_audio = self
-            .guided
-            .as_mut()
-            .and_then(|gs| gs.warmup_voice_audio_path.take());
-        self.reclaim_unreferenced_owned_recordings(old_warmup_audio);
-        let items = &self.items;
-        let all_cards = &self.cards;
-        let lexicon = &self.builtin_lexicon;
-        let curriculum_units = &self.curriculum_units;
-        let Some(gs) = self.guided.as_mut() else {
-            return;
-        };
-        gs.warmup_input_edit = TextEdit::default();
-        gs.warmup_selected_choice = None;
-        gs.warmup_hint_level = 0;
-        gs.warmup_attempt = None;
-        gs.warmup_answer_shown = false;
-        gs.warmup_voice_status = AsyncStatus::Idle;
-        gs.warmup_card_started_at_ms = now_utc_ms();
-
-        let Some(card) = gs.warmup_queue.first() else {
-            gs.warmup_challenge = None;
-            return;
-        };
-        let item = items.iter().find(|it| it.id == card.item_id);
-        let mut unit_lines: Vec<String> = gs
-            .unit
-            .payload
-            .lines
-            .iter()
-            .map(|l| l.text.clone())
-            .collect();
-        if unit_lines.len() < 4 {
-            for u in curriculum_units {
-                if u.id != gs.unit.id {
-                    for l in &u.payload.lines {
-                        unit_lines.push(l.text.clone());
-                    }
-                }
-                if unit_lines.len() >= 12 {
-                    break;
-                }
+    pub(crate) fn stop_guided_speaking_recording_if_active(&mut self) {
+        let guided_speaking_active = self.recording_owner == Some(RecordingOwner::GuidedSpeaking);
+        if guided_speaking_active {
+            let abandoned = self
+                .hybrid_audio
+                .lock()
+                .ok()
+                .and_then(|mut hybrid| hybrid.audio_mut().stop_recording().ok());
+            self.recording_owner = None;
+            self.speaking_is_recording = false;
+            self.speaking_recording_elapsed_ms = 0;
+            self.recording_level = 0.0;
+            if let Some(path) = abandoned {
+                self.detach_and_reclaim_abandoned_recording(path);
             }
         }
-        let mut challenge = build_warmup_challenge(
-            card,
-            item,
-            all_cards,
-            lexicon,
-            &unit_lines,
-            gs.warmup_mode_pref,
-            gs.warmup_done,
-        );
-        crate::review_engine::enrich_warmup_challenge_lexicon(&mut challenge);
-        gs.warmup_challenge = Some(challenge);
+    }
+
+    pub(crate) fn prune_guided_recall_to_existing_cards(&mut self) {
+        let Some(unit_id) = self.guided.as_ref().map(|g| g.unit.id.clone()) else {
+            return;
+        };
+        let now_ms = now_utc_ms();
+        let effects = {
+            let items = &self.items;
+            let cards = &self.cards;
+            let builtin_lexicon = &self.builtin_lexicon;
+            let curriculum_units = &self.curriculum_units;
+            let desired_retention = self.profile.effective_desired_retention();
+            let ctx = RecallContext {
+                items,
+                cards,
+                builtin_lexicon,
+                curriculum_units,
+                current_unit_id: Some(unit_id.as_str()),
+                desired_retention,
+                now_ms,
+            };
+            let Some(gs) = self.guided.as_mut() else {
+                return;
+            };
+            gs.recall.prune_to_existing_cards(&ctx)
+        };
+        self.execute_recall_effects(RecallHost::GuidedWarmup, effects);
     }
 
     pub fn guided_set_warmup_mode(&mut self, pref: WarmupModePreference) {
         self.stop_warmup_recording_if_active();
-        if let Some(gs) = self.guided.as_mut() {
-            if gs.warmup_mode_pref == pref {
-                return;
-            }
-            gs.warmup_mode_pref = pref;
-        } else {
+        let Some(unit_id) = self.guided.as_ref().map(|g| g.unit.id.clone()) else {
             return;
-        }
-        self.refresh_guided_warmup_challenge();
+        };
+        let now_ms = now_utc_ms();
+        let effects = {
+            let items = &self.items;
+            let cards = &self.cards;
+            let builtin_lexicon = &self.builtin_lexicon;
+            let curriculum_units = &self.curriculum_units;
+            let desired_retention = self.profile.effective_desired_retention();
+            let ctx = RecallContext {
+                items,
+                cards,
+                builtin_lexicon,
+                curriculum_units,
+                current_unit_id: Some(unit_id.as_str()),
+                desired_retention,
+                now_ms,
+            };
+            let Some(gs) = self.guided.as_mut() else {
+                return;
+            };
+            gs.recall.set_mode(pref, &ctx)
+        };
+        self.execute_recall_effects(RecallHost::GuidedWarmup, effects);
     }
 
     pub fn guided_warmup_play_audio(&mut self) {
-        let Some((listening_front, english_target)) = self
+        let effects = self
             .guided
             .as_ref()
-            .and_then(|g| g.warmup_challenge.as_ref())
-            .map(|c| {
-                (
-                    c.meta.listening_front.clone(),
-                    c.meta.english_target.clone(),
-                )
-            })
-        else {
-            return;
-        };
-        if let Some(front) = listening_front
-            && !front.audio_path.trim().is_empty()
-        {
-            let path = PathBuf::from(&front.audio_path);
-            if path.is_file() {
-                let played = if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-                    let audio = hybrid.audio_mut();
-                    if audio.load_audio(&path).is_ok() {
-                        audio.set_rate(f64::from(self.listening_material_rate));
-                        audio.play_segment(front.start_ms, front.end_ms, false);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if played {
-                    self.stop_local_tts();
-                    self.listening_is_playing = true;
-                    return;
-                }
-            }
-        }
-        self.speak_english(&english_target);
+            .map(|g| g.recall.play_audio_effects())
+            .unwrap_or_default();
+        self.execute_recall_effects(RecallHost::GuidedWarmup, effects);
     }
 
     pub fn guided_warmup_choose_option(&mut self, option_idx: usize) {
-        let Some(gs) = self.guided.as_mut() else {
-            return;
-        };
-        if gs.warmup_attempt.is_some() {
-            return;
+        if let Some(gs) = self.guided.as_mut() {
+            gs.recall.choose_option(option_idx);
         }
-        let Some(choice) = gs.warmup_challenge.as_ref().and_then(|c| c.choice.as_ref()) else {
-            return;
-        };
-        if option_idx >= choice.options.len() {
-            return;
-        }
-        let outcome = check_warmup_choice(choice, option_idx);
-        gs.warmup_selected_choice = Some(option_idx);
-        gs.warmup_attempt = Some(outcome);
-        gs.warmup_answer_shown = true;
     }
 
     pub fn guided_warmup_submit_typing(&mut self) {
-        let Some((attempt, expected)) = self.guided.as_ref().and_then(|g| {
-            let ch = g.warmup_challenge.as_ref()?;
-            Some((
-                g.warmup_input_edit.text.clone(),
-                ch.meta.english_target.clone(),
-            ))
-        }) else {
-            return;
-        };
-        if attempt.trim().is_empty() {
-            self.messages.warning("请先输入你的答案后再核对");
-            return;
-        }
-        let outcome = check_warmup_typing(&expected, &attempt);
-        if let Some(gs) = self.guided.as_mut() {
-            gs.warmup_attempt = Some(outcome);
-            gs.warmup_answer_shown = true;
-        }
+        let effects = self
+            .guided
+            .as_mut()
+            .map(|gs| gs.recall.submit_typing())
+            .unwrap_or_default();
+        self.execute_recall_effects(RecallHost::GuidedWarmup, effects);
     }
 
     pub fn guided_warmup_request_hint(&mut self) {
         if let Some(gs) = self.guided.as_mut() {
-            gs.warmup_hint_level = gs.warmup_hint_level.saturating_add(1).min(2);
+            gs.recall.request_hint();
         }
     }
 
     pub fn guided_warmup_reveal_answer(&mut self) {
         self.stop_warmup_recording_if_active();
-        if let Some(gs) = self.guided.as_mut() {
-            gs.warmup_attempt = Some(WarmupEvalOutcome::GaveUp);
-            gs.warmup_answer_shown = true;
-        }
+        let effects = self
+            .guided
+            .as_mut()
+            .map(|gs| gs.recall.reveal_answer())
+            .unwrap_or_default();
+        self.execute_recall_effects(RecallHost::GuidedWarmup, effects);
     }
 
     pub fn guided_warmup_retry_current(&mut self) {
         self.stop_warmup_recording_if_active();
-        if let Some(gs) = self.guided.as_mut() {
-            gs.warmup_attempt = None;
-            gs.warmup_answer_shown = false;
-            gs.warmup_selected_choice = None;
-            gs.warmup_input_edit = TextEdit::default();
-            gs.warmup_voice_status = AsyncStatus::Idle;
-        }
+        let effects = self
+            .guided
+            .as_mut()
+            .map(|gs| gs.recall.retry())
+            .unwrap_or_default();
+        self.execute_recall_effects(RecallHost::GuidedWarmup, effects);
     }
 
     pub fn guided_warmup_start_recording(&mut self) -> Result<PathBuf, String> {
@@ -2277,11 +2260,12 @@ impl AppState {
         if self
             .guided
             .as_ref()
-            .and_then(|g| g.warmup_queue.first())
+            .and_then(|g| g.recall.target_card())
             .is_none()
         {
             return Err("当前没有待复习的热身卡片".to_owned());
         }
+        self.stop_guided_speaking_recording_if_active();
         self.paths.ensure_dirs().map_err(|e| e.to_string())?;
         let out = self.paths.next_recording_path();
         {
@@ -2293,102 +2277,58 @@ impl AppState {
             };
             res.map_err(|e| e.to_string())?;
         }
-        self.active_recording_kind = Some(crate::state::ActiveRecordingKind::GuidedWarmup);
-        self.speaking_is_recording = true;
-        self.speaking_recording_elapsed_ms = 0;
-        self.asr_guided.cancel();
-        let old_warmup = self.guided.as_mut().and_then(|gs| {
-            let prev = gs.warmup_voice_audio_path.replace(out.clone());
-            gs.warmup_voice_status = AsyncStatus::Idle;
-            gs.warmup_attempt = None;
-            prev
-        });
-        self.reclaim_unreferenced_owned_recordings(old_warmup);
+        self.recording_owner = Some(RecordingOwner::Recall(RecallHost::GuidedWarmup));
+        self.recording_level = 0.0;
+        let effects = self
+            .guided
+            .as_mut()
+            .map(|gs| gs.recall.begin_voice_recording(out.clone()))
+            .unwrap_or_default();
+        self.execute_recall_effects(RecallHost::GuidedWarmup, effects);
         Ok(out)
     }
 
     pub fn guided_warmup_stop_recording(&mut self) -> Result<PathBuf, String> {
-        let path = {
-            let mut hybrid = self.hybrid_audio.lock().map_err(|e| e.to_string())?;
-            hybrid
-                .audio_mut()
-                .stop_recording()
-                .map_err(|e| e.to_string())?
-        };
-        self.active_recording_kind = None;
-        self.speaking_is_recording = false;
-        self.speaking_recording_elapsed_ms = 0;
+        let stop_res = self
+            .hybrid_audio
+            .lock()
+            .map_err(|e| e.to_string())
+            .and_then(|mut hybrid| {
+                hybrid
+                    .audio_mut()
+                    .stop_recording()
+                    .map_err(|e| e.to_string())
+            });
+        if self.recording_owner == Some(RecordingOwner::Recall(RecallHost::GuidedWarmup)) {
+            self.recording_owner = None;
+        }
+        self.recording_level = 0.0;
+        if let Some(gs) = self.guided.as_mut() {
+            gs.recall.is_recording = false;
+            gs.recall.recording_elapsed_ms = 0;
+        }
+        let path = stop_res?;
         self.finish_guided_warmup_recording(path.clone(), false);
         Ok(path)
     }
 
     pub(crate) fn finish_guided_warmup_recording(&mut self, path: PathBuf, auto_stopped: bool) {
-        let card_id = self
-            .guided
-            .as_ref()
-            .and_then(|g| g.warmup_queue.first())
-            .map(|c| c.id);
         let asr_ok = self.warmup_asr_available();
-
-        if let Some(gs) = self.guided.as_mut() {
-            gs.warmup_voice_audio_path = Some(path.clone());
-            if asr_ok && card_id.is_some() {
-                gs.warmup_voice_status = AsyncStatus::Loading("正在识别你的英文发音...".to_owned());
-            } else {
-                gs.warmup_voice_status = AsyncStatus::Idle;
-                gs.warmup_attempt = Some(WarmupEvalOutcome::VoiceSelfCheck);
-                gs.warmup_answer_shown = true;
-            }
-        }
-
-        if asr_ok && let Some(card_id) = card_id {
-            let (asr_seq, asr_flag) = self.asr_guided.begin();
-            let ai = Arc::clone(&self.ai);
-            let tx = self.event_tx.clone();
-            let waker = self.waker.clone();
-            let path_for_task = path.clone();
-            self.runtime.spawn(async move {
-                match ai
-                    .transcribe_with_cancel(&path_for_task, Some(Arc::clone(&asr_flag)))
-                    .await
-                {
-                    Ok(transcript) if !asr_flag.load(std::sync::atomic::Ordering::SeqCst) => {
-                        let _ = tx.send(AppEvent::WarmupVoiceTranscribed {
-                            card_id,
-                            audio_path: path_for_task,
-                            transcript,
-                            asr_seq,
-                        });
-                    }
-                    Ok(_) | Err(english_ai::AiError::Cancelled) => {
-                        let _ = tx.send(AppEvent::AsrCancelled {
-                            scope: ErrorScope::Guided,
-                            seq: asr_seq,
-                        });
-                    }
-                    Err(err) => {
-                        let _ = tx.send(AppEvent::Error {
-                            scope: ErrorScope::Guided,
-                            message: err.to_string(),
-                            retryable: err.is_retryable(),
-                        });
-                    }
-                }
-                if let Some(w) = waker {
-                    w();
-                }
-            });
-        } else {
-            self.asr_guided.cancel();
-            if !auto_stopped {
-                self.messages
-                    .info("已完成本地录音，可回放自查并与示范发音对比");
-            }
-        }
+        let effects = self
+            .guided
+            .as_mut()
+            .map(|gs| {
+                gs.recall
+                    .apply_voice_recording_stopped(path, asr_ok, auto_stopped)
+            })
+            .unwrap_or_default();
+        self.execute_recall_effects(RecallHost::GuidedWarmup, effects);
     }
 
     pub fn guided_warmup_toggle_recording(&mut self) {
-        let res = if self.speaking_is_recording {
+        let warmup_recording = self.guided.as_ref().is_some_and(|g| g.recall.is_recording)
+            || self.recording_owner == Some(RecordingOwner::Recall(RecallHost::GuidedWarmup));
+        let res = if warmup_recording {
             self.guided_warmup_stop_recording()
         } else {
             self.guided_warmup_start_recording()
@@ -2399,31 +2339,19 @@ impl AppState {
     }
 
     pub fn guided_warmup_replay_recording(&mut self) {
-        let Some(path) = self
+        let Some(effect) = self
             .guided
             .as_ref()
-            .and_then(|g| g.warmup_voice_audio_path.clone())
+            .and_then(|g| g.recall.replay_recording_effect())
         else {
             return;
         };
-        self.stop_local_tts();
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            let audio = hybrid.audio_mut();
-            if let Err(e) = audio.load_audio(&path) {
-                self.messages.error(e.to_string());
-                return;
-            }
-            audio.set_rate(1.0);
-            audio.play();
-            self.listening_is_playing = true;
-        }
+        self.execute_recall_effects(RecallHost::GuidedWarmup, vec![effect]);
     }
 
     pub fn guided_warmup_use_voice_self_check(&mut self) {
         if let Some(gs) = self.guided.as_mut() {
-            gs.warmup_voice_status = AsyncStatus::Idle;
-            gs.warmup_attempt = Some(WarmupEvalOutcome::VoiceSelfCheck);
-            gs.warmup_answer_shown = true;
+            gs.recall.use_voice_self_check();
         }
     }
 
@@ -2433,160 +2361,86 @@ impl AppState {
         audio_path: PathBuf,
         transcript: String,
     ) {
-        let Some(gs) = self.guided.as_mut() else {
-            self.reclaim_unreferenced_owned_recordings([audio_path]);
-            return;
+        let effects = match self.guided.as_mut() {
+            Some(gs) => gs
+                .recall
+                .apply_voice_transcript_direct(card_id, audio_path, transcript),
+            None => vec![crate::review::RecallEffect::ReclaimRecordings(vec![
+                audio_path,
+            ])],
         };
-        if gs.warmup_queue.first().map(|c| c.id) != Some(card_id) {
-            self.reclaim_unreferenced_owned_recordings([audio_path]);
-            return;
-        }
-        let expected = gs
-            .warmup_challenge
-            .as_ref()
-            .map(|c| c.meta.english_target.clone())
-            .unwrap_or_default();
-        let outcome = check_warmup_voice(&expected, &transcript);
-        let old_audio = gs.warmup_voice_audio_path.replace(audio_path);
-        gs.warmup_voice_status = AsyncStatus::Ready(transcript);
-        gs.warmup_attempt = Some(outcome);
-        gs.warmup_answer_shown = true;
-        self.reclaim_unreferenced_owned_recordings(old_audio);
+        self.execute_recall_effects(RecallHost::GuidedWarmup, effects);
     }
 
     pub fn guided_rate_warmup_card(&mut self, rating: Rating) {
         self.stop_warmup_recording_if_active();
-        let Some((card, started_at_ms)) = self.guided.as_ref().and_then(|g| {
-            let c = g.warmup_queue.first()?.clone();
-            Some((c, g.warmup_card_started_at_ms))
-        }) else {
+        let Some(unit_id) = self.guided.as_ref().map(|g| g.unit.id.clone()) else {
             return;
         };
-        // Block repeat clicks/keys on the same still-pending prompt, while still allowing
-        // legitimate cycling through the queue (A -> B -> A) once another card was rated.
-        if self.guided_warmup_last_rated_card == Some(card.id)
-            && self.review_rating_pending.contains(&card.id)
-        {
-            return;
-        }
         let now_ms = now_utc_ms();
-        let outcome = match schedule(
-            &card,
-            rating,
-            now_ms,
-            self.profile.effective_desired_retention(),
-        ) {
-            Ok(out) => out,
-            Err(e) => {
-                self.messages.error(e.to_string());
-                return;
-            }
-        };
-        if let Some(gs) = self.guided.as_ref() {
-            let snapshot = GuidedWarmupRateSnapshot {
-                previous_gs: gs.clone(),
-                previous_unit_progress: self.unit_progress.get(&gs.unit.id).cloned(),
+        let effects = {
+            let items = &self.items;
+            let cards = &self.cards;
+            let builtin_lexicon = &self.builtin_lexicon;
+            let curriculum_units = &self.curriculum_units;
+            let desired_retention = self.profile.effective_desired_retention();
+            let ctx = RecallContext {
+                items,
+                cards,
+                builtin_lexicon,
+                curriculum_units,
+                current_unit_id: Some(unit_id.as_str()),
+                desired_retention,
+                now_ms,
             };
-            self.guided_rate_snapshots.insert(card.id, snapshot);
-        }
-        let review = Review {
-            id: Uuid::new_v4(),
-            card_id: card.id,
-            rating,
-            reviewed_at: now_ms,
-            elapsed_ms: Some((now_ms - started_at_ms).max(0)),
+            let Some(gs) = self.guided.as_mut() else {
+                return;
+            };
+            gs.recall.request_rate(rating, &ctx)
         };
-        let mut advance_after = false;
-        let requeue = rating == Rating::Again;
-        let updated_card = if requeue {
-            let mut c = card.clone();
-            c.due = outcome.next_due_ms;
-            c.stability = outcome.stability;
-            c.difficulty = outcome.difficulty;
-            c.reps = outcome.reps;
-            c.lapses = outcome.lapses;
-            c.last_review = Some(outcome.last_review);
-            Some(c)
-        } else {
-            None
-        };
-        if let Some(gs) = self.guided.as_mut() {
-            gs.warmup_queue.retain(|c| c.id != card.id);
-            gs.warmup_answer_shown = false;
-            if let Some(c) = updated_card {
-                gs.warmup_queue.push(c);
-                advance_after = false;
-            } else {
-                gs.warmup_done += 1;
-                advance_after = gs.warmup_queue.is_empty();
-            }
-        }
-        if requeue {
-            self.messages.info("已放回热身队尾，稍后再巩固一次");
-        }
-        if advance_after {
-            self.guided_next_step();
-        } else {
-            self.refresh_guided_warmup_challenge();
-        }
-        self.review_rating_pending.insert(card.id);
-        self.guided_warmup_last_rated_card = Some(card.id);
-        let card_id = card.id;
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-        self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> Result<i64, String> {
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                st.record_card_review_tx(&outcome, &review)
-                    .map_err(|e| e.to_string())?;
-                Ok(outcome.next_due_ms)
-            })
-            .await;
-            match res {
-                Ok(Ok(next_due_ms)) => {
-                    let _ = tx.send(AppEvent::CardRated {
-                        card_id,
-                        next_due_ms,
-                        requeue_card: None,
-                        from_review_queue: false,
-                        captured_mistake: None,
-                    });
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::CardRatingFailed { card_id, message });
-                }
-                Err(join_err) => {
-                    let _ = tx.send(AppEvent::CardRatingFailed {
-                        card_id,
-                        message: format!("热身评分后台任务异常：{join_err}"),
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
+        self.execute_recall_effects(RecallHost::GuidedWarmup, effects);
     }
 
-    pub(crate) fn apply_guided_warmup_rate_rollback(&mut self, snap: GuidedWarmupRateSnapshot) {
-        let unit_id = snap.previous_gs.unit.id.clone();
-        self.guided = Some(snap.previous_gs);
-        match snap.previous_unit_progress {
-            Some(progress) => {
-                self.unit_progress.insert(unit_id, progress);
-            }
-            None => {
-                self.unit_progress.remove(&unit_id);
-            }
-        }
-        self.refresh_guided_warmup_challenge();
+    /// Test helper: rates the current guided warm-up card using an injectable persistence closure
+    /// so failure settlement can be exercised deterministically without altering SQLite triggers.
+    pub fn guided_rate_warmup_card_with_persist<F>(&mut self, rating: Rating, persist_fn: F)
+    where
+        F: FnOnce(&RatingPersistJob) -> PersistRatingOutcome + Send + 'static,
+    {
+        self.stop_warmup_recording_if_active();
+        let Some(unit_id) = self.guided.as_ref().map(|g| g.unit.id.clone()) else {
+            return;
+        };
+        let now_ms = now_utc_ms();
+        let effects = {
+            let items = &self.items;
+            let cards = &self.cards;
+            let builtin_lexicon = &self.builtin_lexicon;
+            let curriculum_units = &self.curriculum_units;
+            let desired_retention = self.profile.effective_desired_retention();
+            let ctx = RecallContext {
+                items,
+                cards,
+                builtin_lexicon,
+                curriculum_units,
+                current_unit_id: Some(unit_id.as_str()),
+                desired_retention,
+                now_ms,
+            };
+            let Some(gs) = self.guided.as_mut() else {
+                return;
+            };
+            gs.recall.request_rate(rating, &ctx)
+        };
+        self.execute_recall_effects_with_persist(RecallHost::GuidedWarmup, effects, persist_fn);
     }
 
     pub fn guided_check_exercise(&mut self, ex_id: &str, user_answer: String) {
         let Some(gs) = self.guided.as_mut() else {
             return;
         };
+        gs.recall.mark_guided_post_warmup_progressed();
+        gs.warmup_advance_rollback = None;
         let Some(ex) = gs.unit.payload.exercises.iter().find(|e| e.id == ex_id) else {
             return;
         };
@@ -2620,6 +2474,8 @@ impl AppState {
         if let Some(gs) = self.guided.as_mut()
             && let Some(outcome) = gs.exercise_results.get_mut(ex_id)
         {
+            gs.recall.mark_guided_post_warmup_progressed();
+            gs.warmup_advance_rollback = None;
             outcome.passed = true;
             outcome.accepted_override = true;
         }
@@ -2629,6 +2485,8 @@ impl AppState {
         let Some(gs) = self.guided.as_mut() else {
             return;
         };
+        gs.recall.mark_guided_post_warmup_progressed();
+        gs.warmup_advance_rollback = None;
         if gs.exercise_word_order_picked.contains(&tile_idx) {
             return;
         }

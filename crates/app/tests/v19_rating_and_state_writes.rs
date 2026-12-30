@@ -143,7 +143,7 @@ fn warmup_queue_ids(state: &AppState) -> Vec<Uuid> {
     state
         .guided
         .as_ref()
-        .map(|gs| gs.warmup_queue.iter().map(|c| c.id).collect())
+        .map(|gs| gs.recall.queue.iter().map(|c| c.id).collect())
         .unwrap_or_default()
 }
 
@@ -162,7 +162,7 @@ fn enter_guided_warmup(state: &mut AppState, cards: &[Card]) -> CurriculumUnit {
     let gs = state.guided.as_ref().expect("guided session started");
     assert_eq!(state.route, NavRoute::GuidedSession);
     assert_eq!(gs.session.current_step(), Some(&GuidedStep::WarmupReview));
-    assert_eq!(gs.warmup_queue.len(), cards.len());
+    assert_eq!(gs.recall.queue.len(), cards.len());
     unit
 }
 
@@ -291,7 +291,12 @@ fn standalone_rating_second_step_failure_rolls_back_schedule_and_allows_retry() 
         "failed rating must keep current card for retry"
     );
     assert_eq!(state.review_queue.len(), 1);
-    assert!(state.guided_rate_snapshots.is_empty());
+    assert!(
+        state
+            .guided
+            .as_ref()
+            .is_none_or(|gs| gs.recall.pending_ratings.is_empty())
+    );
 
     let after_failed = db_card(&state, card.id);
     assert_eq!(after_failed.reps, before.reps, "reps must be rolled back");
@@ -383,7 +388,7 @@ fn guided_warmup_failure_restores_queue_order_and_allows_retry() {
     enter_guided_warmup(&mut state, &[c1.clone(), c2.clone()]);
 
     let initial_ids = warmup_queue_ids(&state);
-    let initial_done = state.guided.as_ref().unwrap().warmup_done;
+    let initial_done = state.guided.as_ref().unwrap().recall.done;
     let initial_step_idx = state.guided.as_ref().unwrap().session.current_step_idx;
 
     exec_db_sql(
@@ -400,19 +405,28 @@ fn guided_warmup_failure_restores_queue_order_and_allows_retry() {
         "warmup queue must advance/requeue optimistically before DB write"
     );
     assert_eq!(optimistic_ids[0], c2.id);
-    assert!(state.review_rating_pending.contains(&c1.id));
+    assert!(
+        state
+            .guided
+            .as_ref()
+            .unwrap()
+            .recall
+            .is_card_rating_pending(c1.id)
+    );
 
     common::wait_until(
         &mut state,
         "warmup rating failure rolls back and clears pending",
         |s| {
-            !s.review_rating_pending.contains(&c1.id)
+            s.guided
+                .as_ref()
+                .is_some_and(|gs| !gs.recall.is_card_rating_pending(c1.id))
                 && has_toast_containing(s, "热身评分保存失败，已恢复本题")
         },
     );
 
     assert_eq!(warmup_queue_ids(&state), initial_ids);
-    assert_eq!(state.guided.as_ref().unwrap().warmup_done, initial_done);
+    assert_eq!(state.guided.as_ref().unwrap().recall.done, initial_done);
     assert_eq!(
         state.guided.as_ref().unwrap().session.current_step_idx,
         initial_step_idx
@@ -421,7 +435,15 @@ fn guided_warmup_failure_restores_queue_order_and_allows_retry() {
         state.guided.as_ref().unwrap().session.current_step(),
         Some(&GuidedStep::WarmupReview)
     );
-    assert!(state.guided_rate_snapshots.is_empty());
+    assert!(
+        state
+            .guided
+            .as_ref()
+            .unwrap()
+            .recall
+            .pending_ratings
+            .is_empty()
+    );
     assert_eq!(review_count_for(&state, c1.id), 0);
     assert_eq!(db_card(&state, c1.id).reps, 1);
 
@@ -431,9 +453,19 @@ fn guided_warmup_failure_restores_queue_order_and_allows_retry() {
     );
 
     state.guided_rate_warmup_card(Rating::Again);
-    assert!(state.review_rating_pending.contains(&c1.id));
+    assert!(
+        state
+            .guided
+            .as_ref()
+            .unwrap()
+            .recall
+            .is_card_rating_pending(c1.id)
+    );
     common::wait_until(&mut state, "warmup retry succeeds", |s| {
-        !s.review_rating_pending.contains(&c1.id) && review_count_for(s, c1.id) == 1
+        s.guided
+            .as_ref()
+            .is_some_and(|gs| !gs.recall.is_card_rating_pending(c1.id))
+            && review_count_for(s, c1.id) == 1
     });
     assert_eq!(warmup_queue_ids(&state)[0], c2.id);
     assert_eq!(db_card(&state, c1.id).reps, 2);
@@ -452,10 +484,16 @@ fn guided_warmup_again_double_click_on_single_card_persists_once() {
     state.guided_rate_warmup_card(Rating::Again);
     state.guided_rate_warmup_card(Rating::Again);
     state.guided_rate_warmup_card(Rating::Again);
-    assert_eq!(state.review_rating_pending.len(), 1);
+    assert_eq!(
+        state.guided.as_ref().unwrap().recall.pending_ratings.len(),
+        1
+    );
 
     common::wait_until(&mut state, "warmup Again persists once", |s| {
-        !s.review_rating_pending.contains(&only.id) && review_count_for(s, only.id) == 1
+        s.guided
+            .as_ref()
+            .is_some_and(|gs| !gs.recall.is_card_rating_pending(only.id))
+            && review_count_for(s, only.id) == 1
     });
     std::thread::sleep(Duration::from_millis(80));
     state.drain_events();
@@ -487,7 +525,7 @@ fn guided_warmup_last_card_failure_restores_step_and_queue() {
     {
         let gs = state.guided.as_ref().unwrap();
         assert!(
-            gs.warmup_queue.is_empty(),
+            gs.recall.queue.is_empty(),
             "single card warmup queue empties optimistically"
         );
         assert_eq!(
@@ -501,7 +539,9 @@ fn guided_warmup_last_card_failure_restores_step_and_queue() {
         &mut state,
         "last warmup card failure rolls back step and queue",
         |s| {
-            !s.review_rating_pending.contains(&only.id)
+            s.guided
+                .as_ref()
+                .is_some_and(|gs| !gs.recall.is_card_rating_pending(only.id))
                 && has_toast_containing(s, "热身评分保存失败，已恢复本题")
         },
     );
@@ -509,11 +549,11 @@ fn guided_warmup_last_card_failure_restores_step_and_queue() {
     {
         let gs = state.guided.as_ref().unwrap();
         assert_eq!(warmup_queue_ids(&state), initial_ids);
-        assert_eq!(gs.warmup_done, 0);
+        assert_eq!(gs.recall.done, 0);
         assert_eq!(gs.session.current_step_idx, 0);
         assert_eq!(gs.session.current_step(), Some(&GuidedStep::WarmupReview));
         assert!(
-            gs.warmup_challenge.is_some(),
+            gs.recall.challenge.is_some(),
             "warmup challenge refreshed after rollback"
         );
     }
@@ -527,11 +567,10 @@ fn guided_warmup_last_card_failure_restores_step_and_queue() {
 
     state.guided_rate_warmup_card(Rating::Good);
     common::wait_until(&mut state, "last warmup retry succeeds and advances", |s| {
-        !s.review_rating_pending.contains(&only.id)
-            && review_count_for(s, only.id) == 1
-            && s.guided
-                .as_ref()
-                .is_some_and(|gs| gs.session.current_step() == Some(&GuidedStep::UnitListenRead))
+        s.guided.as_ref().is_some_and(|gs| {
+            !gs.recall.is_card_rating_pending(only.id)
+                && gs.session.current_step() == Some(&GuidedStep::UnitListenRead)
+        }) && review_count_for(s, only.id) == 1
     });
 }
 

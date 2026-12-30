@@ -318,7 +318,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
         state.guided.as_ref().unwrap().session.current_step(),
         Some(&GuidedStep::WarmupReview)
     );
-    assert_eq!(state.guided.as_ref().unwrap().warmup_queue.len(), 3);
+    assert_eq!(state.guided.as_ref().unwrap().recall.queue.len(), 3);
 
     let theme = state.theme();
     let ui = UiCtx::new(
@@ -331,7 +331,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     // 1. Auto mode selects Choice for card 0 (Word).
     {
         let gs = state.guided.as_ref().unwrap();
-        let ch = gs.warmup_challenge.as_ref().unwrap();
+        let ch = gs.recall.challenge.as_ref().unwrap();
         assert_eq!(ch.drill_kind, WarmupDrillKind::Choice);
         let choice = ch.choice.as_ref().unwrap();
         assert_eq!(choice.options.len(), 4);
@@ -347,7 +347,8 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
             .guided
             .as_ref()
             .unwrap()
-            .warmup_challenge
+            .recall
+            .challenge
             .as_ref()
             .unwrap();
         let choice = ch.choice.as_ref().unwrap();
@@ -358,7 +359,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     };
     state.guided_warmup_choose_option(wrong_idx);
     assert!(matches!(
-        state.guided.as_ref().unwrap().warmup_attempt,
+        state.guided.as_ref().unwrap().recall.attempt,
         Some(WarmupEvalOutcome::Incorrect { .. })
     ));
     let _ = build_shell(&state, &ui);
@@ -366,7 +367,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     state.guided_warmup_retry_current();
     state.guided_warmup_choose_option(correct_idx);
     assert!(matches!(
-        state.guided.as_ref().unwrap().warmup_attempt,
+        state.guided.as_ref().unwrap().recall.attempt,
         Some(WarmupEvalOutcome::Correct { .. })
     ));
     let _ = build_shell(&state, &ui);
@@ -378,7 +379,8 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
             .guided
             .as_ref()
             .unwrap()
-            .warmup_challenge
+            .recall
+            .challenge
             .as_ref()
             .unwrap()
             .drill_kind,
@@ -387,28 +389,28 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     let _ = build_shell(&state, &ui);
 
     state.guided_warmup_request_hint();
-    assert_eq!(state.guided.as_ref().unwrap().warmup_hint_level, 1);
+    assert_eq!(state.guided.as_ref().unwrap().recall.hint_level, 1);
     assert_eq!(
         build_typing_hint("yesterday", 1),
         "y________（共 9 个字母）"
     );
     state.guided_warmup_request_hint();
-    assert_eq!(state.guided.as_ref().unwrap().warmup_hint_level, 2);
+    assert_eq!(state.guided.as_ref().unwrap().recall.hint_level, 2);
     assert_eq!(build_typing_hint("yesterday", 2), "yest____y");
 
-    state.guided.as_mut().unwrap().warmup_input_edit = rune::TextEdit::new("yesteray");
+    state.guided.as_mut().unwrap().recall.input_edit = rune::TextEdit::new("yesteray");
     state.guided_warmup_submit_typing();
     assert!(matches!(
-        state.guided.as_ref().unwrap().warmup_attempt,
+        state.guided.as_ref().unwrap().recall.attempt,
         Some(WarmupEvalOutcome::Incorrect { diff: Some(_), .. })
     ));
     let _ = build_shell(&state, &ui);
 
     state.guided_warmup_retry_current();
-    state.guided.as_mut().unwrap().warmup_input_edit = rune::TextEdit::new("Yesterday");
+    state.guided.as_mut().unwrap().recall.input_edit = rune::TextEdit::new("Yesterday");
     state.guided_warmup_submit_typing();
     assert!(matches!(
-        state.guided.as_ref().unwrap().warmup_attempt,
+        state.guided.as_ref().unwrap().recall.attempt,
         Some(WarmupEvalOutcome::Correct { .. })
     ));
     let _ = build_shell(&state, &ui);
@@ -420,7 +422,8 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
             .guided
             .as_ref()
             .unwrap()
-            .warmup_challenge
+            .recall
+            .challenge
             .as_ref()
             .unwrap()
             .drill_kind,
@@ -439,7 +442,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     let stopped = state.guided_warmup_stop_recording().unwrap();
     assert_eq!(stopped, rec_path);
     assert!(matches!(
-        state.guided.as_ref().unwrap().warmup_attempt,
+        state.guided.as_ref().unwrap().recall.attempt,
         Some(WarmupEvalOutcome::VoiceSelfCheck)
     ));
     let _ = build_shell(&state, &ui);
@@ -447,16 +450,16 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     // Simulate ASR transcript mismatch & match on the active card.
     state.apply_warmup_voice_transcript(word_card_id, rec_path.clone(), "tomorrow".to_owned());
     assert!(matches!(
-        state.guided.as_ref().unwrap().warmup_attempt,
+        state.guided.as_ref().unwrap().recall.attempt,
         Some(WarmupEvalOutcome::Incorrect { .. })
     ));
     assert!(matches!(
-        state.guided.as_ref().unwrap().warmup_voice_status,
+        state.guided.as_ref().unwrap().recall.voice_status,
         AsyncStatus::Ready(ref t) if t == "tomorrow"
     ));
     state.apply_warmup_voice_transcript(word_card_id, rec_path, "Uh, yesterday.".to_owned());
     assert!(matches!(
-        state.guided.as_ref().unwrap().warmup_attempt,
+        state.guided.as_ref().unwrap().recall.attempt,
         Some(WarmupEvalOutcome::Correct { .. })
     ));
     let _ = build_shell(&state, &ui);
@@ -485,7 +488,8 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
             .guided
             .as_ref()
             .unwrap()
-            .warmup_queue
+            .recall
+            .queue
             .first()
             .unwrap()
             .id,
@@ -499,7 +503,8 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
             .guided
             .as_ref()
             .unwrap()
-            .warmup_queue
+            .recall
+            .queue
             .first()
             .unwrap()
             .id,
@@ -511,7 +516,8 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
             .guided
             .as_ref()
             .unwrap()
-            .warmup_challenge
+            .recall
+            .challenge
             .as_ref()
             .unwrap();
         assert!(!ch.meta.english_target.contains('{'));
@@ -528,7 +534,8 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
             .guided
             .as_ref()
             .unwrap()
-            .warmup_challenge
+            .recall
+            .challenge
             .as_ref()
             .unwrap();
         assert!(!ch.meta.english_target.contains('{'));
@@ -824,7 +831,7 @@ fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
                 .iter()
                 .all(|&i| a2_unit.payload.exercises[i].kind != ExerciseKind::Dictation)
         );
-        let ch = gs.warmup_challenge.as_ref().unwrap();
+        let ch = gs.recall.challenge.as_ref().unwrap();
         assert_eq!(ch.meta.english_target, "algorithm");
         assert!(
             ch.meta.phonetic.is_some(),
@@ -832,23 +839,29 @@ fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
         );
     }
 
-    // 2. Rating Again in warmup requeues c1 to the tail and does not increment warmup_done.
+    // 2. Rating Again in warmup requeues c1 to the tail and does not increment recall.done.
     state.guided_rate_warmup_card(Rating::Again);
     {
         let gs = state.guided.as_ref().unwrap();
-        assert_eq!(gs.warmup_done, 0);
-        assert_eq!(gs.warmup_queue.len(), 2);
-        assert_eq!(gs.warmup_queue[0].id, c2_id);
-        assert_eq!(gs.warmup_queue[1].id, c1_id);
+        assert_eq!(gs.recall.done, 0);
+        assert_eq!(gs.recall.queue.len(), 2);
+        assert_eq!(gs.recall.queue[0].id, c2_id);
+        assert_eq!(gs.recall.queue[1].id, c1_id);
         assert_eq!(gs.session.current_step(), Some(&GuidedStep::WarmupReview));
     }
     state.guided_rate_warmup_card(Rating::Good);
+    // Wait for c1's in-flight Again persistence to settle before rating c1 again.
+    common::wait_until(&mut state, "c1 Again rating settles", |s| {
+        s.guided
+            .as_ref()
+            .is_some_and(|gs| !gs.recall.is_card_rating_pending(c1_id))
+    });
     state.guided_rate_warmup_card(Rating::Good);
     assert_eq!(
         state.guided.as_ref().unwrap().session.current_step(),
         Some(&GuidedStep::UnitListenRead)
     );
-    assert_eq!(state.guided.as_ref().unwrap().warmup_done, 2);
+    assert_eq!(state.guided.as_ref().unwrap().recall.done, 2);
 
     // 3. Answer ONLY the 2 filtered drills and verify final_score == 100.
     while state.guided.as_ref().and_then(|g| g.session.current_step())

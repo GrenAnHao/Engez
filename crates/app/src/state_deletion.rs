@@ -193,15 +193,17 @@ impl AppState {
             self.shadowing.last_user_audio_path.as_ref(),
             self.guided
                 .as_ref()
-                .and_then(|g| g.warmup_voice_audio_path.as_ref()),
-            self.guided
-                .as_ref()
                 .and_then(|g| g.speaking_last_audio_path.as_ref()),
         ]
         .into_iter()
         .flatten()
         {
             set.insert(opt.clone());
+        }
+        if let Some(gs) = self.guided.as_ref() {
+            for p in gs.recall.collect_all_recording_paths() {
+                set.insert(p);
+            }
         }
         set
     }
@@ -241,9 +243,7 @@ impl AppState {
             self.shadowing.last_user_audio_path = None;
         }
         if let Some(gs) = self.guided.as_mut() {
-            if gs.warmup_voice_audio_path.as_ref() == Some(&path) {
-                gs.warmup_voice_audio_path = None;
-            }
+            gs.recall.detach_recording_path(&path);
             if gs.speaking_last_audio_path.as_ref() == Some(&path) {
                 gs.speaking_last_audio_path = None;
             }
@@ -525,6 +525,7 @@ impl AppState {
                     self.review_answer_shown = false;
                 }
             }
+            self.prune_guided_recall_to_existing_cards();
         }
 
         if !sh_set.is_empty() {
@@ -569,13 +570,9 @@ impl AppState {
             ErrorScope::Guided => {
                 if self.asr_guided.is_current(seq)
                     && let Some(gs) = self.guided.as_mut()
+                    && gs.speaking_asr_status.is_loading()
                 {
-                    if gs.speaking_asr_status.is_loading() {
-                        gs.speaking_asr_status = AsyncStatus::Idle;
-                    }
-                    if gs.warmup_voice_status.is_loading() {
-                        gs.warmup_voice_status = AsyncStatus::Idle;
-                    }
+                    gs.speaking_asr_status = AsyncStatus::Idle;
                 }
             }
             ErrorScope::Review => {

@@ -10,6 +10,8 @@ mod phase2_listening;
 mod phase3_speaking;
 #[path = "phase4_integration.rs"]
 mod phase4_integration;
+#[path = "recall_session_unified.rs"]
+mod recall_session_unified;
 #[path = "shell_smoke.rs"]
 mod shell_smoke;
 #[path = "v2_guided_session.rs"]

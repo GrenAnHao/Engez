@@ -222,7 +222,7 @@ impl AppState {
             }
             self.recorder_starting = false;
             self.recording_level = 0.0;
-            self.active_recording_kind = None;
+            self.recording_owner = None;
         }
         self.shadowing.source_kind = source_kind;
         self.shadowing.intonation_guide =
@@ -360,7 +360,7 @@ impl AppState {
             audio.is_recorder_starting()
         };
         self.recorder_starting = starting;
-        self.active_recording_kind = Some(crate::state::ActiveRecordingKind::Shadowing);
+        self.recording_owner = Some(crate::state::RecordingOwner::Shadowing);
         self.shadowing.phase = ShadowingPhase::Recording;
         self.shadowing.recording_elapsed_ms = 0;
         self.shadowing.analysis_loading = false;
@@ -376,7 +376,7 @@ impl AppState {
             .lock()
             .map_err(|e| e.to_string())
             .and_then(|mut h| h.audio_mut().stop_recording().map_err(|e| e.to_string()));
-        self.active_recording_kind = None;
+        self.recording_owner = None;
         self.shadowing.phase = ShadowingPhase::Idle;
         self.shadowing.recording_elapsed_ms = 0;
         self.recording_level = 0.0;

@@ -1020,11 +1020,12 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     let unit_id = state.curriculum_units[0].id.clone();
     state.start_guided_session(&unit_id);
     if let Some(gs) = state.guided.as_mut()
-        && gs.warmup_queue.is_empty()
+        && gs.recall.queue.is_empty()
     {
-        gs.warmup_queue.push(review_card.clone());
+        gs.recall.queue.push(review_card.clone());
+        gs.recall.current = Some(review_card.clone());
     }
-    let warmup_card_id = state.guided.as_ref().unwrap().warmup_queue[0].id;
+    let warmup_card_id = state.guided.as_ref().unwrap().recall.queue[0].id;
     let aborted_warmup_wav = state
         .guided_warmup_start_recording_with_fake(FakeMicrophone::sine(440.0, 0.3))
         .unwrap();
@@ -1037,7 +1038,8 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
             .guided
             .as_ref()
             .unwrap()
-            .warmup_voice_audio_path
+            .recall
+            .voice_audio_path
             .as_ref(),
         Some(&aborted_warmup_wav)
     );
@@ -1047,9 +1049,10 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
             .guided
             .as_ref()
             .unwrap()
-            .warmup_voice_audio_path
+            .recall
+            .voice_audio_path
             .is_none(),
-        "aborting guided warmup recording via guided_next_step must clear warmup_voice_audio_path"
+        "aborting guided warmup recording via guided_next_step must clear recall.voice_audio_path"
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while aborted_warmup_wav.exists() {
@@ -1104,9 +1107,9 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     let g_wav_2 = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
     std::fs::write(&g_wav_1, b"RIFF-guided-stale-1").unwrap();
     std::fs::write(&g_wav_2, b"RIFF-guided-active-2").unwrap();
-    let (stale_g_seq, _g_flag) = state.asr_guided.begin();
-    state.asr_guided.cancel();
-    state.guided.as_mut().unwrap().warmup_voice_audio_path = Some(g_wav_2.clone());
+    let (stale_g_seq, _g_flag) = state.guided.as_mut().unwrap().recall.voice_slot.begin();
+    state.guided.as_mut().unwrap().recall.voice_slot.cancel();
+    state.guided.as_mut().unwrap().recall.voice_audio_path = Some(g_wav_2.clone());
     state
         .event_tx
         .send(AppEvent::WarmupVoiceTranscribed {
@@ -1122,7 +1125,8 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
             .guided
             .as_ref()
             .unwrap()
-            .warmup_voice_audio_path
+            .recall
+            .voice_audio_path
             .as_ref(),
         Some(&g_wav_2),
         "stale WarmupVoiceTranscribed must not overwrite active g_wav_2 slot"
