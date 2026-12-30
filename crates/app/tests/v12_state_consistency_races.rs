@@ -505,14 +505,34 @@ fn domain_consolidation_guards_state_v2_review_engine_apply_event_and_app_event(
 
     // 4. Top-level `AppEvent` converges to 9 domain sub-events + shell/lifecycle variants (<= 20).
     let events_rs = std::fs::read_to_string(manifest_dir.join("src/events.rs")).unwrap();
-    let enum_start = events_rs
-        .find("pub enum AppEvent {")
-        .expect("pub enum AppEvent must exist in src/events.rs");
-    let enum_body = &events_rs[enum_start..];
-    let enum_end = enum_body
-        .find("\n}\n")
-        .expect("AppEvent enum closing brace");
-    let enum_block = &enum_body[..enum_end];
+    let mut enum_lines = Vec::new();
+    let mut in_enum = false;
+    let mut enum_depth = 0usize;
+    for line in events_rs.lines() {
+        if !in_enum {
+            if line.trim_start().starts_with("pub enum AppEvent {") {
+                in_enum = true;
+            } else {
+                continue;
+            }
+        }
+        enum_lines.push(line);
+        for ch in line.chars() {
+            if ch == '{' {
+                enum_depth += 1;
+            } else if ch == '}' {
+                enum_depth = enum_depth.saturating_sub(1);
+            }
+        }
+        if enum_depth == 0 {
+            break;
+        }
+    }
+    assert!(
+        in_enum && enum_depth == 0,
+        "pub enum AppEvent block must exist and close cleanly in src/events.rs"
+    );
+    let enum_block = enum_lines.join("\n");
     for domain_variant in [
         "Review(ReviewEvent)",
         "Curriculum(CurriculumEvent)",
