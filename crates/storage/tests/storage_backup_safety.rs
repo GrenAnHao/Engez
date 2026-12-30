@@ -1,14 +1,15 @@
 use std::io::{Read as _, Write as _};
 
 use english_core::{
-    Card, CardType, CurriculumUnit, Item, ItemKind, LearnerProfile, ListeningCardFront, Material,
-    MaterialSourceType, ShadowingAttempt, ShadowingSourceKind, SpeakingSession, UnitOrigin,
-    UnitPayload, UnitProgress, UnitStage, UserWordState, WordFamiliarity,
+    Card, CardType, CefrLevel, CurriculumUnit, DialogueMode, DialogueRole, DialogueSession,
+    DialogueTurn, Item, ItemKind, LearnerProfile, ListeningCardFront, Material, MaterialSourceType,
+    ShadowingAttempt, ShadowingSourceKind, SpeakingSession, UnitOrigin, UnitPayload, UnitProgress,
+    UnitStage, UserWordState, WordFamiliarity,
 };
 use english_storage::{
     BackupScope, DatabaseExport, EXTERNAL_AUDIO_MANIFEST_VERSION, ExternalAudioBundleEntry,
-    ExternalAudioManifest, ExternalAudioRef, ExternalAudioRefField, SCHEMA_VERSION, Storage,
-    ZipBackupLimits,
+    ExternalAudioManifest, ExternalAudioRef, ExternalAudioRefField, RawExternalAudioRef,
+    SCHEMA_VERSION, Storage, ZipBackupLimits, write_user_data_zip_from_export_with_options,
 };
 use rusqlite::{Connection, params};
 use tempfile::tempdir;
@@ -1476,6 +1477,66 @@ fn external_audio_zip_roundtrip_maps_uuid_files_and_reuses_safely() {
     })
     .unwrap();
 
+    // Exercise the remaining 3 ExternalAudioRefField variants end-to-end:
+    // SpeakingSessionAudio, DialogueTurnAudio, and ShadowingUserAudio.
+    let spk_id = Uuid::new_v4();
+    st_a.insert_speaking_session(&SpeakingSession {
+        id: spk_id,
+        item_id,
+        audio_path: ext_src.to_string_lossy().into_owned(),
+        transcript: Some("hello world".to_owned()),
+        feedback_json: None,
+        created_at: 1_200,
+    })
+    .unwrap();
+
+    let dlg_sess_id = Uuid::new_v4();
+    let dlg_turn_id = Uuid::new_v4();
+    st_a.insert_dialogue_session(&DialogueSession {
+        id: dlg_sess_id,
+        scenario_id: "cafe".to_owned(),
+        scenario_title: "Cafe Order".to_owned(),
+        cefr: CefrLevel::B1,
+        mode: DialogueMode::AiRoleplay,
+        created_at: 1_300,
+        updated_at: 1_300,
+    })
+    .unwrap();
+    st_a.insert_dialogue_turn(&DialogueTurn {
+        id: dlg_turn_id,
+        session_id: dlg_sess_id,
+        turn_idx: 0,
+        role: DialogueRole::User,
+        text: "One coffee please.".to_owned(),
+        translation: None,
+        natural_rewrite: None,
+        issues_json: None,
+        hints_json: None,
+        audio_path: Some(ext_src.to_string_lossy().into_owned()),
+        created_at: 1_300,
+    })
+    .unwrap();
+
+    let ref_only_ext = ext_a.join("ref-only.wav");
+    std::fs::write(&ref_only_ext, b"REF-AUDIO-NEVER-BUNDLED").unwrap();
+    let shd_id = Uuid::new_v4();
+    st_a.insert_shadowing_attempt(&ShadowingAttempt {
+        id: shd_id,
+        source_kind: ShadowingSourceKind::Unit,
+        target_text: "Good morning".to_owned(),
+        ref_audio_path: Some(ref_only_ext.to_string_lossy().into_owned()),
+        ref_start_ms: None,
+        ref_end_ms: None,
+        user_audio_path: ext_src.to_string_lossy().into_owned(),
+        contour_score: Some(88),
+        duration_ratio: Some(1.0),
+        voiced_ratio: Some(0.8),
+        transcript: Some("Good morning".to_owned()),
+        missed_words: Vec::new(),
+        created_at: 1_400,
+    })
+    .unwrap();
+
     let zip_path = dir.path().join("with-external.zip");
     let exp_rep = st_a
         .export_user_data_zip_with_options(&zip_path, 5_000, true, &ZipBackupLimits::default())
@@ -1568,8 +1629,34 @@ fn external_audio_zip_roundtrip_maps_uuid_files_and_reuses_safely() {
         std::path::PathBuf::from(&parsed_front.audio_path),
         user_b.join("audio").join(&restored_fname)
     );
+    let spk_b = st_b.list_speaking_sessions().unwrap();
+    assert_eq!(spk_b.len(), 1);
+    assert_eq!(
+        std::path::PathBuf::from(&spk_b[0].audio_path),
+        user_b.join("audio").join(&restored_fname)
+    );
+    let turns_b = st_b.dialogue_turns(dlg_sess_id).unwrap();
+    assert_eq!(turns_b.len(), 1);
+    assert_eq!(
+        turns_b[0]
+            .audio_path
+            .as_deref()
+            .map(std::path::PathBuf::from),
+        Some(user_b.join("audio").join(&restored_fname))
+    );
+    let shd_b = st_b.list_all_shadowing_attempts().unwrap();
+    assert_eq!(shd_b.len(), 1);
+    assert_eq!(
+        std::path::PathBuf::from(&shd_b[0].user_audio_path),
+        user_b.join("audio").join(&restored_fname)
+    );
+    assert_eq!(
+        shd_b[0].ref_audio_path, None,
+        "ref_audio_path must remain stripped and never bundled as external audio"
+    );
     {
         let raw_conn = Connection::open(user_b.join("user-data.db")).unwrap();
+        let expected_rel = format!("audio/{restored_fname}");
         let stored_mat_path: String = raw_conn
             .query_row(
                 "SELECT audio_path FROM materials WHERE id = ?1",
@@ -1577,7 +1664,31 @@ fn external_audio_zip_roundtrip_maps_uuid_files_and_reuses_safely() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(stored_mat_path, format!("audio/{restored_fname}"));
+        assert_eq!(stored_mat_path, expected_rel);
+        let stored_spk_path: String = raw_conn
+            .query_row(
+                "SELECT audio_path FROM speaking_sessions WHERE id = ?1",
+                params![spk_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_spk_path, expected_rel);
+        let stored_dlg_path: String = raw_conn
+            .query_row(
+                "SELECT audio_path FROM dialogue_turns WHERE id = ?1",
+                params![dlg_turn_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_dlg_path, expected_rel);
+        let stored_shd_path: String = raw_conn
+            .query_row(
+                "SELECT user_audio_path FROM shadowing_attempts WHERE id = ?1",
+                params![shd_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_shd_path, expected_rel);
     }
 
     // Timestamp conflict & unmapped local row both kept their local audio paths untouched.
@@ -1630,4 +1741,162 @@ fn external_audio_zip_roundtrip_maps_uuid_files_and_reuses_safely() {
         m_c.audio_path, None,
         "JSON-only import must ignore external_audio manifest and leave unbundled path as None"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_external_audio_is_skipped_without_aborting_zip_export() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let user_a = dir.path().join("userA");
+    let user_b = dir.path().join("userB");
+    let ext_dir = dir.path().join("ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let st_a = open_at(&user_a);
+
+    let readable = ext_dir.join("good.mp3");
+    let unreadable = ext_dir.join("locked.mp3");
+    std::fs::write(&readable, b"READABLE-AUDIO-DATA").unwrap();
+    std::fs::write(&unreadable, b"SECRET-UNREADABLE").unwrap();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Only enforce when the OS actually denies reading (non-root runners).
+    let actually_unreadable = std::fs::File::open(&unreadable).is_err();
+    if actually_unreadable {
+        let m_good = Uuid::new_v4();
+        let m_locked = Uuid::new_v4();
+        st_a.insert_material(&Material {
+            id: m_good,
+            title: "Readable".to_owned(),
+            source_type: MaterialSourceType::Audio,
+            source_uri: None,
+            raw_text: None,
+            audio_path: Some(readable.to_string_lossy().into_owned()),
+            duration_ms: Some(1_000),
+            created_at: 1_000,
+            updated_at: 1_000,
+        })
+        .unwrap();
+        st_a.insert_material(&Material {
+            id: m_locked,
+            title: "Locked".to_owned(),
+            source_type: MaterialSourceType::Audio,
+            source_uri: None,
+            raw_text: None,
+            audio_path: Some(unreadable.to_string_lossy().into_owned()),
+            duration_ms: Some(1_000),
+            created_at: 1_001,
+            updated_at: 1_001,
+        })
+        .unwrap();
+
+        let zip_path = dir.path().join("skip-unreadable.zip");
+        let rep = st_a
+            .export_user_data_zip_with_options(&zip_path, 5_000, true, &ZipBackupLimits::default())
+            .unwrap();
+        assert_eq!(rep.external_audio_files, 1);
+        assert_eq!(rep.skipped_external_audio_files, 1);
+
+        let st_b = open_at(&user_b);
+        let imp = st_b.import_backup_zip(&zip_path).unwrap();
+        assert_eq!(imp.extracted_external_audio_files, 1);
+        assert!(
+            st_b.get_material(m_good)
+                .unwrap()
+                .unwrap()
+                .audio_path
+                .is_some()
+        );
+        assert_eq!(
+            st_b.get_material(m_locked).unwrap().unwrap().audio_path,
+            None
+        );
+    }
+
+    // Restore permissions so tempdir cleanup always succeeds.
+    let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644));
+}
+
+#[test]
+fn write_zip_filters_stale_and_duplicate_external_refs_so_import_validates_cleanly() {
+    let dir = tempdir().unwrap();
+    let user_a = dir.path().join("userA");
+    let user_b = dir.path().join("userB");
+    let ext_dir = dir.path().join("ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let st_a = open_at(&user_a);
+
+    let f1 = ext_dir.join("clip1.mp3");
+    let f2 = ext_dir.join("clip2.mp3");
+    std::fs::write(&f1, b"CLIP-1-AUDIO").unwrap();
+    std::fs::write(&f2, b"CLIP-2-AUDIO").unwrap();
+
+    let mat_id = Uuid::new_v4();
+    st_a.insert_material(&Material {
+        id: mat_id,
+        title: "Valid Mat".to_owned(),
+        source_type: MaterialSourceType::Audio,
+        source_uri: None,
+        raw_text: None,
+        audio_path: Some(f1.to_string_lossy().into_owned()),
+        duration_ms: Some(1_000),
+        created_at: 1_000,
+        updated_at: 1_000,
+    })
+    .unwrap();
+
+    let export = st_a.export_user_data(5_000).unwrap();
+    let stale_id = Uuid::new_v4().to_string();
+    let uppercase_valid_id = mat_id.to_string().to_ascii_uppercase();
+    let raw_refs = vec![
+        // Valid target with non-lowercase UUID string: must be normalized & kept.
+        RawExternalAudioRef {
+            raw_path: f1.to_string_lossy().into_owned(),
+            target: ExternalAudioRef {
+                field: ExternalAudioRefField::MaterialAudio,
+                id: uppercase_valid_id,
+            },
+        },
+        // Duplicate of same (field, id) pointing to a second file: must be deduplicated.
+        RawExternalAudioRef {
+            raw_path: f2.to_string_lossy().into_owned(),
+            target: ExternalAudioRef {
+                field: ExternalAudioRefField::MaterialAudio,
+                id: mat_id.to_string(),
+            },
+        },
+        // Stale target absent from export snapshot: must be filtered out before writing manifest.
+        RawExternalAudioRef {
+            raw_path: f2.to_string_lossy().into_owned(),
+            target: ExternalAudioRef {
+                field: ExternalAudioRefField::MaterialAudio,
+                id: stale_id,
+            },
+        },
+    ];
+
+    let zip_path = dir.path().join("filtered.zip");
+    let rep = write_user_data_zip_from_export_with_options(
+        &export,
+        &user_a,
+        &zip_path,
+        &raw_refs,
+        &ZipBackupLimits::default(),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(rep.external_audio_files, 1);
+
+    let st_b = open_at(&user_b);
+    let imp = st_b.import_backup_zip(&zip_path).unwrap();
+    assert_eq!(imp.extracted_external_audio_files, 1);
+    let restored_path = st_b
+        .get_material(mat_id)
+        .unwrap()
+        .unwrap()
+        .audio_path
+        .unwrap();
+    assert_eq!(std::fs::read(restored_path).unwrap(), b"CLIP-1-AUDIO");
 }

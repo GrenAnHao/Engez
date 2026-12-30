@@ -268,12 +268,8 @@ impl AppState {
                                 "获取数据库锁失败：{e}"
                             ))
                         })?;
-                        let export = st.export_user_data(now_utc_ms())?;
-                        let ext_refs = if include_external {
-                            st.collect_raw_external_audio_refs()?
-                        } else {
-                            Vec::new()
-                        };
+                        let (export, ext_refs) =
+                            st.export_user_data_with_external_refs(now_utc_ms(), include_external)?;
                         (export, st.user_dir().to_path_buf(), ext_refs)
                     };
                     // Phase 2 (lock-free): stream JSON + audio (+ optional external copies) into

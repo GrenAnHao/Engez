@@ -443,12 +443,13 @@ impl Storage {
 
     /// Collects unsanitized absolute external audio references from the 5 user-owned personal
     /// audio columns (excluding `<user_dir>/audio` managed files, relative keys, and `ref_audio_path`).
-    /// Performs only SQLite reads so callers can run filesystem stat/hashing lock-free.
+    /// Runs inside a single SQLite read transaction with canonical lowercase UUID target IDs.
     pub fn collect_raw_external_audio_refs(&self) -> crate::Result<Vec<RawExternalAudioRef>> {
+        let tx = self.conn.unchecked_transaction()?;
         let audio_root = normalize_lexical(&self.user_dir).join("audio");
         let mut out = Vec::new();
 
-        let mut push_if_external = |raw: &str, field: ExternalAudioRefField, id: String| {
+        let mut push_if_external = |raw: &str, field: ExternalAudioRefField, raw_id: String| {
             let trimmed = raw.trim();
             if trimmed.is_empty()
                 || is_safe_relative_audio_key(trimmed)
@@ -459,6 +460,9 @@ impl Storage {
             if is_direct_child_of_audio_dir(Path::new(trimmed), &audio_root) {
                 return;
             }
+            let id = Uuid::parse_str(&raw_id)
+                .map(|u| u.to_string())
+                .unwrap_or(raw_id);
             out.push(RawExternalAudioRef {
                 raw_path: trimmed.to_owned(),
                 target: ExternalAudioRef { field, id },
@@ -466,9 +470,8 @@ impl Storage {
         };
 
         {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, audio_path FROM materials WHERE audio_path IS NOT NULL")?;
+            let mut stmt =
+                tx.prepare("SELECT id, audio_path FROM materials WHERE audio_path IS NOT NULL")?;
             let rows =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in rows {
@@ -477,9 +480,7 @@ impl Storage {
             }
         }
         {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, audio_path FROM speaking_sessions")?;
+            let mut stmt = tx.prepare("SELECT id, audio_path FROM speaking_sessions")?;
             let rows =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in rows {
@@ -488,7 +489,7 @@ impl Storage {
             }
         }
         {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT id, audio_path FROM dialogue_turns WHERE audio_path IS NOT NULL",
             )?;
             let rows =
@@ -499,9 +500,7 @@ impl Storage {
             }
         }
         {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, user_audio_path FROM shadowing_attempts")?;
+            let mut stmt = tx.prepare("SELECT id, user_audio_path FROM shadowing_attempts")?;
             let rows =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in rows {
@@ -510,7 +509,7 @@ impl Storage {
             }
         }
         {
-            let mut stmt = self.conn.prepare("SELECT id, front FROM cards")?;
+            let mut stmt = tx.prepare("SELECT id, front FROM cards")?;
             let rows =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in rows {
@@ -520,6 +519,7 @@ impl Storage {
                 }
             }
         }
+        tx.commit()?;
 
         Ok(out)
     }
@@ -544,12 +544,8 @@ impl Storage {
         include_external_audio: bool,
         limits: &ZipBackupLimits,
     ) -> crate::Result<ZipExportReport> {
-        let export = self.export_user_data(exported_at_ms)?;
-        let external_refs = if include_external_audio {
-            self.collect_raw_external_audio_refs()?
-        } else {
-            Vec::new()
-        };
+        let (export, external_refs) =
+            self.export_user_data_with_external_refs(exported_at_ms, include_external_audio)?;
         write_user_data_zip_from_export_with_options(
             &export,
             &self.user_dir,
@@ -1055,7 +1051,7 @@ fn resolve_external_audio_candidates(
         {
             continue;
         }
-        let size = match std::fs::metadata(&canon) {
+        let size = match std::fs::File::open(&canon).and_then(|f| f.metadata()) {
             Ok(m) if m.is_file() => m.len(),
             _ => {
                 skipped_paths.insert(normalize_lexical(path));
@@ -1082,6 +1078,100 @@ fn resolve_external_audio_candidates(
         .collect();
 
     (candidates, skipped_paths.len())
+}
+
+/// Extracts raw external audio references from an unsanitized `DatabaseExport` snapshot read
+/// within a single SQLite transaction, guaranteeing canonical lowercase UUID target IDs and
+/// exact snapshot consistency with `backup.json`.
+pub(crate) fn extract_raw_external_audio_refs_from_export(
+    user_dir: &Path,
+    raw_export: &DatabaseExport,
+) -> Vec<RawExternalAudioRef> {
+    let audio_root = normalize_lexical(user_dir).join("audio");
+    let mut out = Vec::new();
+
+    let mut push_if_external = |raw: &str, field: ExternalAudioRefField, id: Uuid| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || is_safe_relative_audio_key(trimmed)
+            || !is_filesystem_absolute_path(trimmed)
+        {
+            return;
+        }
+        if is_direct_child_of_audio_dir(Path::new(trimmed), &audio_root) {
+            return;
+        }
+        out.push(RawExternalAudioRef {
+            raw_path: trimmed.to_owned(),
+            target: ExternalAudioRef {
+                field,
+                id: id.to_string(),
+            },
+        });
+    };
+
+    for m in &raw_export.materials {
+        if let Some(ref raw) = m.audio_path {
+            push_if_external(raw, ExternalAudioRefField::MaterialAudio, m.id);
+        }
+    }
+    for s in &raw_export.speaking_sessions {
+        push_if_external(
+            &s.audio_path,
+            ExternalAudioRefField::SpeakingSessionAudio,
+            s.id,
+        );
+    }
+    for t in &raw_export.dialogue_turns {
+        if let Some(ref raw) = t.audio_path {
+            push_if_external(raw, ExternalAudioRefField::DialogueTurnAudio, t.id);
+        }
+    }
+    for a in &raw_export.shadowing_attempts {
+        push_if_external(
+            &a.user_audio_path,
+            ExternalAudioRefField::ShadowingUserAudio,
+            a.id,
+        );
+    }
+    for c in &raw_export.cards {
+        if let Ok(slice) = ListeningCardFront::from_json(&c.front) {
+            push_if_external(
+                &slice.audio_path,
+                ExternalAudioRefField::CardFrontAudio,
+                c.id,
+            );
+        }
+    }
+
+    out
+}
+
+fn collect_valid_external_targets(
+    export: &DatabaseExport,
+) -> HashSet<(ExternalAudioRefField, String)> {
+    let mut valid_targets: HashSet<(ExternalAudioRefField, String)> = HashSet::new();
+    for m in &export.materials {
+        valid_targets.insert((ExternalAudioRefField::MaterialAudio, m.id.to_string()));
+    }
+    for s in &export.speaking_sessions {
+        valid_targets.insert((
+            ExternalAudioRefField::SpeakingSessionAudio,
+            s.id.to_string(),
+        ));
+    }
+    for t in &export.dialogue_turns {
+        valid_targets.insert((ExternalAudioRefField::DialogueTurnAudio, t.id.to_string()));
+    }
+    for a in &export.shadowing_attempts {
+        valid_targets.insert((ExternalAudioRefField::ShadowingUserAudio, a.id.to_string()));
+    }
+    for c in &export.cards {
+        if ListeningCardFront::from_json(&c.front).is_ok() {
+            valid_targets.insert((ExternalAudioRefField::CardFrontAudio, c.id.to_string()));
+        }
+    }
+    valid_targets
 }
 
 fn validate_external_manifest(
@@ -1128,27 +1218,7 @@ fn validate_external_manifest(
         .map(|(_, full_name, _, _)| full_name.as_str())
         .collect();
 
-    let mut valid_targets: HashSet<(ExternalAudioRefField, String)> = HashSet::new();
-    for m in &export.materials {
-        valid_targets.insert((ExternalAudioRefField::MaterialAudio, m.id.to_string()));
-    }
-    for s in &export.speaking_sessions {
-        valid_targets.insert((
-            ExternalAudioRefField::SpeakingSessionAudio,
-            s.id.to_string(),
-        ));
-    }
-    for t in &export.dialogue_turns {
-        valid_targets.insert((ExternalAudioRefField::DialogueTurnAudio, t.id.to_string()));
-    }
-    for a in &export.shadowing_attempts {
-        valid_targets.insert((ExternalAudioRefField::ShadowingUserAudio, a.id.to_string()));
-    }
-    for c in &export.cards {
-        if ListeningCardFront::from_json(&c.front).is_ok() {
-            valid_targets.insert((ExternalAudioRefField::CardFrontAudio, c.id.to_string()));
-        }
-    }
+    let valid_targets = collect_valid_external_targets(export);
 
     let mut seen_entries: HashSet<&str> = HashSet::with_capacity(manifest.files.len());
     let mut seen_refs: HashSet<(ExternalAudioRefField, &str)> = HashSet::new();
@@ -1371,8 +1441,29 @@ where
     let mut skipped_external_audio_files = 0usize;
 
     if !raw_external_refs.is_empty() {
-        let (candidates, pre_skipped) =
-            resolve_external_audio_candidates(user_dir, raw_external_refs);
+        let valid_targets = collect_valid_external_targets(export);
+        let mut seen_targets: HashSet<(ExternalAudioRefField, String)> = HashSet::new();
+        let filtered_refs: Vec<RawExternalAudioRef> = raw_external_refs
+            .iter()
+            .filter_map(|item| {
+                let canonical_id = Uuid::parse_str(&item.target.id)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| item.target.id.clone());
+                let key = (item.target.field, canonical_id.clone());
+                if valid_targets.contains(&key) && seen_targets.insert(key) {
+                    Some(RawExternalAudioRef {
+                        raw_path: item.raw_path.clone(),
+                        target: ExternalAudioRef {
+                            field: item.target.field,
+                            id: canonical_id,
+                        },
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let (candidates, pre_skipped) = resolve_external_audio_candidates(user_dir, &filtered_refs);
         skipped_external_audio_files = skipped_external_audio_files.saturating_add(pre_skipped);
         let single_cap = limits
             .max_single_external_audio_bytes
@@ -1444,13 +1535,16 @@ where
         bytes_total,
     });
 
-    for (fname, path, _declared_len) in audio_entries {
+    const ZIP64_THRESHOLD_BYTES: u64 = u32::MAX as u64 - 1024 * 1024;
+
+    for (fname, path, declared_len) in audio_entries {
         if is_cancelled(cancel) {
             return Err(StorageError::Cancelled);
         }
         let entry_name = format!("audio/{fname}");
-        let entry_opts =
-            SimpleFileOptions::default().compression_method(compression_method_for_audio(&fname));
+        let entry_opts = SimpleFileOptions::default()
+            .compression_method(compression_method_for_audio(&fname))
+            .large_file(declared_len >= ZIP64_THRESHOLD_BYTES);
         zw.start_file(entry_name, entry_opts)
             .map_err(zip_to_storage_err)?;
         let mut f = std::fs::File::open(&path)?;
@@ -1480,8 +1574,15 @@ where
         if is_cancelled(cancel) {
             return Err(StorageError::Cancelled);
         }
+        let src_meta = std::fs::symlink_metadata(&src_path)?;
+        if src_meta.file_type().is_symlink() || !src_meta.file_type().is_file() {
+            return Err(StorageError::InvalidBackup(
+                "外部音频在导出期间已变为符号链接或非常规文件，已中止本次导出".to_owned(),
+            ));
+        }
         let entry_opts = SimpleFileOptions::default()
-            .compression_method(compression_method_for_audio(&file_part));
+            .compression_method(compression_method_for_audio(&file_part))
+            .large_file(declared_size >= ZIP64_THRESHOLD_BYTES);
         zw.start_file(&full_entry, entry_opts)
             .map_err(zip_to_storage_err)?;
         let f = std::fs::File::open(&src_path)?;
@@ -2290,8 +2391,15 @@ mod external_audio_unit_tests {
         std::fs::create_dir_all(&audio_dir).unwrap();
         std::fs::create_dir_all(&ext_dir).unwrap();
 
-        let f_cn = ext_dir.join("听力 课 (1) \"a..b\".MP3");
+        let f_cn = ext_dir.join("听力 课 (1) [a..b].MP3");
         std::fs::write(&f_cn, b"CN-AUDIO").unwrap();
+        let quote_sanitized =
+            sanitize_external_audio_filename(9, Path::new("听力 课 (1) \"a..b\".MP3"));
+        assert!(quote_sanitized.is_ascii());
+        assert!(quote_sanitized.starts_with("0009-"));
+        assert!(quote_sanitized.ends_with(".mp3"));
+        assert!(!quote_sanitized.contains(".."));
+        assert!(!quote_sanitized.contains('"'));
         let f_dots = ext_dir.join("...weird..name.wav");
         std::fs::write(&f_dots, b"DOTS-AUDIO").unwrap();
         let f_managed = audio_dir.join("already.wav");
