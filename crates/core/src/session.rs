@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -205,6 +205,12 @@ pub fn evaluate_speaking_response(
     }
 }
 
+/// Default number of most-recently-studied units de-prioritized during post-completion rotation.
+pub const POST_COMPLETION_RECENT_WINDOW: usize = 3;
+
+/// Best-score threshold at or above which a completed unit is considered mastered.
+pub const UNIT_MASTERY_SCORE: i32 = 80;
+
 /// Selects the next recommended unit for the learner.
 ///
 /// Priority order among not-completed units:
@@ -212,22 +218,145 @@ pub fn evaluate_speaking_response(
 ///    one level of the learner's CEFR always come before far-away units.
 /// 2. Within that band, `goal_rank` (preferred goal match first) beats `level_dist`.
 /// 3. `in_progress_rank` (`InProgress` before `NotStarted`), then `level_dist`, then `u.ord`.
+///
+/// When every candidate unit is already `Completed`, deterministically rotates review units within
+/// the `level_dist <= 1` tolerance pool (falling back to all units if the tolerance pool is empty)
+/// using `(recent_rank, unmastered_rank, last_activity_ms, goal_rank, level_dist, u.ord, u.id)`
+/// with [`POST_COMPLETION_RECENT_WINDOW`].
 pub fn select_next_recommended_unit<'a>(
     units: &'a [CurriculumUnit],
     progress: &[UnitProgress],
     profile: &LearnerProfile,
 ) -> Option<&'a CurriculumUnit> {
-    select_next_recommended_unit_by(
+    select_next_recommended_unit_with_recent_window(
         units,
-        |id| {
-            progress
-                .iter()
-                .find(|p| p.unit_id == id)
-                .map(|p| p.stage)
-                .unwrap_or(UnitStage::NotStarted)
-        },
+        progress,
         profile,
+        POST_COMPLETION_RECENT_WINDOW,
     )
+}
+
+/// Pure, configurable-window variant of [`select_next_recommended_unit`].
+pub fn select_next_recommended_unit_with_recent_window<'a>(
+    units: &'a [CurriculumUnit],
+    progress: &[UnitProgress],
+    profile: &LearnerProfile,
+    recent_window: usize,
+) -> Option<&'a CurriculumUnit> {
+    if units.is_empty() {
+        return None;
+    }
+    let progress_map: HashMap<&str, &UnitProgress> =
+        progress.iter().map(|p| (p.unit_id.as_str(), p)).collect();
+    select_next_recommended_unit_by_progress_with_recent_window(
+        units,
+        |id| progress_map.get(id).copied(),
+        profile,
+        recent_window,
+    )
+}
+
+/// Zero-allocation variant of [`select_next_recommended_unit`] accepting a `UnitProgress` lookup.
+pub fn select_next_recommended_unit_by_progress<'a, 'p, F: Fn(&str) -> Option<&'p UnitProgress>>(
+    units: &'a [CurriculumUnit],
+    progress_of: F,
+    profile: &LearnerProfile,
+) -> Option<&'a CurriculumUnit> {
+    select_next_recommended_unit_by_progress_with_recent_window(
+        units,
+        progress_of,
+        profile,
+        POST_COMPLETION_RECENT_WINDOW,
+    )
+}
+
+/// Zero-allocation, configurable-window variant accepting a `UnitProgress` lookup.
+pub fn select_next_recommended_unit_by_progress_with_recent_window<
+    'a,
+    'p,
+    F: Fn(&str) -> Option<&'p UnitProgress>,
+>(
+    units: &'a [CurriculumUnit],
+    progress_of: F,
+    profile: &LearnerProfile,
+    recent_window: usize,
+) -> Option<&'a CurriculumUnit> {
+    if units.is_empty() {
+        return None;
+    }
+    let goal_match = |tag: &str| profile.goals.iter().any(|g| g.as_str() == tag);
+    let level_dist =
+        |u: &CurriculumUnit| (u.cefr.index() as i32 - profile.cefr_level.index() as i32).abs();
+    let stage_of = |id: &str| {
+        progress_of(id)
+            .map(|p| p.stage)
+            .unwrap_or(UnitStage::NotStarted)
+    };
+
+    if let Some(pick) = units
+        .iter()
+        .filter(|u| stage_of(&u.id) != UnitStage::Completed)
+        .min_by_key(|u| {
+            let level_dist = level_dist(u);
+            let far_band = i32::from(level_dist > 1);
+            let goal_rank = i32::from(!goal_match(&u.goal_tag));
+            let in_progress_rank = i32::from(stage_of(&u.id) != UnitStage::InProgress);
+            (far_band, goal_rank, in_progress_rank, level_dist, u.ord)
+        })
+    {
+        return Some(pick);
+    }
+
+    // All candidate units are Completed: rotate deterministically within tolerance pool.
+    let tolerance_pool: Vec<&CurriculumUnit> = units
+        .iter()
+        .filter(|u| stage_of(&u.id) == UnitStage::Completed && level_dist(u) <= 1)
+        .collect();
+    let pool: Vec<&CurriculumUnit> = if tolerance_pool.is_empty() {
+        units.iter().collect()
+    } else {
+        tolerance_pool
+    };
+
+    let last_activity_ms = |p: Option<&UnitProgress>| -> i64 {
+        p.map(|p| p.completed_at.unwrap_or(0).max(p.updated_at).max(0))
+            .unwrap_or(0)
+    };
+    let unmastered_rank = |p: Option<&UnitProgress>| -> i32 {
+        // 0 = unmastered (best_score None or < UNIT_MASTERY_SCORE), 1 = mastered (>= UNIT_MASTERY_SCORE)
+        i32::from(
+            p.and_then(|p| p.best_score)
+                .is_some_and(|s| s >= UNIT_MASTERY_SCORE),
+        )
+    };
+
+    let recent_ids: HashSet<&str> = if recent_window == 0 {
+        HashSet::new()
+    } else {
+        let mut by_recency = pool.clone();
+        by_recency.sort_by_key(|u| {
+            let activity = last_activity_ms(progress_of(&u.id));
+            (std::cmp::Reverse(activity), u.ord, u.id.as_str())
+        });
+        by_recency
+            .into_iter()
+            .take(recent_window.min(pool.len()))
+            .map(|u| u.id.as_str())
+            .collect()
+    };
+
+    pool.into_iter().min_by_key(|u| {
+        let p = progress_of(&u.id);
+        (
+            i32::from(recent_ids.contains(u.id.as_str())),
+            unmastered_rank(p),
+            last_activity_ms(p),
+            i32::from(!goal_match(&u.goal_tag)),
+            level_dist(u),
+            u.ord,
+            u.id.as_str(),
+        )
+    })
 }
 
 /// Selects the next recommended unit using a caller-provided unit-stage lookup.
@@ -573,5 +702,328 @@ mod tests {
 
         let all_done = select_next_recommended_unit_by(&units, |_| UnitStage::Completed, &profile);
         assert_eq!(all_done.map(|u| u.id.as_str()), Some("u-b"));
+    }
+
+    fn completed_progress(
+        unit_id: &str,
+        best_score: Option<i32>,
+        completed_at: Option<i64>,
+        updated_at: i64,
+    ) -> UnitProgress {
+        UnitProgress {
+            unit_id: unit_id.to_owned(),
+            stage: UnitStage::Completed,
+            best_score,
+            last_step_idx: 5,
+            completed_at,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn core_recommendation_empty_and_non_completed_rules_unchanged() {
+        let profile = LearnerProfile {
+            cefr_level: CefrLevel::B1,
+            goals: vec![crate::profile::LearnerGoal::Career],
+            ..LearnerProfile::default()
+        };
+        assert!(select_next_recommended_unit(&[], &[], &profile).is_none());
+        assert!(select_next_recommended_unit_with_recent_window(&[], &[], &profile, 0).is_none());
+
+        // When even one non-completed unit exists (even far away), rotation must not trigger.
+        let units = vec![
+            dummy_unit("b1-done-low", CefrLevel::B1, "career", 1),
+            dummy_unit("b1-done-old", CefrLevel::B1, "career", 2),
+            dummy_unit("c1-far-todo", CefrLevel::C1, "daily", 9),
+        ];
+        let progress = vec![
+            completed_progress("b1-done-low", Some(50), Some(10), 10),
+            completed_progress("b1-done-old", Some(50), Some(20), 20),
+        ];
+        let pick = select_next_recommended_unit(&units, &progress, &profile).unwrap();
+        assert_eq!(pick.id, "c1-far-todo");
+
+        // Tolerance-pool preference and non-empty fallback when tolerance pool is empty.
+        let far_only_units = vec![
+            dummy_unit("a1-far-1", CefrLevel::A1, "career", 1),
+            dummy_unit("c1-far-2", CefrLevel::C1, "career", 2),
+        ];
+        let far_progress = vec![
+            completed_progress("a1-far-1", Some(90), Some(200), 200),
+            completed_progress("c1-far-2", Some(70), Some(100), 100),
+        ];
+        let far_pick = select_next_recommended_unit_with_recent_window(
+            &far_only_units,
+            &far_progress,
+            &profile,
+            1,
+        )
+        .unwrap();
+        assert_eq!(far_pick.id, "c1-far-2");
+
+        // When tolerance pool is non-empty, far completed units are never picked even if unmastered/older.
+        let mixed_band_units = vec![
+            dummy_unit("a1-far-unmastered", CefrLevel::A1, "career", 1),
+            dummy_unit("b1-near-mastered", CefrLevel::B1, "daily", 2),
+        ];
+        let mixed_band_progress = vec![
+            completed_progress("a1-far-unmastered", Some(40), Some(10), 10),
+            completed_progress("b1-near-mastered", Some(95), Some(500), 500),
+        ];
+        let near_pick =
+            select_next_recommended_unit(&mixed_band_units, &mixed_band_progress, &profile)
+                .unwrap();
+        assert_eq!(near_pick.id, "b1-near-mastered");
+    }
+
+    #[test]
+    fn all_completed_rotates_by_window_unmastered_and_oldest_activity() {
+        let profile = LearnerProfile {
+            cefr_level: CefrLevel::B1,
+            goals: vec![crate::profile::LearnerGoal::Career],
+            ..LearnerProfile::default()
+        };
+        let units = vec![
+            dummy_unit("u-recent-low", CefrLevel::B1, "career", 1),
+            dummy_unit("u-out-mastered", CefrLevel::B1, "career", 2),
+            dummy_unit("u-out-low-newer", CefrLevel::B1, "career", 3),
+            dummy_unit("u-out-low-older", CefrLevel::B1, "career", 4),
+        ];
+        let progress = vec![
+            completed_progress("u-recent-low", Some(60), Some(400), 400),
+            completed_progress("u-out-mastered", Some(90), Some(100), 100),
+            completed_progress("u-out-low-newer", Some(70), Some(300), 300),
+            completed_progress("u-out-low-older", Some(75), Some(200), 200),
+        ];
+        let pick = select_next_recommended_unit_with_recent_window(&units, &progress, &profile, 1)
+            .unwrap();
+        assert_eq!(pick.id, "u-out-low-older");
+    }
+
+    #[test]
+    fn rotation_unmastered_threshold_none_79_80_and_null_timestamps() {
+        let profile = LearnerProfile {
+            cefr_level: CefrLevel::B1,
+            goals: vec![crate::profile::LearnerGoal::Career],
+            ..LearnerProfile::default()
+        };
+        let units = vec![
+            dummy_unit("u-80", CefrLevel::B1, "career", 1),
+            dummy_unit("u-95", CefrLevel::B1, "career", 2),
+            dummy_unit("u-79", CefrLevel::B1, "daily", 3),
+            dummy_unit("u-none", CefrLevel::B1, "daily", 4),
+        ];
+        let progress = vec![
+            completed_progress("u-80", Some(80), Some(100), 100),
+            completed_progress("u-95", Some(95), Some(100), 100),
+            completed_progress("u-79", Some(79), Some(150), 150),
+            completed_progress("u-none", None, Some(200), 200),
+        ];
+        // Window 0: unmastered (79 and None) beat mastered (80 and 95); between 79 and None, 79 is older.
+        let pick = select_next_recommended_unit_with_recent_window(&units, &progress, &profile, 0)
+            .unwrap();
+        assert_eq!(pick.id, "u-79");
+
+        // Missing/zero/negative timestamps clamp to 0 and tie-break by goal -> level_dist -> ord -> id.
+        let units_ts = vec![
+            dummy_unit("u-daily-zero", CefrLevel::B1, "daily", 1),
+            dummy_unit("u-career-far", CefrLevel::A2, "career", 2),
+            dummy_unit("u-career-exact", CefrLevel::B1, "career", 3),
+        ];
+        let progress_ts = vec![
+            completed_progress("u-daily-zero", Some(90), None, 0),
+            completed_progress("u-career-far", Some(90), Some(-50), -10),
+            completed_progress("u-career-exact", Some(90), None, -5),
+        ];
+        let pick_ts =
+            select_next_recommended_unit_with_recent_window(&units_ts, &progress_ts, &profile, 0)
+                .unwrap();
+        assert_eq!(pick_ts.id, "u-career-exact");
+    }
+
+    #[test]
+    fn rotation_recency_uses_max_of_completed_and_updated_at() {
+        let profile = LearnerProfile {
+            cefr_level: CefrLevel::B1,
+            goals: vec![crate::profile::LearnerGoal::Daily],
+            ..LearnerProfile::default()
+        };
+        let units = vec![
+            dummy_unit("u-a-replayed", CefrLevel::B1, "daily", 1),
+            dummy_unit("u-b-stale", CefrLevel::B1, "daily", 2),
+        ];
+        // A has older completed_at (10) but very recent updated_at (900) from replay.
+        // B has newer completed_at (100) but untouched updated_at (100).
+        let progress = vec![
+            completed_progress("u-a-replayed", Some(70), Some(10), 900),
+            completed_progress("u-b-stale", Some(70), Some(100), 100),
+        ];
+        let pick = select_next_recommended_unit_with_recent_window(&units, &progress, &profile, 0)
+            .unwrap();
+        assert_eq!(pick.id, "u-b-stale");
+    }
+
+    #[test]
+    fn rotation_window_priority_precedes_unmastered_and_relaxes_safely() {
+        let profile = LearnerProfile {
+            cefr_level: CefrLevel::B1,
+            goals: vec![crate::profile::LearnerGoal::Career],
+            ..LearnerProfile::default()
+        };
+        let units = vec![
+            dummy_unit("u-a-recent-unmastered", CefrLevel::B1, "career", 1),
+            dummy_unit("u-b-older-mastered", CefrLevel::B1, "career", 2),
+        ];
+        let mut progress = vec![
+            completed_progress("u-a-recent-unmastered", Some(60), Some(500), 500),
+            completed_progress("u-b-older-mastered", Some(95), Some(100), 100),
+        ];
+        // Window 1: A is inside the recent window, so B (outside window, even though mastered) wins.
+        let pick = select_next_recommended_unit_with_recent_window(&units, &progress, &profile, 1)
+            .unwrap();
+        assert_eq!(pick.id, "u-b-older-mastered");
+
+        // Pool size 2 with window 3 or 10 relaxes gracefully (never returns None) and alternates when updated_at advances.
+        let p3 = select_next_recommended_unit_with_recent_window(&units, &progress, &profile, 3)
+            .unwrap();
+        let p10 = select_next_recommended_unit_with_recent_window(&units, &progress, &profile, 10)
+            .unwrap();
+        assert_eq!(p3.id, "u-a-recent-unmastered");
+        assert_eq!(p10.id, "u-a-recent-unmastered");
+
+        // Master A and advance its updated_at -> next pick rotates to B.
+        progress[0].best_score = Some(90);
+        progress[0].updated_at = 600;
+        let next = select_next_recommended_unit_with_recent_window(&units, &progress, &profile, 3)
+            .unwrap();
+        assert_eq!(next.id, "u-b-older-mastered");
+        // Advance B past A -> rotates back to A.
+        progress[1].updated_at = 700;
+        let next2 = select_next_recommended_unit_with_recent_window(&units, &progress, &profile, 3)
+            .unwrap();
+        assert_eq!(next2.id, "u-a-recent-unmastered");
+
+        // Window 0 excludes nothing.
+        let p0 = select_next_recommended_unit_with_recent_window(&units, &progress, &profile, 0)
+            .unwrap();
+        assert_eq!(p0.id, "u-a-recent-unmastered");
+    }
+
+    #[test]
+    fn rotation_default_window_3_cycles_without_repeating_recent_three() {
+        let profile = LearnerProfile {
+            cefr_level: CefrLevel::B1,
+            goals: vec![crate::profile::LearnerGoal::Daily],
+            ..LearnerProfile::default()
+        };
+        let units: Vec<CurriculumUnit> = (1..=6)
+            .map(|i| dummy_unit(&format!("u-{i}"), CefrLevel::B1, "daily", i))
+            .collect();
+        let mut progress: Vec<UnitProgress> = (1..=6)
+            .map(|i| {
+                let ts = (i as i64) * 100;
+                completed_progress(&format!("u-{i}"), Some(90), Some(ts), ts)
+            })
+            .collect();
+
+        let mut clock = 700i64;
+        let mut chosen = Vec::new();
+        for step in 0..12 {
+            // Compute the 3 most recent units before selection.
+            let mut ranked: Vec<(&str, i64)> = progress
+                .iter()
+                .map(|p| {
+                    (
+                        p.unit_id.as_str(),
+                        p.completed_at.unwrap_or(0).max(p.updated_at),
+                    )
+                })
+                .collect();
+            ranked.sort_by_key(|(id, ts)| (std::cmp::Reverse(*ts), *id));
+            let recent3: HashSet<String> = ranked
+                .iter()
+                .take(POST_COMPLETION_RECENT_WINDOW)
+                .map(|(id, _)| (*id).to_owned())
+                .collect();
+
+            let pick = select_next_recommended_unit(&units, &progress, &profile).unwrap();
+            if step == 0 {
+                assert_eq!(pick.id, "u-1");
+            }
+            assert!(
+                !recent3.contains(&pick.id),
+                "step {step}: picked {} which is inside recent-3 window {:?}",
+                pick.id,
+                recent3
+            );
+            chosen.push(pick.id.clone());
+            clock += 100;
+            progress
+                .iter_mut()
+                .find(|p| p.unit_id == pick.id)
+                .unwrap()
+                .updated_at = clock;
+        }
+        let first_four: HashSet<&str> = chosen.iter().take(4).map(String::as_str).collect();
+        assert_eq!(
+            first_four.len(),
+            4,
+            "first 4 rounds must pick 4 distinct units"
+        );
+    }
+
+    #[test]
+    fn rotation_is_pure_and_invariant_to_input_permutations() {
+        let profile = LearnerProfile {
+            cefr_level: CefrLevel::B1,
+            goals: vec![crate::profile::LearnerGoal::Career],
+            ..LearnerProfile::default()
+        };
+        let units = vec![
+            dummy_unit("u-1", CefrLevel::A2, "career", 2),
+            dummy_unit("u-2", CefrLevel::B1, "daily", 1),
+            dummy_unit("u-3", CefrLevel::B1, "career", 3),
+            dummy_unit("u-4", CefrLevel::B2, "career", 4),
+            dummy_unit("u-5", CefrLevel::B1, "career", 5),
+        ];
+        let progress = vec![
+            completed_progress("u-1", Some(75), Some(100), 100),
+            completed_progress("u-2", Some(75), Some(100), 100),
+            completed_progress("u-3", Some(90), Some(300), 300),
+            completed_progress("u-4", Some(60), Some(400), 400),
+            completed_progress("u-5", Some(85), Some(500), 500),
+        ];
+        let units_before = units.clone();
+        let progress_before = progress.clone();
+        let baseline = select_next_recommended_unit(&units, &progress, &profile)
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(units, units_before);
+        assert_eq!(progress, progress_before);
+
+        // Reverse and rotate both slices independently.
+        let mut units_rev = units.clone();
+        units_rev.reverse();
+        let mut prog_rev = progress.clone();
+        prog_rev.reverse();
+        assert_eq!(
+            select_next_recommended_unit(&units_rev, &prog_rev, &profile)
+                .unwrap()
+                .id,
+            baseline
+        );
+        for shift in 1..units.len() {
+            let mut u_rot = units.clone();
+            u_rot.rotate_left(shift);
+            let mut p_rot = progress.clone();
+            p_rot.rotate_right(shift);
+            assert_eq!(
+                select_next_recommended_unit(&u_rot, &p_rot, &profile)
+                    .unwrap()
+                    .id,
+                baseline
+            );
+        }
     }
 }

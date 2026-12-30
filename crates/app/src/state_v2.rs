@@ -21,7 +21,7 @@ use english_core::{
     WarmupChallenge, WarmupEvalOutcome, WarmupModePreference, WordFamiliarity,
     build_guided_session, build_warmup_challenge, check_warmup_choice, check_warmup_typing,
     check_warmup_voice, compare_dictation, estimate_vocab_from_counts, evaluate_speaking_response,
-    normalize_tokens, schedule, select_next_recommended_unit_by,
+    normalize_tokens, schedule, select_next_recommended_unit_by_progress,
 };
 use rune::{FakeMicrophone, TextEdit};
 use uuid::Uuid;
@@ -724,14 +724,9 @@ impl AppState {
     }
 
     pub fn recommended_unit(&self) -> Option<&CurriculumUnit> {
-        select_next_recommended_unit_by(
+        select_next_recommended_unit_by_progress(
             &self.curriculum_units,
-            |id| {
-                self.unit_progress
-                    .get(id)
-                    .map(|p| p.stage)
-                    .unwrap_or(UnitStage::NotStarted)
-            },
+            |id| self.unit_progress.get(id),
             &self.profile,
         )
     }

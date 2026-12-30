@@ -4,6 +4,8 @@ mod storage_curriculum_expansion;
 mod storage_integration;
 #[path = "storage_lexicon_exam_wordbooks.rs"]
 mod storage_lexicon_exam_wordbooks;
+#[path = "storage_unit_rotation_persistence.rs"]
+mod storage_unit_rotation_persistence;
 #[path = "storage_v2_integration.rs"]
 mod storage_v2_integration;
 #[path = "storage_v3_phonetics.rs"]
