@@ -13,11 +13,7 @@ use crate::views::common::{
     wavy_error_input,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecallHost {
-    GuidedWarmup,
-    StandaloneReview,
-}
+pub use crate::review::RecallHost;
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_active_recall_body(s: &AppState, ui: &UiCtx, host: RecallHost) -> El {
