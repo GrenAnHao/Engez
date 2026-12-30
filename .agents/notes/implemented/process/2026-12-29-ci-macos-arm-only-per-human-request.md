@@ -2,6 +2,8 @@
 
 Status: implemented
 
+> **取代提示（历史 `## Decision` 保留原记录）**：因 GitHub 托管 macOS ARM64 池（`macos-latest` 与 `macos-15`）均持续出现排队 15 分钟无 runner 被平台取消，经维护者明确决策已从 `.github/workflows/ci.yml` 彻底移除 macOS 测试，`test-cross` 现仅运行 `ubuntu-latest`，详见 [CI 跨平台测试移除 macOS，仅保留 Windows 全量与 Ubuntu POSIX 测试](2026-12-30-ci-drop-macos-from-test-cross.md)。
+
 ## Problem
 
 第一批止血 PR（见 [CI 质量与依赖边界门禁笔记](../../implemented/process/2026-12-28-ci-quality-boundary-audit-gates-and-release-version-stamping.md)）曾把 `.github/workflows/ci.yml` 的 `test-cross` macOS 矩阵项设为 `macos-15-intel` 以避开当时拥挤的 arm64 池。但用户在飞书明确指令（trigger `1578308d533a6894749d37072ee46472`）：「CI 不需要 macOS Intel 版本，只需要 ARM 架构的就行了」——仓库作者明确要求 CI 只跑 ARM Mac，优先于 agent 为绕排队选的 Intel 标签。同时实测发现当前时段 GitHub 不同 arm64 标签镜像池的可用容量差异很大，需要按真实调度结果选可运行的 ARM 标签。

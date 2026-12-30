@@ -47,3 +47,4 @@ Status: implemented
 
 - 与 [CI 质量与依赖边界门禁、跨平台测试矩阵与 Release 版本同步嵌入契约](2026-12-28-ci-quality-boundary-audit-gates-and-release-version-stamping.md) 部分重叠（将其 `test` 依赖图改为与 `clippy` 并行、为各 job 配置 `rust-cache` `shared-key`，并将工作区集成测试聚合为 9 个伞形目标）。
 - 与 [Release 流水线并行与双门禁、边界脚本防绕过加固、定时安全审计与分支保护建议](2026-12-29-release-parallel-gates-boundary-hardening-and-scheduled-audit.md) 部分重叠（为 `release.yml` 补充 `shared-key`，并在边界脚本新增 `autotests = false` 防孤儿测试守卫）。
+- 后续 `test-cross` 移除 macOS 矩阵项、仅保留 `ubuntu-latest`（沿用 `cross-ubuntu-latest` 缓存键）见 [CI 跨平台测试移除 macOS，仅保留 Windows 全量与 Ubuntu POSIX 测试](2026-12-30-ci-drop-macos-from-test-cross.md)。

@@ -40,7 +40,7 @@ Status: implemented
 
 ## Consequences
 
-> CI 平台分工（第三批同步）：`.github/workflows/ci.yml` 的 `test-cross` 矩阵因此在 `ubuntu-latest`/`macos-latest` 只跑零 UI 依赖的 `english-core`/`english-storage`/`english-ai`，完整 GUI/player 测试保留在 `windows-latest`，详见 [CI 质量与依赖边界门禁、跨平台测试矩阵与 Release 版本同步嵌入契约](../../implemented/process/2026-12-28-ci-quality-boundary-audit-gates-and-release-version-stamping.md)。
+> CI 平台分工（第三批同步）：`.github/workflows/ci.yml` 的 `test-cross` 因此在 `ubuntu-latest` 只跑零 UI 依赖的 `english-core`/`english-storage`/`english-ai`（macOS runner 已按 [移除 macOS 跨平台测试笔记](../../implemented/process/2026-12-30-ci-drop-macos-from-test-cross.md) 移除），完整 GUI/player 测试保留在 `windows-latest`，详见 [CI 质量与依赖边界门禁、跨平台测试矩阵与 Release 版本同步嵌入契约](../../implemented/process/2026-12-28-ci-quality-boundary-audit-gates-and-release-version-stamping.md)。
 
 - **收益**：保持全部测试源码原样，在 Linux 无头容器里也能跑绿 100% 工作区测试；厘清了 `rune::Player` 在 Linux 测试中的真实依赖链（headless 虚拟时钟播放但仍需 GStreamer `playbin` 做时长 probe），后续维护者遇到同样报错可直接按本笔记配置，不必重复试错。本环境准备步骤全部在 `/tmp` 与测试进程环境变量内完成，不向仓库、数据库或 `config.toml` 写入任何机器路径。
 - **代价与已知上限**：Linux 本机跑全量测试需要额外准备约几十 MB 解压后的 GStreamer 动态库/插件与固定的环境变量导出（CI 若未来新增 Linux 全量测试 job，需在 `apt-get install` 步骤安装 `libgstreamer1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good` 且安装系统包时 GStreamer 默认 scanner 路径可用，无需手设 `GST_PLUGIN_SCANNER`）；只测 `english-core`/`english-storage`/`english-ai` 时完全不需要 GStreamer。**重访信号**：当项目正式把 Linux 纳入 CI 全量测试矩阵时，在 CI workflow 中固化 `apt-get install gstreamer1.0` 相关包的步骤；若 `rune` 后续版本在 headless `probe` 中加入纯 Rust WAV 头解析，可简化或去掉该运行时前置条件。
