@@ -81,13 +81,24 @@ impl AppState {
         if self.tts_cache_clearing {
             return;
         }
+        // Release any active cached-TTS player handle first (important on Windows so open
+        // `.mp3` files do not trigger sharing violations during deletion).
+        let playing_tts_cache = self.hybrid_audio.lock().ok().is_some_and(|mut hybrid| {
+            hybrid
+                .audio_mut()
+                .unload_if_under(&self.paths.tts_cache_dir)
+        });
+        if playing_tts_cache {
+            self.stop_all_audio();
+        }
+        self.active_tts_playback = None;
         self.tts_cache_clearing = true;
         let paths = self.paths.clone();
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
-                paths.clear_tts_cache().map_err(|e| e.to_string())
+                paths.clear_tts_cache_tolerant().map_err(|e| e.to_string())
             })
             .await;
             let ev = match res {
@@ -101,27 +112,55 @@ impl AppState {
         });
     }
 
-    pub(crate) fn on_tts_cache_cleared(&mut self, res: Result<(usize, u64), String>) {
+    pub(crate) fn on_tts_cache_cleared(
+        &mut self,
+        res: Result<crate::paths::TtsCacheClearReport, String>,
+    ) {
         self.tts_cache_clearing = false;
         match res {
-            Ok((0, _)) => {
+            Ok(rep) if rep.removed_files == 0 && rep.skipped_files == 0 => {
                 self.toast_keyed(
                     "tts-cache-clear",
                     antd_rune::prelude::NoticeKind::Info,
                     "TTS 缓存目录当前为空",
                 );
             }
-            Ok((removed, bytes)) => {
+            Ok(rep) if rep.removed_files == 0 && rep.skipped_files > 0 => {
+                self.toast_keyed(
+                    "tts-cache-clear",
+                    antd_rune::prelude::NoticeKind::Warning,
+                    format!(
+                        "有 {} 个 TTS 缓存文件正被占用，已跳过清理",
+                        rep.skipped_files
+                    ),
+                );
+            }
+            Ok(rep) => {
+                let bytes = rep.reclaimed_bytes;
                 let size_label = if bytes >= 1024 * 1024 {
                     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
                 } else {
                     format!("{:.0} KB", (bytes as f64 / 1024.0).max(1.0))
                 };
-                self.toast_keyed(
-                    "tts-cache-clear",
-                    antd_rune::prelude::NoticeKind::Success,
-                    format!("已清理 {removed} 个 TTS 缓存文件（释放 {size_label}）"),
-                );
+                if rep.skipped_files > 0 {
+                    self.toast_keyed(
+                        "tts-cache-clear",
+                        antd_rune::prelude::NoticeKind::Warning,
+                        format!(
+                            "已清理 {} 个 TTS 缓存文件（释放 {size_label}），另有 {} 个被占用已跳过",
+                            rep.removed_files, rep.skipped_files
+                        ),
+                    );
+                } else {
+                    self.toast_keyed(
+                        "tts-cache-clear",
+                        antd_rune::prelude::NoticeKind::Success,
+                        format!(
+                            "已清理 {} 个 TTS 缓存文件（释放 {size_label}）",
+                            rep.removed_files
+                        ),
+                    );
+                }
             }
             Err(e) => {
                 self.toast_keyed(

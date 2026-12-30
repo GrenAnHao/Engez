@@ -3,13 +3,138 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use english_storage::{Storage, StorageError};
 use uuid::Uuid;
 
 use crate::events::{AppEvent, AsyncStatus, DeletionSummary, ErrorScope};
 use crate::state::AppState;
+
+/// Grace period before an unreferenced app-generated `<uuid>.<ext>` file inside `<user_dir>/audio`
+/// is eligible for background orphan sweeping. Protects active recordings, recent offline replays,
+/// and recordings awaiting retry/save.
+pub const ORPHAN_RECORDING_GRACE_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Startup delay before launching the low-priority orphan personal-recording sweep so initial UI
+/// boot and `refresh_all` never compete with directory scanning.
+pub const ORPHAN_SWEEP_STARTUP_DELAY: Duration = Duration::from_secs(15);
+
+/// Summary returned by [`sweep_orphan_personal_recordings`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OrphanAudioSweepReport {
+    pub scanned_files: usize,
+    pub removed_files: usize,
+    pub bytes_reclaimed: u64,
+    pub skipped_recent: usize,
+    pub skipped_referenced: usize,
+    pub skipped_protected: usize,
+}
+
+/// Scans `audio_dir` for abandoned app-generated `<uuid>.<ext>` files that:
+/// 1. Pass the strict [`reclaimable_owned_audio_path`] whitelist (non-symlink regular file
+///    directly inside `audio_dir` with an exact 36-char UUID stem),
+/// 2. Are older than `min_age` (based on `mtime`; missing or future mtimes are skipped),
+/// 3. Are not listed in `exclude_paths` (active in-memory recording/playback slots), and
+/// 4. Are confirmed unreferenced across all SQLite tables (`!st.is_audio_path_referenced`).
+///
+/// Directory traversal and file unlinking happen completely outside `storage.lock()`; the database
+/// lock is acquired briefly only when at least one eligible candidate exists.
+pub fn sweep_orphan_personal_recordings(
+    storage: &Arc<Mutex<Storage>>,
+    audio_dir: &Path,
+    min_age: Duration,
+    exclude_paths: &HashSet<PathBuf>,
+) -> OrphanAudioSweepReport {
+    let mut report = OrphanAudioSweepReport::default();
+    let Ok(entries) = std::fs::read_dir(audio_dir) else {
+        return report;
+    };
+    let excluded_canon: HashSet<PathBuf> = exclude_paths
+        .iter()
+        .filter_map(|p| p.canonicalize().ok())
+        .collect();
+    let now = SystemTime::now();
+    let mut candidates: Vec<(PathBuf, String, u64)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            report.skipped_protected += 1;
+            continue;
+        };
+        if !ft.is_file() {
+            // Directories and symlinks are never swept here (stale staging dirs are handled by
+            // `cleanup_stale_temp_files`).
+            report.skipped_protected += 1;
+            continue;
+        }
+        report.scanned_files += 1;
+        let raw_str = path.to_string_lossy().into_owned();
+        let Some(canon) = reclaimable_owned_audio_path(audio_dir, &raw_str) else {
+            report.skipped_protected += 1;
+            continue;
+        };
+        if excluded_canon.contains(&canon) || exclude_paths.contains(&path) {
+            report.skipped_recent += 1;
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            report.skipped_recent += 1;
+            continue;
+        };
+        let is_old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= min_age);
+        if !is_old_enough {
+            report.skipped_recent += 1;
+            continue;
+        }
+        candidates.push((canon, raw_str, meta.len()));
+    }
+
+    if candidates.is_empty() {
+        return report;
+    }
+
+    // Short-lock batched reference check only for eligible candidates.
+    let unreferenced: Vec<(PathBuf, u64)> = {
+        let Ok(st) = storage.lock() else {
+            report.skipped_referenced += candidates.len();
+            return report;
+        };
+        let raw_list: Vec<String> = candidates.iter().map(|(_, raw, _)| raw.clone()).collect();
+        match st.filter_unreferenced_audio_paths(&raw_list) {
+            Ok(unref_raw) => {
+                let unref_set: HashSet<String> = unref_raw.into_iter().collect();
+                let mut out = Vec::new();
+                for (canon, raw_str, len) in candidates {
+                    if unref_set.contains(&raw_str) {
+                        out.push((canon, len));
+                    } else {
+                        report.skipped_referenced += 1;
+                    }
+                }
+                out
+            }
+            Err(_) => {
+                report.skipped_referenced += candidates.len();
+                Vec::new()
+            }
+        }
+    };
+
+    for (canon, len) in unreferenced {
+        if std::fs::remove_file(&canon).is_ok() {
+            report.removed_files += 1;
+            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(len);
+        }
+    }
+    report
+}
 
 /// Returns the canonical path iff it is a non-symlink regular file directly inside `audio_dir`
 /// with a plain canonical UUID filename stem (`<uuid>.<ext>`).
@@ -53,12 +178,182 @@ fn unreferenced_candidates(
 }
 
 impl AppState {
+    /// Collects personal recording/audio paths currently held by active business UI slots
+    /// (excluding the audio player's sticky `current_path()`). Used by
+    /// [`Self::reclaim_unreferenced_owned_recordings`] so recordings that were replayed once can
+    /// still be unloaded via `unload_if_matches` and reclaimed when superseded.
+    pub(crate) fn collect_active_ui_slot_audio_paths(&self) -> HashSet<PathBuf> {
+        let mut set = HashSet::new();
+        for opt in [
+            self.speaking_last_audio_path.as_ref(),
+            self.pending_speaking_retry.as_ref().map(|r| &r.audio_path),
+            self.review_last_recording_path.as_ref(),
+            self.review_recall.voice_audio_path.as_ref(),
+            self.roleplay.last_audio_path.as_ref(),
+            self.shadowing.last_user_audio_path.as_ref(),
+            self.guided
+                .as_ref()
+                .and_then(|g| g.warmup_voice_audio_path.as_ref()),
+            self.guided
+                .as_ref()
+                .and_then(|g| g.speaking_last_audio_path.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            set.insert(opt.clone());
+        }
+        set
+    }
+
+    /// Collects all personal recording/audio paths currently held by in-memory UI slots OR the
+    /// active audio player so the delayed background orphan sweep never unlinks an audio file
+    /// currently loaded for playback.
+    pub(crate) fn collect_active_in_memory_audio_paths(&self) -> HashSet<PathBuf> {
+        let mut set = self.collect_active_ui_slot_audio_paths();
+        if let Ok(hybrid) = self.hybrid_audio.lock()
+            && let Some(cur) = hybrid.audio().current_path()
+        {
+            set.insert(cur.to_path_buf());
+        }
+        set
+    }
+
+    /// Detaches any in-memory UI recording slot that currently references `path` (e.g. after a
+    /// microphone interruption or aborted recording) and schedules safe unreferenced reclamation.
+    pub(crate) fn detach_and_reclaim_abandoned_recording(&mut self, path: PathBuf) {
+        if self.speaking_last_audio_path.as_ref() == Some(&path) {
+            self.speaking_last_audio_path = None;
+        }
+        if self.pending_speaking_retry.as_ref().map(|r| &r.audio_path) == Some(&path) {
+            self.pending_speaking_retry = None;
+        }
+        if self.review_last_recording_path.as_ref() == Some(&path) {
+            self.review_last_recording_path = None;
+        }
+        if self.review_recall.voice_audio_path.as_ref() == Some(&path) {
+            self.review_recall.voice_audio_path = None;
+        }
+        if self.roleplay.last_audio_path.as_ref() == Some(&path) {
+            self.roleplay.last_audio_path = None;
+        }
+        if self.shadowing.last_user_audio_path.as_ref() == Some(&path) {
+            self.shadowing.last_user_audio_path = None;
+        }
+        if let Some(gs) = self.guided.as_mut() {
+            if gs.warmup_voice_audio_path.as_ref() == Some(&path) {
+                gs.warmup_voice_audio_path = None;
+            }
+            if gs.speaking_last_audio_path.as_ref() == Some(&path) {
+                gs.speaking_last_audio_path = None;
+            }
+        }
+        self.reclaim_unreferenced_owned_recordings([path]);
+    }
+
+    /// Best-effort non-blocking reclamation of superseded/abandoned personal recordings.
+    /// Each candidate must NOT be held by any active business UI slot, must pass
+    /// [`reclaimable_owned_audio_path`], AND must be confirmed unreferenced in SQLite before
+    /// removal; persisted recordings (such as saved `SpeakingSession` / `ShadowingAttempt` files)
+    /// are always preserved. Any matching handle held by the audio player is unloaded first so
+    /// Windows does not reject unlinking a previously replayed file.
+    pub(crate) fn reclaim_unreferenced_owned_recordings(
+        &self,
+        candidates: impl IntoIterator<Item = PathBuf>,
+    ) {
+        let active_slots = self.collect_active_ui_slot_audio_paths();
+        let mut dedup: Vec<PathBuf> = Vec::new();
+        for p in candidates {
+            if p.as_os_str().is_empty() || active_slots.contains(&p) || dedup.contains(&p) {
+                continue;
+            }
+            dedup.push(p);
+        }
+        if dedup.is_empty() {
+            return;
+        }
+        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+            for p in &dedup {
+                hybrid.audio_mut().unload_if_matches(p);
+            }
+        }
+        let storage = Arc::clone(&self.storage);
+        let audio_dir = self.paths.audio_dir.clone();
+        self.runtime.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut whitelisted: Vec<(PathBuf, String)> = Vec::new();
+                for path in dedup {
+                    let raw = path.to_string_lossy().into_owned();
+                    if let Some(canon) = reclaimable_owned_audio_path(&audio_dir, &raw) {
+                        whitelisted.push((canon, raw));
+                    }
+                }
+                if whitelisted.is_empty() {
+                    return;
+                }
+                let to_delete: Vec<PathBuf> = {
+                    let Ok(st) = storage.lock() else {
+                        return;
+                    };
+                    let raw_list: Vec<String> =
+                        whitelisted.iter().map(|(_, raw)| raw.clone()).collect();
+                    let Ok(unref_raw) = st.filter_unreferenced_audio_paths(&raw_list) else {
+                        return;
+                    };
+                    let unref_set: HashSet<String> = unref_raw.into_iter().collect();
+                    whitelisted
+                        .into_iter()
+                        .filter_map(|(canon, raw)| unref_set.contains(&raw).then_some(canon))
+                        .collect()
+                };
+                for canon in to_delete {
+                    let _ = std::fs::remove_file(&canon);
+                }
+            })
+            .await;
+        });
+    }
+
+    /// Schedules a delayed, low-priority background sweep of abandoned personal recordings under
+    /// `<user_dir>/audio` older than `min_age`.
+    pub fn schedule_orphan_recording_sweep_in_background(
+        &self,
+        delay: Duration,
+        min_age: Duration,
+    ) {
+        let storage = Arc::clone(&self.storage);
+        let audio_dir = self.paths.audio_dir.clone();
+        let logger = self.logger.clone();
+        let exclude = self.collect_active_in_memory_audio_paths();
+        self.runtime.spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let res = tokio::task::spawn_blocking(move || {
+                sweep_orphan_personal_recordings(&storage, &audio_dir, min_age, &exclude)
+            })
+            .await;
+            if let Ok(report) = res
+                && report.removed_files > 0
+            {
+                logger.info(&format!(
+                    "background orphan audio sweep removed {} unreferenced file(s), reclaimed {} bytes (scanned={}, kept_ref={}, kept_recent={})",
+                    report.removed_files,
+                    report.bytes_reclaimed,
+                    report.scanned_files,
+                    report.skipped_referenced,
+                    report.skipped_recent
+                ));
+            }
+        });
+    }
+
     pub fn request_delete_material(&mut self, material_id: Uuid) {
         // Release audio handle first so Windows can unlink a playing/copied MP3.
         if self.listening_material_id == Some(material_id)
             && let Ok(mut hybrid) = self.hybrid_audio.lock()
         {
-            hybrid.stop_all();
+            hybrid.stop_and_unload_all();
             self.listening_is_playing = false;
         }
         self.pending_deletions = self.pending_deletions.saturating_add(1);
@@ -109,7 +404,7 @@ impl AppState {
         if self.shadowing.last_user_audio_path.is_some()
             && let Ok(mut hybrid) = self.hybrid_audio.lock()
         {
-            hybrid.stop_all();
+            hybrid.stop_and_unload_all();
             self.listening_is_playing = false;
         }
         self.pending_deletions = self.pending_deletions.saturating_add(1);

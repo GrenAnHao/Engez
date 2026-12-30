@@ -1,4 +1,4 @@
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -22,6 +22,57 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 /// Age threshold before an app-owned `.tmp`/staging leftover is considered abandoned by a
 /// crashed or killed process.
 pub const STALE_TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Soft disk budget for cached neural TTS audio (`cache/tts/`). Excess oldest files are pruned
+/// lazily during background startup cleanup without blocking playback.
+pub const TTS_CACHE_MAX_BYTES: u64 = 300 * 1024 * 1024;
+
+/// Summary returned by [`AppPaths::clear_tts_cache_tolerant`] and
+/// [`AppPaths::prune_tts_cache_to_budget`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TtsCacheClearReport {
+    pub removed_files: usize,
+    pub reclaimed_bytes: u64,
+    pub skipped_files: usize,
+}
+
+/// Atomically writes cached neural TTS bytes via a sibling `.tts-<uuid>.tmp` file + `sync_all` +
+/// `rename`, preventing truncated/half-written MP3 files on crash or concurrent writes.
+///
+/// Always replaces any pre-existing `cache_path` atomically (Unix `rename` / Windows
+/// `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`) so bad-cache self-healing and zero-byte recovery
+/// overwrite broken files cleanly instead of discarding freshly synthesized bytes.
+pub fn write_tts_cache_atomic(cache_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty TTS audio payload",
+        ));
+    }
+    let parent = cache_path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let tmp_path = parent.join(format!(".tts-{}.tmp", Uuid::new_v4()));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    match std::fs::rename(&tmp_path, cache_path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
+}
 
 /// Result of the startup stale-temp cleanup pass (best-effort; failures are skipped).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -232,25 +283,100 @@ impl AppPaths {
         Ok(())
     }
 
-    /// Removes all cached TTS audio files under `cache/tts/` without touching personal data.
-    /// Returns `(removed_files, reclaimed_bytes)`.
+    /// Removes cached TTS audio files under `cache/tts/` without touching personal data.
+    /// Tolerates locked/in-use files (skipping them instead of aborting the whole cleanup) and
+    /// returns `(removed_files, reclaimed_bytes)`.
     pub fn clear_tts_cache(&self) -> io::Result<(usize, u64)> {
+        let rep = self.clear_tts_cache_tolerant()?;
+        Ok((rep.removed_files, rep.reclaimed_bytes))
+    }
+
+    /// Removes cached TTS audio files under `cache/tts/`, continuing past individual locked or
+    /// busy files so one open handle never aborts clearing the rest of the directory.
+    pub fn clear_tts_cache_tolerant(&self) -> io::Result<TtsCacheClearReport> {
         if !self.tts_cache_dir.is_dir() {
-            return Ok((0, 0));
+            return Ok(TtsCacheClearReport::default());
         }
-        let mut removed = 0usize;
-        let mut reclaimed = 0u64;
+        let mut report = TtsCacheClearReport::default();
         for entry in std::fs::read_dir(&self.tts_cache_dir)? {
-            let entry = entry?;
+            let Ok(entry) = entry else {
+                report.skipped_files += 1;
+                continue;
+            };
+            let Ok(ft) = entry.file_type() else {
+                report.skipped_files += 1;
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
             let path = entry.path();
-            if path.is_file() {
-                let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                std::fs::remove_file(&path)?;
-                removed += 1;
-                reclaimed = reclaimed.saturating_add(bytes);
+            let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    report.removed_files += 1;
+                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    report.skipped_files += 1;
+                }
             }
         }
-        Ok((removed, reclaimed))
+        Ok(report)
+    }
+
+    /// Enforces a soft total size cap on `cache/tts/` by evicting oldest-modified non-temp files
+    /// first. Locked files are skipped without aborting.
+    pub fn prune_tts_cache_to_budget(&self, max_bytes: u64) -> TtsCacheClearReport {
+        let mut report = TtsCacheClearReport::default();
+        let Ok(entries) = std::fs::read_dir(&self.tts_cache_dir) else {
+            return report;
+        };
+        let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+        let mut total_bytes = 0u64;
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_stale_temp_entry_file_name(&name) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let len = meta.len();
+            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            total_bytes = total_bytes.saturating_add(len);
+            files.push((mtime, len, entry.path()));
+        }
+        if total_bytes <= max_bytes {
+            return report;
+        }
+        files.sort_by_key(|(mtime, _, _)| *mtime);
+        for (_, len, path) in files {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    total_bytes = total_bytes.saturating_sub(len);
+                    report.removed_files += 1;
+                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(len);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    total_bytes = total_bytes.saturating_sub(len);
+                }
+                Err(_) => {
+                    report.skipped_files += 1;
+                }
+            }
+        }
+        report
     }
 
     /// Best-effort cleanup of abandoned temp files / staging dirs left behind by interrupted

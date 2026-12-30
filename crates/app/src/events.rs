@@ -174,10 +174,12 @@ pub enum AppEvent {
     SpeakingTranscribed {
         audio_path: PathBuf,
         transcript: String,
+        asr_seq: u64,
     },
     SpeakingFeedbackReady {
         session: SpeakingSession,
         feedback: SpeakingFeedback,
+        asr_seq: u64,
     },
     MistakesSaved {
         mistake_count: usize,
@@ -274,6 +276,15 @@ pub enum AppEvent {
         reason: String,
         line_idx: Option<usize>,
     },
+    /// Emitted after a corrupt cached TTS file finishes background deletion so the path can be
+    /// synthesized cleanly on the next playback click.
+    TtsBadCacheCleaned(PathBuf),
+    /// Emitted when shadowing acoustic analysis or SQLite insertion fails so the unpersisted
+    /// recording WAV is detached from UI state and reclaimed safely if unreferenced.
+    ShadowingRecordingCleanup {
+        attempt_id: Uuid,
+        audio_path: PathBuf,
+    },
     MistakeQueueReady {
         cards: Vec<Card>,
     },
@@ -281,15 +292,18 @@ pub enum AppEvent {
         card_id: Uuid,
         audio_path: PathBuf,
         transcript: String,
+        asr_seq: u64,
     },
     ReviewVoiceTranscribed {
         card_id: Uuid,
         audio_path: PathBuf,
         transcript: String,
+        asr_seq: u64,
     },
     GuidedSpeakingTranscribed {
         unit_id: String,
         transcript: String,
+        asr_seq: u64,
     },
     GuidedSpeakingFeedbackReady {
         unit_id: String,
@@ -348,7 +362,7 @@ pub enum AppEvent {
         request_seq: u64,
         message: String,
     },
-    TtsCacheCleared(Result<(usize, u64), String>),
+    TtsCacheCleared(Result<crate::paths::TtsCacheClearReport, String>),
     AsrCancelled {
         scope: ErrorScope,
         seq: u64,

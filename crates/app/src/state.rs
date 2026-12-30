@@ -195,6 +195,24 @@ impl TranscribeSlot {
     pub fn is_current(&self, seq: u64) -> bool {
         self.seq == seq
     }
+
+    pub fn is_active(&self, seq: u64) -> bool {
+        self.seq == seq && !self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+/// Tracks in-flight online TTS synthesis requests keyed by target cache path, storing the latest
+/// `(line_idx, play_gen)` requested while synthesis is running.
+pub(crate) type TtsInflightMap = HashMap<PathBuf, (Option<usize>, u64)>;
+
+/// Context of the currently playing cached neural TTS clip so asynchronous `PlayerState::Failed`
+/// errors can immediately self-heal (delete the corrupt cache file and fall back to local TTS).
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveTtsPlayback {
+    pub cache_path: PathBuf,
+    pub text: String,
+    pub line_idx: Option<usize>,
+    pub rate: f64,
 }
 
 pub struct AppState {
@@ -356,6 +374,9 @@ pub struct AppState {
     pub lexicon_lookup_guard: crate::LatestRequestGuard,
     pub tts_play_guard: crate::LatestRequestGuard,
     pub tts_fallback_allowed: bool,
+    pub(crate) tts_inflight: Arc<Mutex<TtsInflightMap>>,
+    pub(crate) active_tts_playback: Option<ActiveTtsPlayback>,
+    pub(crate) tts_bad_cache_pending_delete: HashSet<PathBuf>,
     pub ai_draft_guard: crate::LatestRequestGuard,
     pub wordbook_batch_guard: crate::LatestRequestGuard,
     pub wordbook_latest_req_id: Option<String>,
@@ -658,6 +679,9 @@ impl AppState {
             lexicon_lookup_guard: crate::LatestRequestGuard::new(),
             tts_play_guard: crate::LatestRequestGuard::new(),
             tts_fallback_allowed: true,
+            tts_inflight: Arc::new(Mutex::new(HashMap::new())),
+            active_tts_playback: None,
+            tts_bad_cache_pending_delete: HashSet::new(),
             ai_draft_guard: crate::LatestRequestGuard::new(),
             wordbook_batch_guard: crate::LatestRequestGuard::new(),
             wordbook_latest_req_id: None,
@@ -744,31 +768,47 @@ impl AppState {
         self.refresh_all();
         self.refresh_audio_input_devices();
         self.cleanup_stale_temp_files_in_background();
+        self.schedule_orphan_recording_sweep_in_background(
+            crate::state_deletion::ORPHAN_SWEEP_STARTUP_DELAY,
+            crate::state_deletion::ORPHAN_RECORDING_GRACE_PERIOD,
+        );
     }
 
     /// Removes abandoned app-owned `.tmp` files and `.asr-staging-*` dirs older than 24h in the
-    /// background so a crashed/killed download, export, import or ASR install never leaks disk
-    /// space forever. Best-effort; never blocks the UI thread.
+    /// background, and enforces the soft TTS cache size budget so interrupted jobs or long-term
+    /// TTS cache growth never leak disk space forever. Best-effort; never blocks the UI thread.
     pub fn cleanup_stale_temp_files_in_background(&self) {
         let paths = self.paths.clone();
         let logger = self.logger.clone();
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
-                paths.cleanup_stale_temp_files(crate::paths::STALE_TEMP_MAX_AGE)
+                let stale = paths.cleanup_stale_temp_files(crate::paths::STALE_TEMP_MAX_AGE);
+                let tts_pruned =
+                    paths.prune_tts_cache_to_budget(crate::paths::TTS_CACHE_MAX_BYTES);
+                (stale, tts_pruned)
             })
             .await;
-            if let Ok(report) = res
-                && (report.files_removed > 0
+            if let Ok((report, tts_pruned)) = res {
+                if report.files_removed > 0
                     || report.dirs_removed > 0
-                    || report.migration_backups_removed > 0)
-            {
-                logger.info(&format!(
-                    "startup temp cleanup removed {} stale file(s), {} staging dir(s), and {} old migration backup(s), reclaimed {} bytes",
-                    report.files_removed,
-                    report.dirs_removed,
-                    report.migration_backups_removed,
-                    report.bytes_reclaimed
-                ));
+                    || report.migration_backups_removed > 0
+                {
+                    logger.info(&format!(
+                        "startup temp cleanup removed {} stale file(s), {} staging dir(s), and {} old migration backup(s), reclaimed {} bytes",
+                        report.files_removed,
+                        report.dirs_removed,
+                        report.migration_backups_removed,
+                        report.bytes_reclaimed
+                    ));
+                }
+                if tts_pruned.removed_files > 0 {
+                    logger.info(&format!(
+                        "startup TTS cache budget pruned {} oldest file(s), reclaimed {} bytes (skipped={})",
+                        tts_pruned.removed_files,
+                        tts_pruned.reclaimed_bytes,
+                        tts_pruned.skipped_files
+                    ));
+                }
             }
         });
     }
@@ -857,6 +897,7 @@ impl AppState {
         }
 
         let mut media_snapshot: Option<(bool, bool, bool, u64)> = None;
+        let mut player_failure: Option<(PathBuf, String)> = None;
         let mut recorder_failure: Option<String> = None;
         let mut recorder_interrupted: Option<(String, english_audio::Result<PathBuf>)> = None;
         let mut recorder_auto_stopped: Option<PathBuf> = None;
@@ -878,6 +919,7 @@ impl AppState {
                 }
                 dirty = true;
             }
+            player_failure = hybrid.take_audio_player_failure();
             recorder_failure = hybrid.audio_mut().take_recorder_failure();
             recorder_interrupted = hybrid.audio_mut().take_recorder_interrupted();
             recorder_auto_stopped = hybrid.audio_mut().take_recorder_auto_stopped();
@@ -939,6 +981,10 @@ impl AppState {
             }
             media_snapshot = Some((playing, recording, tts_active, elapsed));
         }
+        if let Some((failed_path, err_msg)) = player_failure {
+            self.handle_audio_player_failure(failed_path, err_msg);
+            dirty = true;
+        }
         if let Some(err_msg) = recorder_failure {
             self.active_recording_kind = None;
             if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
@@ -977,6 +1023,9 @@ impl AppState {
                     }
                 }
             } else {
+                if let Ok(abandoned_path) = saved_res {
+                    self.detach_and_reclaim_abandoned_recording(abandoned_path);
+                }
                 self.messages.warning(format!("麦克风连接中断：{reason}"));
             }
             dirty = true;
@@ -1401,9 +1450,10 @@ impl AppState {
                     self.review_dictation_diff = None;
                     self.review_is_recording = false;
                     self.review_recording_elapsed_ms = 0;
-                    self.review_last_recording_path = None;
+                    let old_review_rec = self.review_last_recording_path.take();
                     self.current_review = self.review_queue.first().cloned();
                     self.refresh_review_challenge();
+                    self.reclaim_unreferenced_owned_recordings(old_review_rec);
                 }
                 if let Some(mistake) = captured_mistake {
                     self.upsert_cached_mistake(mistake);
@@ -1485,24 +1535,37 @@ impl AppState {
                 self.speaking_custom_prompt_edit = TextEdit::default();
                 self.speaking_transcript = None;
                 self.speaking_status = AsyncStatus::Idle;
-                self.pending_speaking_retry = None;
+                let old_retry = self.pending_speaking_retry.take().map(|r| r.audio_path);
+                let old_audio = self.speaking_last_audio_path.take();
+                self.asr_speaking.cancel();
+                self.reclaim_unreferenced_owned_recordings(old_audio.into_iter().chain(old_retry));
                 self.messages.success("已设置口语目标句");
                 self.refresh_cards_and_stats();
             }
             AppEvent::SpeakingTranscribed {
                 audio_path: _,
                 transcript,
+                asr_seq,
             } => {
+                if !self.asr_speaking.is_active(asr_seq) {
+                    return;
+                }
                 self.speaking_transcript = Some(transcript.clone());
                 if let Some(pending) = &mut self.pending_speaking_retry {
                     pending.existing_transcript = Some(transcript);
                 }
                 self.speaking_status = AsyncStatus::Loading("正在分析口语表达与语法...".to_owned());
             }
-            AppEvent::SpeakingFeedbackReady { session, feedback } => {
-                self.speaking_selected_item_id = Some(session.item_id);
-                self.speaking_status = AsyncStatus::Ready(feedback);
-                self.messages.success("口语转写与纠错分析完成");
+            AppEvent::SpeakingFeedbackReady {
+                session,
+                feedback,
+                asr_seq,
+            } => {
+                if self.asr_speaking.is_active(asr_seq) {
+                    self.speaking_selected_item_id = Some(session.item_id);
+                    self.speaking_status = AsyncStatus::Ready(feedback);
+                    self.messages.success("口语转写与纠错分析完成");
+                }
                 self.refresh_cards_and_stats();
             }
             AppEvent::MistakesSaved {
@@ -1888,17 +1951,59 @@ impl AppState {
                 line_idx,
                 play_gen,
             } => {
+                self.tts_bad_cache_pending_delete.remove(&path);
                 if play_gen != self.tts_play_guard.current() {
                     return;
                 }
                 self.tts_state.notice = None;
                 let rate = self.profile.tts_rate.clamp(0.5, 1.5);
-                if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-                    hybrid.set_rate(rate);
-                    let _ = hybrid.play_text_or_cache_with_line(&text, Some(&path), line_idx);
-                    self.listening_is_playing = true;
+                let play_res = self
+                    .hybrid_audio
+                    .lock()
+                    .map_err(|e| e.to_string())
+                    .and_then(|mut hybrid| {
+                        hybrid.set_rate(rate);
+                        hybrid
+                            .play_text_or_cache_with_line(&text, Some(&path), line_idx)
+                            .map_err(|e| e.to_string())
+                    });
+                match play_res {
+                    Ok(_) => {
+                        self.active_tts_playback = Some(ActiveTtsPlayback {
+                            cache_path: path,
+                            text,
+                            line_idx,
+                            rate,
+                        });
+                        self.listening_is_playing = true;
+                        self.tts_state.active_line_idx = line_idx;
+                    }
+                    Err(err_msg) => {
+                        self.active_tts_playback = Some(ActiveTtsPlayback {
+                            cache_path: path.clone(),
+                            text,
+                            line_idx,
+                            rate,
+                        });
+                        self.handle_audio_player_failure(path, err_msg);
+                    }
                 }
-                self.tts_state.active_line_idx = line_idx;
+            }
+            AppEvent::TtsBadCacheCleaned(path) => {
+                self.tts_bad_cache_pending_delete.remove(&path);
+            }
+            AppEvent::ShadowingRecordingCleanup {
+                attempt_id,
+                audio_path,
+            } => {
+                if self.shadowing.active_attempt_id == Some(attempt_id) {
+                    self.shadowing.analysis_loading = false;
+                    if self.shadowing.last_user_audio_path.as_ref() == Some(&audio_path) {
+                        self.shadowing.last_user_audio_path = None;
+                    }
+                    self.asr_shadowing.cancel();
+                }
+                self.reclaim_unreferenced_owned_recordings([audio_path]);
             }
             AppEvent::TtsFallbackLocal {
                 text,
@@ -1949,20 +2054,34 @@ impl AppState {
                 card_id,
                 audio_path,
                 transcript,
+                asr_seq,
             } => {
+                if !self.asr_guided.is_active(asr_seq) {
+                    self.reclaim_unreferenced_owned_recordings([audio_path]);
+                    return;
+                }
                 self.apply_warmup_voice_transcript(card_id, audio_path, transcript);
             }
             AppEvent::ReviewVoiceTranscribed {
                 card_id,
                 audio_path,
                 transcript,
+                asr_seq,
             } => {
+                if !self.asr_review.is_active(asr_seq) {
+                    self.reclaim_unreferenced_owned_recordings([audio_path]);
+                    return;
+                }
                 self.apply_review_voice_transcript(card_id, audio_path, transcript);
             }
             AppEvent::GuidedSpeakingTranscribed {
                 unit_id,
                 transcript,
+                asr_seq,
             } => {
+                if !self.asr_guided.is_active(asr_seq) {
+                    return;
+                }
                 self.apply_guided_speaking_transcript(unit_id, transcript);
             }
             AppEvent::GuidedSpeakingFeedbackReady { unit_id, feedback } => {
@@ -2995,7 +3114,9 @@ impl AppState {
         self.review_dictation_diff = None;
         self.review_is_recording = false;
         self.review_recording_elapsed_ms = 0;
-        self.review_last_recording_path = None;
+        let old_review_rec = self.review_last_recording_path.take();
+        let old_voice_rec = self.review_recall.voice_audio_path.take();
+        self.reclaim_unreferenced_owned_recordings(old_review_rec.into_iter().chain(old_voice_rec));
         self.review_session_done = 0;
 
         let mut seen = HashSet::new();
@@ -3840,7 +3961,10 @@ impl AppState {
             self.speaking_target_text = item.text.clone();
             self.speaking_transcript = None;
             self.speaking_status = AsyncStatus::Idle;
-            self.pending_speaking_retry = None;
+            let old_retry = self.pending_speaking_retry.take().map(|r| r.audio_path);
+            let old_audio = self.speaking_last_audio_path.take();
+            self.asr_speaking.cancel();
+            self.reclaim_unreferenced_owned_recordings(old_audio.into_iter().chain(old_retry));
         }
     }
 
@@ -4057,8 +4181,12 @@ impl AppState {
         self.active_recording_kind = Some(ActiveRecordingKind::SpeakingPractice);
         self.speaking_is_recording = true;
         self.speaking_recording_elapsed_ms = 0;
-        self.speaking_last_audio_path = Some(out.clone());
+        let old_audio = self.speaking_last_audio_path.replace(out.clone());
+        let old_retry = self.pending_speaking_retry.take().map(|r| r.audio_path);
+        self.asr_speaking.cancel();
         self.speaking_transcript = None;
+        drop(hybrid);
+        self.reclaim_unreferenced_owned_recordings(old_audio.into_iter().chain(old_retry));
         Ok(out)
     }
 
@@ -4131,7 +4259,8 @@ impl AppState {
     }
 
     pub(crate) fn finish_roleplay_recording(&mut self, path: PathBuf, auto_stopped: bool) {
-        self.roleplay.last_audio_path = Some(path.clone());
+        let old_audio = self.roleplay.last_audio_path.replace(path.clone());
+        self.reclaim_unreferenced_owned_recordings(old_audio);
         if self.ai.has_asr_backend() {
             self.transcribe_and_send_roleplay_audio(path);
         } else if !auto_stopped {
@@ -4209,12 +4338,14 @@ impl AppState {
                 ));
             }
             Some(ActiveRecordingKind::ReviewSpeaking) => {
-                self.review_last_recording_path = Some(saved_path);
+                let old_rec = self.review_last_recording_path.replace(saved_path);
+                self.reclaim_unreferenced_owned_recordings(old_rec);
                 self.messages.warning(format!(
                     "已达到单次录音时长上限（{limit_label}），已自动停止并保存录音"
                 ));
             }
             None => {
+                self.detach_and_reclaim_abandoned_recording(saved_path);
                 self.messages.warning(format!(
                     "已达到单次录音时长上限（{limit_label}），已自动停止并保存录音"
                 ));
@@ -4249,6 +4380,21 @@ impl AppState {
         let waker = self.waker.clone();
 
         self.runtime.spawn(async move {
+            let emit_cancelled = |tx: &mpsc::Sender<AppEvent>, waker: &Option<Waker>| {
+                let _ = tx.send(AppEvent::AsrCancelled {
+                    scope: ErrorScope::Speaking,
+                    seq: asr_seq,
+                });
+                if let Some(w) = waker {
+                    w();
+                }
+            };
+
+            if asr_flag.load(Ordering::SeqCst) {
+                emit_cancelled(&tx, &waker);
+                return;
+            }
+
             let transcript = match existing_transcript {
                 Some(t) => t,
                 None => match ai
@@ -4259,6 +4405,7 @@ impl AppState {
                         let _ = tx.send(AppEvent::SpeakingTranscribed {
                             audio_path: audio_path.clone(),
                             transcript: t.clone(),
+                            asr_seq,
                         });
                         if let Some(w) = &waker {
                             w();
@@ -4266,16 +4413,14 @@ impl AppState {
                         t
                     }
                     Ok(_) | Err(english_ai::AiError::Cancelled) => {
-                        let _ = tx.send(AppEvent::AsrCancelled {
-                            scope: ErrorScope::Speaking,
-                            seq: asr_seq,
-                        });
-                        if let Some(w) = waker {
-                            w();
-                        }
+                        emit_cancelled(&tx, &waker);
                         return;
                     }
                     Err(err) => {
+                        if asr_flag.load(Ordering::SeqCst) {
+                            emit_cancelled(&tx, &waker);
+                            return;
+                        }
                         let _ = tx.send(AppEvent::Error {
                             scope: ErrorScope::Speaking,
                             message: err.to_string(),
@@ -4289,9 +4434,18 @@ impl AppState {
                 },
             };
 
+            if asr_flag.load(Ordering::SeqCst) {
+                emit_cancelled(&tx, &waker);
+                return;
+            }
+
             let mut feedback = match ai.correct_speaking(&target_text, &transcript).await {
                 Ok(fb) => fb,
                 Err(err) => {
+                    if asr_flag.load(Ordering::SeqCst) {
+                        emit_cancelled(&tx, &waker);
+                        return;
+                    }
                     let _ = tx.send(AppEvent::Error {
                         scope: ErrorScope::Speaking,
                         message: err.to_string(),
@@ -4303,59 +4457,87 @@ impl AppState {
                     return;
                 }
             };
+            if asr_flag.load(Ordering::SeqCst) {
+                emit_cancelled(&tx, &waker);
+                return;
+            }
             feedback.issues.truncate(3);
+
+            enum PersistOutcome {
+                Saved(SpeakingSession),
+                Cancelled,
+                Err(String),
+            }
 
             let feedback_for_db = feedback.clone();
             let transcript_for_db = transcript.clone();
             let audio_str = audio_path.to_string_lossy().into_owned();
-            let persist =
-                tokio::task::spawn_blocking(move || -> Result<SpeakingSession, String> {
-                    let st = storage.lock().map_err(|e| e.to_string())?;
-                    let now_ms = now_utc_ms();
-                    let resolved_item_id = match item_id {
-                        Some(id) => id,
-                        None => {
-                            if let Some(existing) = st
-                                .find_item_by_text(ItemKind::SpeakingPrompt, &target_text)
-                                .map_err(|e| e.to_string())?
-                            {
-                                existing.id
-                            } else {
-                                let new_item = Item {
-                                    id: Uuid::new_v4(),
-                                    kind: ItemKind::SpeakingPrompt,
-                                    text: target_text,
-                                    translation: None,
-                                    note: None,
-                                    source_material_id: None,
-                                    source_segment_id: None,
-                                    tags: Some("speaking".to_owned()),
-                                    created_at: now_ms,
-                                };
-                                st.insert_item(&new_item).map_err(|e| e.to_string())?;
-                                new_item.id
+            let cancel_for_db = Arc::clone(&asr_flag);
+            let persist = tokio::task::spawn_blocking(move || -> PersistOutcome {
+                let st = match storage.lock() {
+                    Ok(st) => st,
+                    Err(e) => return PersistOutcome::Err(e.to_string()),
+                };
+                // Re-check cancellation WHILE holding `storage.lock()` so this write is strictly
+                // ordered against `reclaim_unreferenced_owned_recordings`'s DB reference check:
+                // either we insert before reclaim checks (WAV preserved) or we see `cancel == true`
+                // and abort without inserting a dangling `SpeakingSession`.
+                if cancel_for_db.load(Ordering::SeqCst) {
+                    return PersistOutcome::Cancelled;
+                }
+                let now_ms = now_utc_ms();
+                let resolved_item_id = match item_id {
+                    Some(id) => id,
+                    None => match st.find_item_by_text(ItemKind::SpeakingPrompt, &target_text) {
+                        Ok(Some(existing)) => existing.id,
+                        Ok(None) => {
+                            let new_item = Item {
+                                id: Uuid::new_v4(),
+                                kind: ItemKind::SpeakingPrompt,
+                                text: target_text,
+                                translation: None,
+                                note: None,
+                                source_material_id: None,
+                                source_segment_id: None,
+                                tags: Some("speaking".to_owned()),
+                                created_at: now_ms,
+                            };
+                            if let Err(e) = st.insert_item(&new_item) {
+                                return PersistOutcome::Err(e.to_string());
                             }
+                            new_item.id
                         }
-                    };
-                    let session = SpeakingSession {
-                        id: Uuid::new_v4(),
-                        item_id: resolved_item_id,
-                        audio_path: audio_str,
-                        transcript: Some(transcript_for_db),
-                        feedback_json: serde_json::to_string(&feedback_for_db).ok(),
-                        created_at: now_ms,
-                    };
-                    st.insert_speaking_session(&session)
-                        .map_err(|e| e.to_string())?;
-                    Ok(session)
-                })
-                .await;
+                        Err(e) => return PersistOutcome::Err(e.to_string()),
+                    },
+                };
+                let session = SpeakingSession {
+                    id: Uuid::new_v4(),
+                    item_id: resolved_item_id,
+                    audio_path: audio_str,
+                    transcript: Some(transcript_for_db),
+                    feedback_json: serde_json::to_string(&feedback_for_db).ok(),
+                    created_at: now_ms,
+                };
+                if let Err(e) = st.insert_speaking_session(&session) {
+                    return PersistOutcome::Err(e.to_string());
+                }
+                PersistOutcome::Saved(session)
+            })
+            .await;
 
             match persist {
-                Ok(Ok(session)) => {
-                    let _ = tx.send(AppEvent::SpeakingFeedbackReady { session, feedback });
+                Ok(PersistOutcome::Saved(session)) => {
+                    let _ = tx.send(AppEvent::SpeakingFeedbackReady {
+                        session,
+                        feedback,
+                        asr_seq,
+                    });
                 }
-                Ok(Err(message)) => {
+                Ok(PersistOutcome::Cancelled) => {
+                    emit_cancelled(&tx, &waker);
+                    return;
+                }
+                Ok(PersistOutcome::Err(message)) => {
                     let _ = tx.send(AppEvent::Error {
                         scope: ErrorScope::Speaking,
                         message,
@@ -4600,7 +4782,8 @@ impl AppState {
                     self.active_recording_kind = Some(ActiveRecordingKind::ReviewSpeaking);
                     self.review_is_recording = true;
                     self.review_recording_elapsed_ms = 0;
-                    self.review_last_recording_path = Some(out);
+                    let old_rec = self.review_last_recording_path.replace(out);
+                    self.reclaim_unreferenced_owned_recordings(old_rec);
                 }
                 Err(e) => {
                     self.last_error = Some((ErrorScope::Review, e.clone(), false));
