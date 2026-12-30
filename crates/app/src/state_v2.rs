@@ -10,7 +10,7 @@ use english_ai::{
     RoleplayContext, RoleplayReply, RoleplayTurnInput, SpeakingFeedback, SpeakingIssue,
     tts_cache_key, tts_cache_path,
 };
-use english_audio::AudioError;
+use english_audio::{LocalTtsFailure, SpeakOrigin, TtsWorkerEvent};
 use english_core::{
     Card, CardType, CefrLevel, CurriculumUnit, DialogueMode, DialogueRole, DialogueSession,
     DialogueTurn, DictationDiff, ExerciseKind, GuidedSession, GuidedStep, Item, ItemKind,
@@ -619,6 +619,10 @@ pub struct TtsRuntimeState {
     pub active_word: Option<Range<usize>>,
     pub active_sentence: Option<Range<usize>>,
     pub notice: Option<String>,
+    pub local_tts_is_active: bool,
+    pub local_tts_available: Option<bool>,
+    pub local_tts_voices: Vec<rune::SpeechVoice>,
+    pub local_tts_voices_ready: bool,
 }
 
 pub fn generated_unit_to_curriculum_unit(
@@ -965,11 +969,10 @@ impl AppState {
         self.openai_tts_cooldown_until_ms = 0;
         if mode == TtsMode::Local {
             self.tts_state.notice = None;
-        }
-        if mode == TtsMode::Local
-            && let Ok(mut hybrid) = self.hybrid_audio.lock()
-        {
-            hybrid.tts_mut().set_voice(prof.local_tts_voice.clone());
+            let client = self.local_tts.client();
+            client.set_voice(prof.local_tts_voice.clone());
+            // Explicit switch back to Local mode bypasses any 30s negative availability cooldown.
+            client.refresh_voices(true);
         }
         self.save_learner_profile_opts(
             prof,
@@ -989,9 +992,7 @@ impl AppState {
         prof.local_tts_voice = next.clone();
         prof.updated_at = now_utc_ms();
         self.profile.local_tts_voice = next;
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.tts_mut().set_voice(clean_non_empty(&clean));
-        }
+        self.local_tts.client().set_voice(clean_non_empty(&clean));
         self.save_learner_profile_opts(
             prof,
             false,
@@ -1046,9 +1047,7 @@ impl AppState {
     pub fn set_tts_rate(&mut self, rate: f32) {
         let clamped = rate.clamp(0.5, 1.5);
         self.profile.tts_rate = f64::from(clamped);
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.tts_mut().set_rate(f64::from(clamped));
-        }
+        self.local_tts.client().set_rate(f64::from(clamped));
     }
 
     pub fn commit_tts_rate_preference(&mut self, rate: f32) {
@@ -1187,21 +1186,18 @@ impl AppState {
                     }
             });
             let base_notice = "检测到损坏的在线语音缓存，已自动清理并切换为本地语音".to_owned();
-            let shown_notice = if let Some(active) = matched_active
+            self.tts_state.notice = Some(base_notice.clone());
+            self.toast_keyed("tts-bad-cache", NoticeKind::Warning, base_notice.clone());
+            if let Some(active) = matched_active
                 && self.tts_fallback_allowed
             {
-                self.tts_state.notice = None;
-                self.speak_local_now(&active.text, active.rate, active.line_idx);
-                if let Some(local_err) = self.tts_state.notice.as_deref() {
-                    format!("{base_notice}（{local_err}）")
-                } else {
-                    base_notice
-                }
-            } else {
-                base_notice
-            };
-            self.tts_state.notice = Some(shown_notice.clone());
-            self.toast_keyed("tts-bad-cache", NoticeKind::Warning, shown_notice);
+                let _ = self.speak_local_with_origin(
+                    &active.text,
+                    active.rate,
+                    active.line_idx,
+                    SpeakOrigin::BadCacheFallback { base_notice },
+                );
+            }
         } else {
             self.logger.warn(&format!(
                 "audio playback failed for {} ({err_msg})",
@@ -1276,6 +1272,7 @@ impl AppState {
                             return;
                         }
                     } else {
+                        self.stop_local_tts();
                         let play_res = self
                             .hybrid_audio
                             .lock()
@@ -1283,11 +1280,7 @@ impl AppState {
                             .and_then(|mut hybrid| {
                                 hybrid.set_rate(rate);
                                 hybrid
-                                    .play_text_or_cache_with_line(
-                                        trimmed,
-                                        Some(&cache_path),
-                                        line_idx,
-                                    )
+                                    .play_cached_file_with_line(&cache_path, line_idx)
                                     .map_err(|e| e.to_string())
                             });
                         match play_res {
@@ -1424,34 +1417,94 @@ impl AppState {
         }
     }
 
-    pub fn speak_local_now(&mut self, text: &str, rate: f64, line_idx: Option<usize>) {
+    /// Requests a background refresh of the OS local TTS voice catalog, bypassing the 30s
+    /// negative availability cooldown.
+    pub fn refresh_local_tts_voices(&mut self) {
+        self.local_tts.client().refresh_voices(true);
+    }
+
+    pub(crate) fn stop_local_tts(&mut self) {
+        let seq = self.local_tts.client().stop();
+        self.local_tts_intent_seq = self.local_tts_intent_seq.max(seq);
+        self.tts_state.local_tts_is_active = false;
+        self.tts_state.active_line_idx = None;
+        self.tts_state.active_word = None;
+        self.tts_state.active_sentence = None;
+    }
+
+    pub(crate) fn speak_local_with_origin(
+        &mut self,
+        text: &str,
+        rate: f64,
+        line_idx: Option<usize>,
+        origin: SpeakOrigin,
+    ) -> u64 {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
         self.active_tts_playback = None;
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.set_rate(rate);
-            if let Some(v) = &self.profile.local_tts_voice {
-                hybrid.tts_mut().set_voice(Some(v.clone()));
-            }
-            match hybrid.play_text_or_cache_with_line(text, None, line_idx) {
-                Ok(_) => {
-                    self.tts_state.active_line_idx = line_idx;
-                }
-                Err(AudioError::NoEnglishVoice) => {
-                    self.tts_state.notice = Some(
-                        "未检测到系统英文语音包。可在 Windows 设置 → 时间和语言 → 语音 中添加 English (US)，或在「成长与设置」切换 OpenAI 兼容神经语音。"
-                            .to_owned(),
-                    );
-                }
-                Err(AudioError::SpeechUnavailable) => {
-                    self.tts_state.notice = Some(
-                        "本地系统语音合成服务不可用，可在「成长与设置」切换在线神经语音。"
-                            .to_owned(),
-                    );
-                }
-                Err(e) => {
-                    self.tts_state.notice = Some(format!("语音播报失败：{e}"));
-                }
-            }
+            hybrid.pause_for_tts();
         }
+        self.listening_is_playing = false;
+        match origin {
+            SpeakOrigin::Single
+            | SpeakOrigin::OnlineFallback { .. }
+            | SpeakOrigin::BadCacheFallback { .. } => {
+                self.tts_state.active_line_idx = line_idx;
+            }
+            SpeakOrigin::Lines => {
+                self.tts_state.active_line_idx = Some(0);
+            }
+            SpeakOrigin::Drill => {}
+        }
+        let seq = self.local_tts.client().speak(
+            trimmed,
+            line_idx,
+            rate.clamp(0.5, 1.5),
+            self.profile.local_tts_voice.clone(),
+            origin,
+        );
+        self.local_tts_intent_seq = self.local_tts_intent_seq.max(seq);
+        self.tts_state.local_tts_is_active = true;
+        self.tts_state.active_word = None;
+        self.tts_state.active_sentence = None;
+        seq
+    }
+
+    pub(crate) fn speak_lines_with_origin(
+        &mut self,
+        lines: &[String],
+        rate: f64,
+        origin: SpeakOrigin,
+    ) -> u64 {
+        if lines.is_empty() || !lines.iter().any(|l| !l.trim().is_empty()) {
+            return 0;
+        }
+        self.active_tts_playback = None;
+        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+            hybrid.pause_for_tts();
+        }
+        self.listening_is_playing = false;
+        if matches!(origin, SpeakOrigin::Lines) {
+            self.tts_state.active_line_idx = Some(0);
+        }
+        let seq = self.local_tts.client().enqueue_lines(
+            lines.to_vec(),
+            rate.clamp(0.5, 1.5),
+            self.profile.local_tts_voice.clone(),
+            origin,
+        );
+        self.local_tts_intent_seq = self.local_tts_intent_seq.max(seq);
+        self.tts_state.local_tts_is_active = true;
+        self.tts_state.active_word = None;
+        self.tts_state.active_sentence = None;
+        seq
+    }
+
+    pub fn speak_local_now(&mut self, text: &str, rate: f64, line_idx: Option<usize>) {
+        let _ = self.speak_local_with_origin(text, rate, line_idx, SpeakOrigin::Single);
     }
 
     pub fn speak_lines_queue(&mut self, lines: &[String]) {
@@ -1461,30 +1514,155 @@ impl AppState {
         self.tts_fallback_allowed = true;
         let _ = self.tts_play_guard.begin();
         let rate = self.profile.tts_rate.clamp(0.5, 1.5);
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.set_rate(rate);
-            if let Some(v) = &self.profile.local_tts_voice {
-                hybrid.tts_mut().set_voice(Some(v.clone()));
+        let _ = self.speak_lines_with_origin(lines, rate, SpeakOrigin::Lines);
+    }
+
+    fn format_single_local_tts_error(failure: &LocalTtsFailure) -> String {
+        match failure {
+            LocalTtsFailure::NoEnglishVoice => {
+                "未检测到系统英文语音包。可在 Windows 设置 → 时间和语言 → 语音 中添加 English (US)，或在「成长与设置」切换 OpenAI 兼容神经语音。"
+                    .to_owned()
             }
-            match hybrid.tts_mut().enqueue_lines(lines) {
-                Ok(_) => {
-                    self.tts_state.active_line_idx = Some(0);
-                    self.tts_state.notice = None;
+            LocalTtsFailure::SpeechUnavailable => {
+                "本地系统语音合成服务不可用，可在「成长与设置」切换在线神经语音。".to_owned()
+            }
+            LocalTtsFailure::Failed(e) => format!("语音播报失败：{e}"),
+        }
+    }
+
+    pub fn apply_local_tts_worker_event(&mut self, ev: TtsWorkerEvent) {
+        match ev {
+            TtsWorkerEvent::CatalogUpdated {
+                available,
+                english_voices,
+            } => {
+                self.tts_state.local_tts_available = Some(available);
+                self.tts_state.local_tts_voices = english_voices;
+                self.tts_state.local_tts_voices_ready = true;
+            }
+            TtsWorkerEvent::PlaybackState {
+                seq,
+                active_line_idx,
+                active_word,
+                active_sentence,
+                is_active,
+            } => {
+                if seq < self.local_tts_intent_seq || seq < self.local_tts_last_applied_seq {
+                    return;
                 }
-                Err(AudioError::NoEnglishVoice) | Err(AudioError::SpeechUnavailable) => {
-                    self.tts_state.notice = Some(
-                        "未检测到可用系统英文语音包，请安装 English 语音包或在设置中开启在线 TTS。"
-                            .to_owned(),
-                    );
+                self.local_tts_last_applied_seq = seq;
+                self.tts_state.local_tts_is_active = is_active;
+                self.tts_state.active_word = active_word;
+                self.tts_state.active_sentence = active_sentence;
+                if active_line_idx.is_some() || !self.listening_is_playing {
+                    self.tts_state.active_line_idx = active_line_idx;
                 }
-                Err(e) => {
-                    self.tts_state.notice = Some(format!("朗读队列启动失败：{e}"));
+            }
+            TtsWorkerEvent::SpeakOutcome {
+                seq,
+                origin,
+                result,
+            } => {
+                if seq < self.local_tts_intent_seq {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        if seq < self.local_tts_notice_watermark_seq {
+                            return;
+                        }
+                        match origin {
+                            SpeakOrigin::Lines => {
+                                self.tts_state.notice = None;
+                            }
+                            SpeakOrigin::OnlineFallback { online_reason } => {
+                                if self.tts_state.notice.as_deref() != Some(online_reason.as_str())
+                                {
+                                    self.tts_state.notice = Some(online_reason);
+                                }
+                            }
+                            SpeakOrigin::BadCacheFallback { base_notice } => {
+                                if self.tts_state.notice.as_deref() != Some(base_notice.as_str()) {
+                                    self.tts_state.notice = Some(base_notice);
+                                }
+                            }
+                            SpeakOrigin::Single | SpeakOrigin::Drill => {}
+                        }
+                    }
+                    Err(failure) => {
+                        self.tts_state.local_tts_is_active = false;
+                        self.tts_state.active_word = None;
+                        self.tts_state.active_sentence = None;
+                        if !self.listening_is_playing {
+                            self.tts_state.active_line_idx = None;
+                        }
+                        if seq < self.local_tts_notice_watermark_seq {
+                            return;
+                        }
+                        match origin {
+                            SpeakOrigin::OnlineFallback { online_reason } => {
+                                let shown = format!("{online_reason}（本地语音引擎当前也不可用）");
+                                if self.tts_state.notice.as_deref() != Some(shown.as_str()) {
+                                    self.tts_state.notice = Some(shown.clone());
+                                }
+                                self.toast_keyed("tts-fallback", NoticeKind::Warning, shown);
+                            }
+                            SpeakOrigin::BadCacheFallback { base_notice } => {
+                                let local_err = Self::format_single_local_tts_error(&failure);
+                                let shown = format!("{base_notice}（{local_err}）");
+                                if self.tts_state.notice.as_deref() != Some(shown.as_str()) {
+                                    self.tts_state.notice = Some(shown.clone());
+                                }
+                                self.toast_keyed("tts-bad-cache", NoticeKind::Warning, shown);
+                            }
+                            SpeakOrigin::Lines => {
+                                let msg = match failure {
+                                    LocalTtsFailure::NoEnglishVoice
+                                    | LocalTtsFailure::SpeechUnavailable => {
+                                        "未检测到可用系统英文语音包，请安装 English 语音包或在设置中开启在线 TTS。"
+                                            .to_owned()
+                                    }
+                                    LocalTtsFailure::Failed(e) => {
+                                        format!("朗读队列启动失败：{e}")
+                                    }
+                                };
+                                if self.tts_state.notice.as_deref() != Some(msg.as_str()) {
+                                    self.tts_state.notice = Some(msg);
+                                }
+                            }
+                            SpeakOrigin::Single | SpeakOrigin::Drill => {
+                                let msg = Self::format_single_local_tts_error(&failure);
+                                if self.tts_state.notice.as_deref() != Some(msg.as_str()) {
+                                    self.tts_state.notice = Some(msg);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TtsWorkerEvent::PlaybackFailed { seq, message } => {
+                if seq < self.local_tts_intent_seq {
+                    return;
+                }
+                self.tts_state.local_tts_is_active = false;
+                self.tts_state.active_word = None;
+                self.tts_state.active_sentence = None;
+                if !self.listening_is_playing {
+                    self.tts_state.active_line_idx = None;
+                }
+                if seq < self.local_tts_notice_watermark_seq {
+                    return;
+                }
+                let msg = format!("语音播报异常：{message}");
+                if self.tts_state.notice.as_deref() != Some(msg.as_str()) {
+                    self.tts_state.notice = Some(msg);
                 }
             }
         }
     }
 
     pub fn stop_all_audio(&mut self) {
+        self.stop_local_tts();
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             hybrid.stop_all();
         }
@@ -1993,13 +2171,21 @@ impl AppState {
             && !front.audio_path.trim().is_empty()
         {
             let path = PathBuf::from(&front.audio_path);
-            if path.is_file()
-                && let Ok(mut hybrid) = self.hybrid_audio.lock()
-            {
-                let audio = hybrid.audio_mut();
-                if audio.load_audio(&path).is_ok() {
-                    audio.set_rate(f64::from(self.listening_material_rate));
-                    audio.play_segment(front.start_ms, front.end_ms, false);
+            if path.is_file() {
+                let played = if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+                    let audio = hybrid.audio_mut();
+                    if audio.load_audio(&path).is_ok() {
+                        audio.set_rate(f64::from(self.listening_material_rate));
+                        audio.play_segment(front.start_ms, front.end_ms, false);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if played {
+                    self.stop_local_tts();
                     self.listening_is_playing = true;
                     return;
                 }
@@ -2220,6 +2406,7 @@ impl AppState {
         else {
             return;
         };
+        self.stop_local_tts();
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             let audio = hybrid.audio_mut();
             if let Err(e) = audio.load_audio(&path) {
@@ -4095,5 +4282,110 @@ fn is_owned_tts_cache_file(tts_cache_dir: &Path, candidate: &Path) -> bool {
     match (tts_cache_dir.canonicalize(), candidate.canonicalize()) {
         (Ok(dir_c), Ok(file_c)) => file_c.parent() == Some(dir_c.as_path()),
         _ => candidate.parent() == Some(tts_cache_dir),
+    }
+}
+
+#[cfg(test)]
+mod local_tts_unit_tests {
+    use std::rc::Rc;
+
+    use antd_rune::prelude::DesktopHost;
+    use english_ai::AiConfig;
+    use english_audio::{LocalTtsFailure, SpeakOrigin, TtsWorkerEvent};
+
+    use crate::paths::AppPaths;
+    use crate::state::AppState;
+
+    #[test]
+    fn local_tts_worker_events_respect_intent_seq_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().to_path_buf());
+        let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
+        let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
+
+        state.local_tts_intent_seq = 10;
+        state.local_tts_last_applied_seq = 10;
+        state.tts_state.active_line_idx = Some(2);
+        state.tts_state.local_tts_is_active = true;
+        state.tts_state.notice = None;
+
+        // Stale PlaybackState / SpeakOutcome / PlaybackFailed with seq < intent_seq must be dropped.
+        state.apply_local_tts_worker_event(TtsWorkerEvent::PlaybackState {
+            seq: 9,
+            active_line_idx: Some(0),
+            active_word: Some(0..4),
+            active_sentence: Some(0..10),
+            is_active: false,
+        });
+        assert_eq!(state.tts_state.active_line_idx, Some(2));
+        assert!(state.tts_state.local_tts_is_active);
+        assert_eq!(state.tts_state.active_word, None);
+
+        state.apply_local_tts_worker_event(TtsWorkerEvent::SpeakOutcome {
+            seq: 9,
+            origin: SpeakOrigin::Single,
+            result: Err(LocalTtsFailure::SpeechUnavailable),
+        });
+        assert_eq!(state.tts_state.notice, None);
+
+        state.apply_local_tts_worker_event(TtsWorkerEvent::PlaybackFailed {
+            seq: 9,
+            message: "stale failure".to_owned(),
+        });
+        assert_eq!(state.tts_state.notice, None);
+
+        // Matching current intent seq updates state and notice cleanly.
+        state.apply_local_tts_worker_event(TtsWorkerEvent::PlaybackState {
+            seq: 10,
+            active_line_idx: Some(4),
+            active_word: Some(1..5),
+            active_sentence: Some(0..12),
+            is_active: true,
+        });
+        assert_eq!(state.tts_state.active_line_idx, Some(4));
+        assert_eq!(state.tts_state.active_word, Some(1..5));
+        assert!(state.tts_state.local_tts_is_active);
+
+        state.apply_local_tts_worker_event(TtsWorkerEvent::SpeakOutcome {
+            seq: 10,
+            origin: SpeakOrigin::Single,
+            result: Err(LocalTtsFailure::NoEnglishVoice),
+        });
+        assert!(
+            state
+                .tts_state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("未检测到系统英文语音包"))
+        );
+        assert!(!state.tts_state.local_tts_is_active);
+
+        // Notice watermark suppresses stale notices while allowing PlaybackState completion.
+        state.local_tts_intent_seq = 12;
+        state.local_tts_last_applied_seq = 12;
+        state.local_tts_notice_watermark_seq = 15;
+        state.tts_state.local_tts_is_active = true;
+        state.tts_state.active_line_idx = Some(3);
+        state.tts_state.notice = None;
+        state.apply_local_tts_worker_event(TtsWorkerEvent::SpeakOutcome {
+            seq: 12,
+            origin: SpeakOrigin::Single,
+            result: Err(LocalTtsFailure::SpeechUnavailable),
+        });
+        assert_eq!(
+            state.tts_state.notice, None,
+            "stale notice below notice_watermark must be suppressed"
+        );
+        assert!(!state.tts_state.local_tts_is_active);
+
+        state.tts_state.local_tts_is_active = true;
+        state.tts_state.active_line_idx = Some(3);
+        state.tts_state.active_word = Some(0..3);
+        state.tts_state.active_sentence = Some(0..8);
+        state.stop_local_tts();
+        assert!(!state.tts_state.local_tts_is_active);
+        assert_eq!(state.tts_state.active_line_idx, None);
+        assert_eq!(state.tts_state.active_word, None);
+        assert_eq!(state.tts_state.active_sentence, None);
     }
 }

@@ -1,6 +1,11 @@
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use english_audio::{AudioController, AudioError, HybridAudioPlayer, PlaybackBackend, TtsEngine};
+use english_audio::{
+    AudioController, AudioError, HybridAudioPlayer, LocalTtsService, LocalTtsServiceConfig,
+    PlaybackBackend, SpeakOrigin, TtsEngine, TtsWorkerEvent,
+};
 use rune::{FakeSpeech, Speech, SpeechVoice, SpeechVoiceQuality};
 use tempfile::tempdir;
 
@@ -26,6 +31,17 @@ fn write_test_wav(path: &Path, duration_secs: f32, sample_rate: u32) {
     buf.extend_from_slice(&data_bytes.to_le_bytes());
     buf.resize((44 + data_bytes) as usize, 0);
     std::fs::write(path, buf).unwrap();
+}
+
+fn wait_for<F: Fn() -> bool>(desc: &str, pred: F) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if pred() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(pred(), "timed out waiting for: {desc}");
 }
 
 #[test]
@@ -121,16 +137,25 @@ fn rate_clamping_queue_advancement_and_boundary_events() {
 }
 
 #[test]
-fn hybrid_player_prefers_cache_and_falls_back_to_local_tts() {
+fn hybrid_player_coordinates_cached_file_and_background_local_tts() {
     let dir = tempdir().unwrap();
     let cached_wav = dir.path().join("cached.wav");
     write_test_wav(&cached_wav, 1.0, 16_000);
-    let missing_wav = dir.path().join("missing.wav");
 
     let fake = FakeSpeech::new();
     fake.set_voices(vec![SpeechVoice::new("en-1", "Zira", "en-US")]);
-    let tts = TtsEngine::with_speech(Speech::fake(&fake));
-    let mut hybrid = HybridAudioPlayer::with_components(AudioController::new(), tts);
+    let events: Arc<Mutex<Vec<TtsWorkerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = Arc::clone(&events);
+    let fake_worker = fake.clone();
+    let tts_svc = LocalTtsService::spawn(
+        LocalTtsServiceConfig::default(),
+        Box::new(move || TtsEngine::with_speech(Speech::fake(&fake_worker))),
+        Arc::new(move |ev| {
+            events_sink.lock().unwrap().push(ev);
+        }),
+    );
+    let client = tts_svc.client();
+    let mut hybrid = HybridAudioPlayer::with_audio(AudioController::new());
 
     // No autoplay on construction.
     assert!(hybrid.last_backend().is_none());
@@ -139,30 +164,52 @@ fn hybrid_player_prefers_cache_and_falls_back_to_local_tts() {
 
     hybrid.set_rate(0.75);
     assert!((hybrid.audio().rate() - 0.75).abs() < 1e-9);
-    assert!((hybrid.tts().rate() - 0.75).abs() < 1e-9);
 
-    // Missing cache falls back cleanly to local TTS.
-    let backend = hybrid
-        .play_text_or_cache("Welcome back.", Some(&missing_wav))
-        .unwrap();
-    assert_eq!(backend, PlaybackBackend::LocalTts);
+    // Local TTS fallback pauses file audio and dispatches non-blockingly to worker.
+    hybrid.pause_for_tts();
+    let seq = client.speak("Welcome back.", None, 0.75, None, SpeakOrigin::Single);
     assert_eq!(hybrid.last_backend(), Some(PlaybackBackend::LocalTts));
+    wait_for("welcome back spoken", || {
+        events.lock().unwrap().iter().any(|ev| {
+            matches!(
+                ev,
+                TtsWorkerEvent::SpeakOutcome {
+                    seq: s,
+                    result: Ok(()),
+                    ..
+                } if *s == seq
+            )
+        })
+    });
     assert_eq!(fake.spoken().len(), 1);
     assert_eq!(fake.spoken()[0].text, "Welcome back.");
 
-    // Cache hit switches to AudioController and stops TTS.
+    // Cache hit stops background TTS and switches to AudioController.
     let stops_before = fake.stop_count();
-    let backend = hybrid
-        .play_text_or_cache("Welcome back.", Some(&cached_wav))
+    let stop_seq = client.stop();
+    hybrid
+        .play_cached_file_with_line(&cached_wav, None)
         .unwrap();
-    assert_eq!(backend, PlaybackBackend::CachedFile);
     assert_eq!(hybrid.last_backend(), Some(PlaybackBackend::CachedFile));
-    assert!(fake.stop_count() > stops_before);
     assert_eq!(hybrid.audio().current_path(), Some(cached_wav.as_path()));
     assert!(hybrid.audio().is_playing());
+    wait_for("background TTS stopped", || {
+        events.lock().unwrap().iter().any(|ev| {
+            matches!(
+                ev,
+                TtsWorkerEvent::PlaybackState {
+                    seq: s,
+                    is_active: false,
+                    ..
+                } if *s == stop_seq
+            )
+        })
+    });
+    assert!(fake.stop_count() > stops_before);
 
     hybrid.stop_all();
     assert!(!hybrid.audio().is_playing());
+    assert!(tts_svc.shutdown_and_wait_timeout(Duration::from_secs(3)));
 }
 
 #[test]
@@ -187,18 +234,19 @@ fn speak_with_line_tracks_exact_index_and_plain_speak_leaves_none() {
     assert!(fake.finish_active());
     assert_eq!(engine.poll_boundary().active_line_idx, None);
 
-    let tts = TtsEngine::with_speech(Speech::fake(&fake));
-    let mut hybrid = HybridAudioPlayer::with_components(AudioController::new(), tts);
+    let mut hybrid = HybridAudioPlayer::with_audio(AudioController::new());
     hybrid
-        .play_text_or_cache_with_line("row two", Some(&cached_wav), Some(2))
+        .play_cached_file_with_line(&cached_wav, Some(2))
         .unwrap();
-    assert_eq!(hybrid.tick().1.active_line_idx, Some(2));
+    let _ = hybrid.tick();
+    assert_eq!(hybrid.cached_active_line_idx(), Some(2));
     hybrid.stop_all();
-    assert_eq!(hybrid.tick().1.active_line_idx, None);
+    let _ = hybrid.tick();
+    assert_eq!(hybrid.cached_active_line_idx(), None);
 }
 
 #[test]
-fn phoneme_clip_playback_fallback_and_word_pair_sequence() {
+fn phoneme_clip_file_check_and_background_word_pair_sequence() {
     let dir = tempdir().unwrap();
     let clip_wav = dir.path().join("th.wav");
     write_test_wav(&clip_wav, 0.5, 16_000);
@@ -206,28 +254,66 @@ fn phoneme_clip_playback_fallback_and_word_pair_sequence() {
 
     let fake = FakeSpeech::new();
     fake.set_voices(vec![SpeechVoice::new("en-1", "Zira", "en-US")]);
-    let tts = TtsEngine::with_speech(Speech::fake(&fake));
-    let mut hybrid = HybridAudioPlayer::with_components(AudioController::new(), tts);
+    let events: Arc<Mutex<Vec<TtsWorkerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = Arc::clone(&events);
+    let fake_worker = fake.clone();
+    let tts_svc = LocalTtsService::spawn(
+        LocalTtsServiceConfig::default(),
+        Box::new(move || TtsEngine::with_speech(Speech::fake(&fake_worker))),
+        Arc::new(move |ev| {
+            events_sink.lock().unwrap().push(ev);
+        }),
+    );
+    let client = tts_svc.client();
+    let mut hybrid = HybridAudioPlayer::with_audio(AudioController::new());
 
     // Existing clip plays via AudioController without TTS fallback.
-    let ok = hybrid.play_phoneme_clip(&clip_wav, "think").unwrap();
-    assert_eq!(ok.backend, PlaybackBackend::CachedFile);
-    assert!(!ok.fell_back_to_word);
+    assert!(hybrid.play_phoneme_clip_file(&clip_wav));
+    assert_eq!(hybrid.last_backend(), Some(PlaybackBackend::CachedFile));
     assert!(fake.spoken().is_empty());
 
-    // Missing clip falls back gracefully to speaking the example word.
-    let fb = hybrid.play_phoneme_clip(&missing_clip, "think").unwrap();
-    assert_eq!(fb.backend, PlaybackBackend::LocalTts);
-    assert!(fb.fell_back_to_word);
+    // Missing clip returns false so caller dispatches fallback word to background TTS.
+    assert!(!hybrid.play_phoneme_clip_file(&missing_clip));
+    hybrid.pause_for_tts();
+    let fb_seq = client.speak("think", None, 1.0, None, SpeakOrigin::Drill);
+    wait_for("fallback word spoken", || {
+        events.lock().unwrap().iter().any(|ev| {
+            matches!(
+                ev,
+                TtsWorkerEvent::SpeakOutcome {
+                    seq,
+                    result: Ok(()),
+                    ..
+                } if *seq == fb_seq
+            )
+        })
+    });
     assert_eq!(fake.spoken().len(), 1);
     assert_eq!(fake.spoken()[0].text, "think");
 
-    // Same/Different sequence enqueues two utterances back-to-back.
-    hybrid.play_word_pair_sequence("ship", "sheep").unwrap();
-    assert_eq!(hybrid.tts().queued_count(), 1);
+    // Same/Different sequence enqueues two utterances back-to-back in FIFO order.
+    let pair_seq = client.enqueue_lines(
+        vec!["ship".to_owned(), "sheep".to_owned()],
+        0.85,
+        None,
+        SpeakOrigin::Drill,
+    );
+    wait_for("word pair enqueued", || {
+        events.lock().unwrap().iter().any(|ev| {
+            matches!(
+                ev,
+                TtsWorkerEvent::SpeakOutcome {
+                    seq,
+                    result: Ok(()),
+                    ..
+                } if *seq == pair_seq
+            )
+        })
+    });
     assert!(fake.finish_active());
     let spoken = fake.spoken();
     assert_eq!(spoken.len(), 3);
     assert_eq!(spoken[1].text, "ship");
     assert_eq!(spoken[2].text, "sheep");
+    assert!(tts_svc.shutdown_and_wait_timeout(Duration::from_secs(3)));
 }

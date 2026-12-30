@@ -11,7 +11,9 @@ use chrono::Utc;
 use english_ai::{
     AiClient, AiConfig, AiConfigSources, SentenceAnalysis, SpeakingFeedback, WordExplanation,
 };
-use english_audio::{HybridAudioPlayer, TtsEngine};
+use english_audio::{
+    HybridAudioPlayer, LocalTtsService, LocalTtsServiceConfig, SpeakOrigin, TtsEngine,
+};
 use english_core::{
     Card, CardType, CefrLevel, CurriculumUnit, DailyPlan, DailyPlanInput, DialogueSession,
     DictationDiff, Item, ItemKind, LearnerProfile, LexiconEntry, ListeningCardFront, Material,
@@ -221,6 +223,10 @@ pub struct AppState {
     pub logger: crate::logging::AppLogger,
     pub ai: Arc<AiClient>,
     pub hybrid_audio: Arc<Mutex<HybridAudioPlayer>>,
+    pub local_tts: LocalTtsService,
+    pub(crate) local_tts_intent_seq: u64,
+    pub(crate) local_tts_last_applied_seq: u64,
+    pub(crate) local_tts_notice_watermark_seq: u64,
     pub plan: DailyPlan,
     pub current_review: Option<Card>,
 
@@ -501,9 +507,18 @@ impl AppState {
     }
 
     pub fn set_tts_engine(&mut self, tts: TtsEngine) {
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            *hybrid.tts_mut() = tts;
-        }
+        self.tts_state.local_tts_available = None;
+        self.tts_state.local_tts_voices.clear();
+        self.tts_state.local_tts_voices_ready = false;
+        self.tts_state.local_tts_is_active = false;
+        self.tts_state.active_line_idx = None;
+        self.tts_state.active_word = None;
+        self.tts_state.active_sentence = None;
+        let client = self.local_tts.client();
+        let seq = client.replace_engine(tts);
+        self.local_tts_intent_seq = self.local_tts_intent_seq.max(seq);
+        self.local_tts_notice_watermark_seq = self.local_tts_notice_watermark_seq.max(seq);
+        client.refresh_voices(true);
     }
 
     #[allow(clippy::arc_with_non_send_sync)] // Audio player stays on UI thread; Arc matches shared-handle field layout.
@@ -563,11 +578,27 @@ impl AppState {
             .audio_mut()
             .set_input_device(selected_input_device_id.clone());
 
+        let tx_for_tts = event_tx.clone();
+        let local_tts = LocalTtsService::spawn(
+            LocalTtsServiceConfig::default(),
+            Box::new(TtsEngine::new),
+            Arc::new(move |ev| {
+                let _ = tx_for_tts.send(AppEvent::LocalTts(ev));
+            }),
+        );
+        if fatal_startup_error.is_none() {
+            // Non-blocking startup warm-up of OS voice catalog & availability cache.
+            local_tts.client().refresh_voices(false);
+        }
         Self {
             storage: Arc::new(Mutex::new(storage)),
             logger: logger_handle,
             ai: Arc::new(ai),
             hybrid_audio: Arc::new(Mutex::new(hybrid_audio)),
+            local_tts,
+            local_tts_intent_seq: 0,
+            local_tts_last_applied_seq: 0,
+            local_tts_notice_watermark_seq: 0,
             plan: DailyPlan {
                 due_cards: Vec::new(),
                 new_cards: Vec::new(),
@@ -794,8 +825,9 @@ impl AppState {
             nh.set_waker(waker.clone());
         }
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.audio_mut().set_waker(waker);
+            hybrid.audio_mut().set_waker(waker.clone());
         }
+        self.local_tts.set_waker(waker);
         if self.fatal_startup_error.is_some() {
             return;
         }
@@ -803,6 +835,9 @@ impl AppState {
     }
 
     fn start_normal_background_tasks(&mut self) {
+        if !self.tts_state.local_tts_voices_ready {
+            self.local_tts.client().refresh_voices(false);
+        }
         self.refresh_all();
         self.refresh_audio_input_devices();
         self.cleanup_stale_temp_files_in_background();
@@ -1082,20 +1117,8 @@ impl AppState {
         let mut recorder_auto_stopped: Option<PathBuf> = None;
         let mut max_recording_duration: Option<Duration> = None;
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            let (audio_changed, tts_update) = hybrid.tick();
+            let audio_changed = hybrid.tick();
             if audio_changed {
-                dirty = true;
-            }
-            if !tts_update.events.is_empty()
-                || tts_update.active_line_idx != self.tts_state.active_line_idx
-                || tts_update.active_word != self.tts_state.active_word
-            {
-                self.tts_state.active_line_idx = tts_update.active_line_idx;
-                self.tts_state.active_word = tts_update.active_word;
-                self.tts_state.active_sentence = tts_update.active_sentence;
-                if let Some(err) = tts_update.failed_message {
-                    self.tts_state.notice = Some(format!("语音播报异常：{err}"));
-                }
                 dirty = true;
             }
             player_failure = hybrid.take_audio_player_failure();
@@ -1103,7 +1126,8 @@ impl AppState {
             recorder_interrupted = hybrid.audio_mut().take_recorder_interrupted();
             recorder_auto_stopped = hybrid.audio_mut().take_recorder_auto_stopped();
             max_recording_duration = hybrid.audio().max_recording_duration();
-            let tts_active = hybrid.tts().is_active();
+            let tts_active = self.tts_state.local_tts_is_active;
+            let file_line = hybrid.cached_active_line_idx();
             let audio = hybrid.audio();
             let pos = audio.position_ms();
             let dur = audio.duration_ms();
@@ -1112,6 +1136,17 @@ impl AppState {
             let starting = audio.is_recorder_starting();
             let elapsed = audio.recording_elapsed_ms();
             let level = audio.recording_level();
+            if !tts_active {
+                if playing {
+                    if file_line.is_some() && self.tts_state.active_line_idx != file_line {
+                        self.tts_state.active_line_idx = file_line;
+                        dirty = true;
+                    }
+                } else if self.listening_is_playing && self.tts_state.active_line_idx.is_some() {
+                    self.tts_state.active_line_idx = None;
+                    dirty = true;
+                }
+            }
             if starting != self.recorder_starting {
                 self.recorder_starting = starting;
                 dirty = true;
@@ -1379,15 +1414,13 @@ impl AppState {
                                 hybrid.audio_mut().set_rate(material_rate);
                             }
                         }
-                        if (!self.initial_route_resolved || tts_rate_changed)
-                            && let Ok(mut hybrid) = self.hybrid_audio.lock()
-                        {
-                            hybrid.tts_mut().set_rate(tts_rate);
+                        if !self.initial_route_resolved || tts_rate_changed {
+                            self.local_tts.client().set_rate(tts_rate);
                         }
-                        if (!self.initial_route_resolved || voice_changed)
-                            && let Ok(mut hybrid) = self.hybrid_audio.lock()
-                        {
-                            hybrid.tts_mut().set_voice(prof.local_tts_voice.clone());
+                        if !self.initial_route_resolved || voice_changed {
+                            self.local_tts
+                                .client()
+                                .set_voice(prof.local_tts_voice.clone());
                         }
                         self.profile = prof;
                     }
@@ -2106,6 +2139,8 @@ impl AppState {
             AppEvent::AiConfigSaved { config, sources } => {
                 self.openai_tts_cooldown_until_ms = 0;
                 self.tts_state.notice = None;
+                let seq = self.local_tts.client().allocate_seq();
+                self.local_tts_notice_watermark_seq = self.local_tts_notice_watermark_seq.max(seq);
                 self.settings_draft
                     .mark_ai_config_saved_sync(&config, &sources);
                 self.ai_config_sources = sources;
@@ -2135,6 +2170,7 @@ impl AppState {
                     return;
                 }
                 self.tts_state.notice = None;
+                self.stop_local_tts();
                 let rate = self.profile.tts_rate.clamp(0.5, 1.5);
                 let play_res = self
                     .hybrid_audio
@@ -2143,7 +2179,7 @@ impl AppState {
                     .and_then(|mut hybrid| {
                         hybrid.set_rate(rate);
                         hybrid
-                            .play_text_or_cache_with_line(&text, Some(&path), line_idx)
+                            .play_cached_file_with_line(&path, line_idx)
                             .map_err(|e| e.to_string())
                     });
                 match play_res {
@@ -2202,23 +2238,22 @@ impl AppState {
                     };
                 if self.tts_fallback_allowed {
                     let rate = self.profile.tts_rate.clamp(0.5, 1.5);
-                    // Play local first; speak_local_now may overwrite notice if local engine is unavailable.
-                    self.speak_local_now(&text, rate, line_idx);
-                    let local_also_failed = self
-                        .tts_state
-                        .notice
-                        .as_deref()
-                        .is_some_and(|n| n != reason);
-                    let shown_reason = if local_also_failed {
-                        format!("{reason}（本地语音引擎当前也不可用）")
-                    } else {
-                        reason
-                    };
-                    self.tts_state.notice = Some(shown_reason.clone());
-                    self.toast_keyed("tts-fallback", NoticeKind::Warning, shown_reason);
+                    self.tts_state.notice = Some(reason.clone());
+                    self.toast_keyed("tts-fallback", NoticeKind::Warning, reason.clone());
+                    let _ = self.speak_local_with_origin(
+                        &text,
+                        rate,
+                        line_idx,
+                        SpeakOrigin::OnlineFallback {
+                            online_reason: reason,
+                        },
+                    );
                 } else {
                     self.tts_state.notice = Some(reason);
                 }
+            }
+            AppEvent::LocalTts(ev) => {
+                self.apply_local_tts_worker_event(ev);
             }
             AppEvent::MistakeQueueReady { cards } => {
                 self.review_queue = cards;
@@ -3869,6 +3904,7 @@ impl AppState {
 
         self.listening_active_segment_id = Some(segment_id);
         let path = PathBuf::from(audio_path);
+        self.stop_local_tts();
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             let audio = hybrid.audio_mut();
             let need_load = audio.current_path() != Some(path.as_path());
@@ -3889,6 +3925,7 @@ impl AppState {
     }
 
     pub fn toggle_listening_play_pause(&mut self) {
+        let mut started_file = false;
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             let audio = hybrid.audio_mut();
             if audio.is_playing() {
@@ -3897,7 +3934,11 @@ impl AppState {
             } else if audio.current_path().is_some() {
                 audio.play();
                 self.listening_is_playing = true;
+                started_file = true;
             }
+        }
+        if started_file {
+            self.stop_local_tts();
         }
     }
 
@@ -4087,6 +4128,7 @@ impl AppState {
         {
             let path = PathBuf::from(&slice.audio_path);
             if path.is_file() {
+                self.stop_local_tts();
                 let mut hybrid = self.hybrid_audio.lock().map_err(|e| e.to_string())?;
                 let audio = hybrid.audio_mut();
                 audio.load_audio(&path).map_err(|e| e.to_string())?;
@@ -4331,32 +4373,34 @@ impl AppState {
     }
 
     pub fn play_speaking_demo(&mut self) {
-        if let Some(seg_id) = self.speaking_selected_segment_id {
-            for mat in &self.materials {
-                if let Some(audio_path) = mat.audio_path.as_deref()
-                    && let Some(seg) = self
-                        .segments_by_material
-                        .get(&mat.id)
-                        .and_then(|segs| segs.iter().find(|s| s.id == seg_id))
-                {
-                    let path = PathBuf::from(audio_path);
-                    if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-                        let audio = hybrid.audio_mut();
-                        if let Err(e) = audio.load_audio(&path) {
-                            self.last_error = Some((ErrorScope::Speaking, e.to_string(), false));
-                            self.messages.error(e.to_string());
-                            return;
-                        }
-                        audio.set_rate(f64::from(self.listening_material_rate));
-                        audio.play_segment(
-                            seg.start_ms.max(0) as u64,
-                            seg.end_ms.max(0) as u64,
-                            false,
-                        );
-                        self.listening_is_playing = true;
-                        return;
-                    }
+        let seg_audio = self.speaking_selected_segment_id.and_then(|seg_id| {
+            self.materials.iter().find_map(|mat| {
+                let audio_path = mat.audio_path.as_deref()?;
+                let seg = self
+                    .segments_by_material
+                    .get(&mat.id)?
+                    .iter()
+                    .find(|s| s.id == seg_id)?;
+                Some((
+                    PathBuf::from(audio_path),
+                    seg.start_ms.max(0) as u64,
+                    seg.end_ms.max(0) as u64,
+                ))
+            })
+        });
+        if let Some((path, start_ms, end_ms)) = seg_audio {
+            self.stop_local_tts();
+            if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+                let audio = hybrid.audio_mut();
+                if let Err(e) = audio.load_audio(&path) {
+                    self.last_error = Some((ErrorScope::Speaking, e.to_string(), false));
+                    self.messages.error(e.to_string());
+                    return;
                 }
+                audio.set_rate(f64::from(self.listening_material_rate));
+                audio.play_segment(start_ms, end_ms, false);
+                self.listening_is_playing = true;
+                return;
             }
         }
         let target = self.speaking_target_text.clone();
@@ -4375,6 +4419,7 @@ impl AppState {
         let Some(path) = self.speaking_last_audio_path.clone() else {
             return;
         };
+        self.stop_local_tts();
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             let audio = hybrid.audio_mut();
             if let Err(e) = audio.load_audio(&path) {
@@ -5034,6 +5079,7 @@ impl AppState {
         let Some(path) = self.review_last_recording_path.clone() else {
             return;
         };
+        self.stop_local_tts();
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             let audio = hybrid.audio_mut();
             if let Err(e) = audio.load_audio(&path) {

@@ -832,6 +832,7 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                     Button::new("回放录音")
                         .key("guided-speak-replay")
                         .on_press(move |st: &mut AppState| {
+                            st.stop_local_tts();
                             let play_res =
                                 st.hybrid_audio.lock().map_err(|e| e.to_string()).and_then(
                                     |mut hybrid| {

@@ -236,7 +236,9 @@ fn wordbook_graded_reader_listening_and_library_flows() {
         .unwrap();
     state.speak_english_line(&unit.payload.lines[0].text, 3);
     assert_eq!(state.tts_state.active_line_idx, Some(3));
-    assert!(!fake.spoken().is_empty());
+    common::wait_until(&mut state, "fake speech spoke line 3", |_| {
+        !fake.spoken().is_empty()
+    });
 
     state.speak_english("word");
     assert_eq!(state.tts_state.active_line_idx, None);
@@ -568,12 +570,14 @@ fn graded_listening_choice_shuffle_cloze_dual_match_tts_fallback_and_auto_meanin
     state.review_queue = vec![listen_card.clone()];
     state.current_review = Some(listen_card);
     state.play_review_listening_card().unwrap();
-    assert!(
-        fake.spoken()
-            .iter()
-            .any(|s| s.text.contains("Please speak slowly")),
-        "expected TTS fallback for empty audio_path, got {:?}",
-        fake.spoken()
+    common::wait_until(
+        &mut state,
+        "fake speech spoke listening card fallback",
+        |_| {
+            fake.spoken()
+                .iter()
+                .any(|s| s.text.contains("Please speak slowly"))
+        },
     );
     state.route = NavRoute::ReviewQueue;
     let _ = build_shell(&state, &ui);

@@ -345,6 +345,7 @@ impl AppState {
         else {
             return;
         };
+        self.stop_local_tts();
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             let audio = hybrid.audio_mut();
             if let Err(e) = audio.load_audio(&path) {

@@ -353,11 +353,12 @@ impl AppState {
 
     pub fn request_delete_material(&mut self, material_id: Uuid) {
         // Release audio handle first so Windows can unlink a playing/copied MP3.
-        if self.listening_material_id == Some(material_id)
-            && let Ok(mut hybrid) = self.hybrid_audio.lock()
-        {
-            hybrid.stop_and_unload_all();
-            self.listening_is_playing = false;
+        if self.listening_material_id == Some(material_id) {
+            self.stop_local_tts();
+            if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+                hybrid.stop_and_unload_all();
+                self.listening_is_playing = false;
+            }
         }
         self.pending_deletions = self.pending_deletions.saturating_add(1);
         let storage = Arc::clone(&self.storage);
@@ -404,11 +405,12 @@ impl AppState {
     }
 
     pub fn request_delete_shadowing_attempt(&mut self, attempt_id: Uuid) {
-        if self.shadowing.last_user_audio_path.is_some()
-            && let Ok(mut hybrid) = self.hybrid_audio.lock()
-        {
-            hybrid.stop_and_unload_all();
-            self.listening_is_playing = false;
+        if self.shadowing.last_user_audio_path.is_some() {
+            self.stop_local_tts();
+            if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+                hybrid.stop_and_unload_all();
+                self.listening_is_playing = false;
+            }
         }
         self.pending_deletions = self.pending_deletions.saturating_add(1);
         let storage = Arc::clone(&self.storage);

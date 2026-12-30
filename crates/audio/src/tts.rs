@@ -64,31 +64,12 @@ impl TtsEngine {
     }
 
     pub fn english_voices(&self) -> Vec<SpeechVoice> {
-        self.speech
-            .voices()
-            .iter()
-            .filter(|v| is_english_lang(&v.language))
-            .cloned()
-            .collect()
+        english_voices_from(&self.speech.voices())
     }
 
     /// Picks the best available English voice (Premium/Enhanced > default > en-US > first en*).
     pub fn preferred_english_voice(&self) -> Option<SpeechVoice> {
-        let mut english = self.english_voices();
-        if english.is_empty() {
-            return None;
-        }
-        english.sort_by_key(|v| {
-            let quality_rank = match v.quality {
-                SpeechVoiceQuality::Premium => 0,
-                SpeechVoiceQuality::Enhanced => 1,
-                _ => 2,
-            };
-            let default_rank = i32::from(!v.is_default);
-            let us_rank = i32::from(!v.language.eq_ignore_ascii_case("en-us"));
-            (quality_rank, default_rank, us_rank, v.name.clone())
-        });
-        english.into_iter().next()
+        preferred_english_voice_from(&self.english_voices())
     }
 
     pub fn auto_select_english_voice(&mut self) -> Result<SpeechVoice> {
@@ -131,7 +112,8 @@ impl TtsEngine {
             opts = opts.voice(id.clone());
         } else {
             let all = self.speech.voices();
-            if let Some(best) = self.preferred_english_voice() {
+            let english = english_voices_from(&all);
+            if let Some(best) = preferred_english_voice_from(&english) {
                 opts = opts.voice(best.id);
             } else if !all.is_empty() {
                 return Err(AudioError::NoEnglishVoice);
@@ -140,33 +122,70 @@ impl TtsEngine {
         Ok(opts)
     }
 
-    pub fn speak(&mut self, text: &str) -> Result<UtteranceId> {
-        self.speak_with_line(text, None)
+    /// Applies an atomic `(rate, voice)` snapshot and builds [`SpeechOptions`], optionally reusing
+    /// worker-cached availability and preferred English voice ID to avoid redundant blocking
+    /// speech-service probes.
+    pub fn prepare_speech_options(
+        &mut self,
+        rate: f64,
+        voice: Option<String>,
+        cached_available: bool,
+        cached_preferred_english_voice_id: Option<&str>,
+    ) -> Result<SpeechOptions> {
+        self.set_rate(rate);
+        self.set_voice(voice);
+        if !cached_available && !self.speech.is_available() {
+            return Err(AudioError::SpeechUnavailable);
+        }
+        let mut opts = SpeechOptions::new()
+            .language("en-US")
+            .rate(self.rate as f32);
+
+        if let Some(ref id) = self.selected_voice {
+            opts = opts.voice(id.clone());
+        } else if let Some(pref) =
+            cached_preferred_english_voice_id.filter(|s| !s.trim().is_empty())
+        {
+            opts = opts.voice(pref.to_owned());
+        } else {
+            let all = self.speech.voices();
+            let english = english_voices_from(&all);
+            if let Some(best) = preferred_english_voice_from(&english) {
+                opts = opts.voice(best.id);
+            } else if !all.is_empty() {
+                return Err(AudioError::NoEnglishVoice);
+            }
+        }
+        Ok(opts)
     }
 
-    pub fn speak_with_line(&mut self, text: &str, line_idx: Option<usize>) -> Result<UtteranceId> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Err(AudioError::SpeechFailed("empty utterance text".to_owned()));
-        }
-        let opts = self.build_options()?;
+    /// Dispatches a single utterance using pre-built [`SpeechOptions`], resetting previous line
+    /// and boundary tracking.
+    pub fn speak_prepared(
+        &mut self,
+        text: &str,
+        line_idx: Option<usize>,
+        opts: &SpeechOptions,
+    ) -> UtteranceId {
         self.line_map.clear();
         self.active_word = None;
         self.active_sentence = None;
         self.active_line_idx = None;
-        let id = self.speech.speak(trimmed, &opts);
+        let id = self.speech.speak(text, opts);
         if let Some(idx) = line_idx {
             self.line_map.insert(id, idx);
             self.active_line_idx = Some(idx);
         }
-        Ok(id)
+        id
     }
 
-    pub fn enqueue_lines(&mut self, lines: &[String]) -> Result<Vec<UtteranceId>> {
-        if lines.is_empty() {
-            return Ok(Vec::new());
-        }
-        let opts = self.build_options()?;
+    /// Stops any active utterance and enqueues non-empty lines sequentially using pre-built
+    /// [`SpeechOptions`].
+    pub fn enqueue_lines_prepared(
+        &mut self,
+        lines: &[String],
+        opts: &SpeechOptions,
+    ) -> Vec<UtteranceId> {
         self.speech.stop();
         self.line_map.clear();
         self.active_word = None;
@@ -179,14 +198,35 @@ impl TtsEngine {
             if trimmed.is_empty() {
                 continue;
             }
-            let id = self.speech.enqueue(trimmed, &opts);
+            let id = self.speech.enqueue(trimmed, opts);
             self.line_map.insert(id, idx);
             if self.active_line_idx.is_none() {
                 self.active_line_idx = Some(idx);
             }
             ids.push(id);
         }
-        Ok(ids)
+        ids
+    }
+
+    pub fn speak(&mut self, text: &str) -> Result<UtteranceId> {
+        self.speak_with_line(text, None)
+    }
+
+    pub fn speak_with_line(&mut self, text: &str, line_idx: Option<usize>) -> Result<UtteranceId> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(AudioError::SpeechFailed("empty utterance text".to_owned()));
+        }
+        let opts = self.build_options()?;
+        Ok(self.speak_prepared(trimmed, line_idx, &opts))
+    }
+
+    pub fn enqueue_lines(&mut self, lines: &[String]) -> Result<Vec<UtteranceId>> {
+        if lines.is_empty() {
+            return Ok(Vec::new());
+        }
+        let opts = self.build_options()?;
+        Ok(self.enqueue_lines_prepared(lines, &opts))
     }
 
     pub fn pause(&self) {
@@ -281,6 +321,32 @@ impl TtsEngine {
             failed_message,
         }
     }
+}
+
+pub(crate) fn english_voices_from(voices: &[SpeechVoice]) -> Vec<SpeechVoice> {
+    voices
+        .iter()
+        .filter(|v| is_english_lang(&v.language))
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn preferred_english_voice_from(english: &[SpeechVoice]) -> Option<SpeechVoice> {
+    if english.is_empty() {
+        return None;
+    }
+    let mut sorted = english.to_vec();
+    sorted.sort_by_key(|v| {
+        let quality_rank = match v.quality {
+            SpeechVoiceQuality::Premium => 0,
+            SpeechVoiceQuality::Enhanced => 1,
+            _ => 2,
+        };
+        let default_rank = i32::from(!v.is_default);
+        let us_rank = i32::from(!v.language.eq_ignore_ascii_case("en-us"));
+        (quality_rank, default_rank, us_rank, v.name.clone())
+    });
+    sorted.into_iter().next()
 }
 
 fn is_english_lang(tag: &str) -> bool {

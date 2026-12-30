@@ -295,20 +295,20 @@ impl AppState {
     }
 
     fn play_shadowing_reference_audio_only(&mut self, target: &str) {
-        if let Some(ref_path) = self.resolve_effective_ref_audio_path()
-            && let Ok(mut hybrid) = self.hybrid_audio.lock()
-        {
-            hybrid.tts_mut().stop();
-            let audio = hybrid.audio_mut();
-            if audio.load_audio(&ref_path).is_ok() {
-                audio.set_rate(self.shadowing.rate);
-                if let Some((lo, hi)) = self.shadowing.ref_bounds_ms {
-                    audio.play_segment(lo, hi, false);
-                } else {
-                    audio.play();
+        if let Some(ref_path) = self.resolve_effective_ref_audio_path() {
+            self.stop_local_tts();
+            if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+                let audio = hybrid.audio_mut();
+                if audio.load_audio(&ref_path).is_ok() {
+                    audio.set_rate(self.shadowing.rate);
+                    if let Some((lo, hi)) = self.shadowing.ref_bounds_ms {
+                        audio.play_segment(lo, hi, false);
+                    } else {
+                        audio.play();
+                    }
+                    self.listening_is_playing = true;
+                    return;
                 }
-                self.listening_is_playing = true;
-                return;
             }
         }
         self.speak_english_at_rate(target, self.shadowing.rate);
@@ -338,10 +338,12 @@ impl AppState {
                 ..
             }
         );
+        if !keep_ref_playing {
+            self.stop_local_tts();
+        }
         let starting = {
             let mut hybrid = self.hybrid_audio.lock().map_err(|e| e.to_string())?;
             if !keep_ref_playing {
-                hybrid.tts_mut().stop();
                 hybrid.audio_mut().pause();
             }
             let audio = hybrid.audio_mut();
@@ -543,8 +545,8 @@ impl AppState {
         let Some(path) = self.shadowing.last_user_audio_path.clone() else {
             return;
         };
+        self.stop_local_tts();
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.tts_mut().stop();
             let audio = hybrid.audio_mut();
             if let Err(e) = audio.load_audio(&path) {
                 self.messages.warning(format!("无法回放录音：{e}"));
@@ -562,8 +564,8 @@ impl AppState {
             self.messages.warning("录音文件不存在或已被清理");
             return;
         }
+        self.stop_local_tts();
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.tts_mut().stop();
             let audio = hybrid.audio_mut();
             if audio.load_audio(&path).is_ok() {
                 audio.set_rate(1.0);

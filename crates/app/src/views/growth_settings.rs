@@ -698,12 +698,8 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
         ui,
     );
 
-    // 3. TTS Engine & Voice Selector
-    let en_voices = s
-        .hybrid_audio
-        .lock()
-        .map(|h| h.tts().english_voices())
-        .unwrap_or_default();
+    // 3. TTS Engine & Voice Selector (reads background-cached voice catalog; never probes OS speech on UI render)
+    let en_voices = &s.tts_state.local_tts_voices;
     let voice_opts: Vec<SelectOption> = en_voices
         .iter()
         .map(|v| SelectOption::new(v.id.clone(), format!("{} ({})", v.name, v.language)))
@@ -822,6 +818,8 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                     .color(theme.color_text_secondary)
                                     .wrap(),
                             )
+                    } else if !s.tts_state.local_tts_voices_ready {
+                        Text::new("正在检测系统英文音色...").secondary().build(ui)
                     } else if en_voices.is_empty() {
                         Alert::new("未检测到系统英文语音包。可在 Windows 设置 → 时间和语言 → 语音 中添加 English (US)，或切换到在线神经语音（/audio/speech）。")
                             .alert_type(AlertType::Warning)
