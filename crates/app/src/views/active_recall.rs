@@ -41,20 +41,20 @@ pub fn render_active_recall_body(s: &AppState, ui: &UiCtx, host: RecallHost) -> 
                 return col();
             };
             (
-                gs.warmup_queue.first(),
-                gs.warmup_challenge.as_ref(),
-                gs.warmup_mode_pref,
-                gs.warmup_answer_shown,
-                gs.warmup_selected_choice,
-                &gs.warmup_input_edit,
-                gs.warmup_hint_level,
-                gs.warmup_attempt.as_ref(),
-                gs.warmup_voice_audio_path.as_ref(),
-                &gs.warmup_voice_status,
-                s.speaking_is_recording,
-                s.speaking_recording_elapsed_ms,
-                gs.warmup_done,
-                gs.warmup_queue.len(),
+                gs.recall.target_card(),
+                gs.recall.challenge.as_ref(),
+                gs.recall.mode_pref,
+                gs.recall.answer_shown,
+                gs.recall.selected_choice,
+                &gs.recall.input_edit,
+                gs.recall.hint_level,
+                gs.recall.attempt.as_ref(),
+                gs.recall.voice_audio_path.as_ref(),
+                &gs.recall.voice_status,
+                gs.recall.is_recording,
+                gs.recall.recording_elapsed_ms,
+                gs.recall.done,
+                gs.recall.queue.len(),
                 "热身复习",
                 "guided-warmup",
             )
@@ -553,7 +553,8 @@ fn render_inner(
                                         .guided
                                         .as_mut()
                                         .expect("guided active")
-                                        .warmup_input_edit
+                                        .recall
+                                        .input_edit
                                 } else {
                                     &mut st.review_recall.input_edit
                                 }
@@ -912,12 +913,7 @@ fn render_inner(
         let rating_pending = if is_guided {
             s.guided
                 .as_ref()
-                .and_then(|g| g.warmup_queue.first())
-                .map(|c| {
-                    s.guided_warmup_last_rated_card == Some(c.id)
-                        && s.review_rating_pending.contains(&c.id)
-                })
-                .unwrap_or(false)
+                .is_some_and(|g| g.recall.is_current_rating_pending())
         } else {
             s.current_review
                 .as_ref()

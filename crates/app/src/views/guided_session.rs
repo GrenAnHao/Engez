@@ -143,13 +143,13 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
 }
 
 fn render_warmup(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
-    if gs.warmup_queue.is_empty() {
+    if gs.recall.queue.is_empty() {
         return col()
             .w_full()
             .gap(12.0)
             .child(Text::new("热身复习已完成，继续进入本节内容。").build(ui));
     }
-    if gs.warmup_challenge.is_none() {
+    if gs.recall.challenge.is_none() {
         return col()
             .w_full()
             .gap(12.0)
@@ -814,16 +814,18 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                         .build(ui),
                 )
                 .child({
-                    let mut rec_btn = Button::new(if s.speaking_is_recording {
+                    let speaking_recording = s.speaking_is_recording
+                        && s.recording_owner == Some(crate::state::RecordingOwner::GuidedSpeaking);
+                    let mut rec_btn = Button::new(if speaking_recording {
                         "停止录音"
                     } else {
                         "录音作答"
                     })
                     .key("guided-speak-rec")
-                    .danger(s.speaking_is_recording)
+                    .danger(speaking_recording)
                     .icon(&icons::AUDIO)
                     .on_press(|st: &mut AppState| st.guided_speaking_toggle_recording());
-                    if !s.speaking_is_recording {
+                    if !speaking_recording {
                         rec_btn = rec_btn.primary();
                     }
                     rec_btn.build(ui)
@@ -856,9 +858,13 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                         .build(ui)
                 })),
         )
-        .children(s.speaking_is_recording.then(|| {
-            render_recording_level_meter(ui, s.recording_level, s.speaking_recording_elapsed_ms)
-        }))
+        .children(
+            (s.speaking_is_recording
+                && s.recording_owner == Some(crate::state::RecordingOwner::GuidedSpeaking))
+            .then(|| {
+                render_recording_level_meter(ui, s.recording_level, s.speaking_recording_elapsed_ms)
+            }),
+        )
         .children(match &gs.speaking_asr_status {
             AsyncStatus::Loading(tip) => Some(Spin::new().spinning(true).tip(tip).build(ui)),
             AsyncStatus::Error { message, .. } => Some(

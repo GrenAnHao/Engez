@@ -1,0 +1,531 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use english_core::Mistake;
+use uuid::Uuid;
+
+use crate::events::{AppEvent, ErrorScope, MistakeFailureKind};
+use crate::review::{RatingPersistJob, RecallContext, RecallEffect, RecallHost};
+use crate::state::{AppState, now_utc_ms};
+use crate::state_v2::WarmupAdvanceRollback;
+
+/// Result returned by a rating persistence worker: `(next_due_ms, captured_mistake, mistake_err)`.
+pub type PersistRatingOutcome = Result<(i64, Option<Mistake>, Option<String>), String>;
+
+impl AppState {
+    pub(crate) fn next_recall_epoch(&mut self) -> u64 {
+        self.next_recall_session_epoch = self.next_recall_session_epoch.wrapping_add(1).max(1);
+        self.next_recall_session_epoch
+    }
+
+    pub(crate) fn build_recall_context<'a>(
+        &'a self,
+        current_unit_id: Option<&'a str>,
+        now_ms: i64,
+    ) -> RecallContext<'a> {
+        RecallContext {
+            items: &self.items,
+            cards: &self.cards,
+            builtin_lexicon: &self.builtin_lexicon,
+            curriculum_units: &self.curriculum_units,
+            current_unit_id,
+            desired_retention: self.profile.effective_desired_retention(),
+            now_ms,
+        }
+    }
+
+    /// Unified asynchronous SQLite persistence executor for [`RecallSession`] rating jobs.
+    ///
+    /// Executes `Storage::record_card_review_tx` (plus optional `Again` mistake capture) inside
+    /// `spawn_blocking` and always replies with a single [`AppEvent::RatingSettled`] event.
+    pub fn run_persist_rating(&self, job: RatingPersistJob) {
+        let storage = Arc::clone(&self.storage);
+        self.run_persist_rating_with(job, move |job| {
+            let st = storage.lock().map_err(|e| e.to_string())?;
+            st.record_card_review_tx(&job.outcome, &job.review)
+                .map_err(|e| e.to_string())?;
+            let mut captured_mistake = None;
+            let mut mistake_err = None;
+            if let Some(ref m) = job.capture_mistake {
+                match st.record_or_bump_mistake(m) {
+                    Ok(saved) => captured_mistake = Some(saved),
+                    Err(e) => mistake_err = Some(format!("写入错题本失败：{e}")),
+                }
+            }
+            Ok((job.outcome.next_due_ms, captured_mistake, mistake_err))
+        });
+    }
+
+    /// Injectable persistence executor used by production (`run_persist_rating`) and integration
+    /// tests that simulate DB failure settlement without mutating SQLite triggers.
+    pub fn run_persist_rating_with<F>(&self, job: RatingPersistJob, persist_fn: F)
+    where
+        F: FnOnce(&RatingPersistJob) -> PersistRatingOutcome + Send + 'static,
+    {
+        let host = job.host;
+        let card_id = job.card.id;
+        let session_epoch = job.session_epoch;
+        let attempt_id = job.attempt_id;
+        let applied_optimistically = job.applied_optimistically;
+        let tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+
+        self.runtime.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || persist_fn(&job)).await;
+            match res {
+                Ok(Ok((next_due_ms, captured_mistake, mistake_err))) => {
+                    if let Some(message) = mistake_err {
+                        let _ = tx.send(AppEvent::MistakePersistenceFailed {
+                            kind: MistakeFailureKind::Capture,
+                            message,
+                        });
+                    }
+                    let _ = tx.send(AppEvent::RatingSettled {
+                        host,
+                        card_id,
+                        session_epoch,
+                        attempt_id,
+                        applied_optimistically,
+                        captured_mistake,
+                        result: Ok(next_due_ms),
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = tx.send(AppEvent::RatingSettled {
+                        host,
+                        card_id,
+                        session_epoch,
+                        attempt_id,
+                        applied_optimistically,
+                        captured_mistake: None,
+                        result: Err(message),
+                    });
+                }
+                Err(join_err) => {
+                    let _ = tx.send(AppEvent::RatingSettled {
+                        host,
+                        card_id,
+                        session_epoch,
+                        attempt_id,
+                        applied_optimistically,
+                        captured_mistake: None,
+                        result: Err(format!("评分后台任务异常：{join_err}")),
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub(crate) fn execute_recall_effects(&mut self, host: RecallHost, effects: Vec<RecallEffect>) {
+        self.execute_recall_effects_inner::<fn(&RatingPersistJob) -> PersistRatingOutcome>(
+            host, effects, None,
+        );
+    }
+
+    pub(crate) fn execute_recall_effects_with_persist<F>(
+        &mut self,
+        host: RecallHost,
+        effects: Vec<RecallEffect>,
+        persist_fn: F,
+    ) where
+        F: FnOnce(&RatingPersistJob) -> PersistRatingOutcome + Send + 'static,
+    {
+        self.execute_recall_effects_inner(host, effects, Some(persist_fn));
+    }
+
+    fn execute_recall_effects_inner<F>(
+        &mut self,
+        host: RecallHost,
+        effects: Vec<RecallEffect>,
+        mut persist_override: Option<F>,
+    ) where
+        F: FnOnce(&RatingPersistJob) -> PersistRatingOutcome + Send + 'static,
+    {
+        for effect in effects {
+            match effect {
+                RecallEffect::SpeakTarget { text } => {
+                    self.speak_english(&text);
+                }
+                RecallEffect::PlayListeningCard { card: _ } => {
+                    if let Err(e) = self.play_review_listening_card() {
+                        self.last_error = Some((ErrorScope::Review, e.clone(), false));
+                        self.messages.error(e);
+                    }
+                }
+                RecallEffect::PlaySegmentOrSpeak {
+                    front,
+                    fallback_text,
+                } => {
+                    let path = PathBuf::from(&front.audio_path);
+                    let mut played = false;
+                    if path.is_file()
+                        && let Ok(mut hybrid) = self.hybrid_audio.lock()
+                    {
+                        let audio = hybrid.audio_mut();
+                        if audio.load_audio(&path).is_ok() {
+                            audio.set_rate(f64::from(self.listening_material_rate));
+                            audio.play_segment(front.start_ms, front.end_ms, false);
+                            played = true;
+                        }
+                    }
+                    if played {
+                        self.stop_local_tts();
+                        self.listening_is_playing = true;
+                    } else if !fallback_text.trim().is_empty() {
+                        self.speak_english(&fallback_text);
+                    }
+                }
+                RecallEffect::StopRecording => match host {
+                    RecallHost::GuidedWarmup => self.stop_warmup_recording_if_active(),
+                    RecallHost::StandaloneReview => self.stop_review_recording_if_active(),
+                },
+                RecallEffect::ReplayRecording { path } => {
+                    self.stop_local_tts();
+                    if let Ok(mut hybrid) = self.hybrid_audio.lock() {
+                        let audio = hybrid.audio_mut();
+                        if let Err(e) = audio.load_audio(&path) {
+                            if host == RecallHost::StandaloneReview {
+                                self.last_error = Some((ErrorScope::Review, e.to_string(), false));
+                            }
+                            self.messages.error(e.to_string());
+                            continue;
+                        }
+                        audio.set_rate(1.0);
+                        audio.play();
+                        self.listening_is_playing = true;
+                    }
+                }
+                RecallEffect::ReclaimRecordings(paths) => {
+                    self.reclaim_unreferenced_owned_recordings(paths);
+                }
+                RecallEffect::StartVoiceTranscribe {
+                    host: ev_host,
+                    session_epoch,
+                    card_id,
+                    path,
+                    seq,
+                    cancel,
+                } => {
+                    let ai = Arc::clone(&self.ai);
+                    let tx = self.event_tx.clone();
+                    let waker = self.waker.clone();
+                    self.runtime.spawn(async move {
+                        match ai
+                            .transcribe_with_cancel(&path, Some(Arc::clone(&cancel)))
+                            .await
+                        {
+                            Ok(transcript) if !cancel.load(Ordering::SeqCst) => {
+                                let _ = tx.send(AppEvent::RecallVoiceTranscribed {
+                                    host: ev_host,
+                                    session_epoch,
+                                    seq,
+                                    card_id,
+                                    audio_path: path,
+                                    transcript,
+                                });
+                            }
+                            Ok(_) | Err(english_ai::AiError::Cancelled) => {
+                                let _ = tx.send(AppEvent::RecallAsrCancelled {
+                                    host: ev_host,
+                                    session_epoch,
+                                    seq,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppEvent::RecallVoiceTranscribeFailed {
+                                    host: ev_host,
+                                    session_epoch,
+                                    seq,
+                                    card_id,
+                                    message: err.to_string(),
+                                    retryable: err.is_retryable(),
+                                });
+                            }
+                        }
+                        if let Some(w) = waker {
+                            w();
+                        }
+                    });
+                }
+                RecallEffect::PersistRating(job) => {
+                    if let Some(custom_persist) = persist_override.take() {
+                        self.run_persist_rating_with(*job, custom_persist);
+                    } else {
+                        self.run_persist_rating(*job);
+                    }
+                }
+                RecallEffect::AdvanceGuidedStep => {
+                    let pre_snapshot = self.guided.as_ref().map(|gs| {
+                        (
+                            gs.session.current_step_idx,
+                            self.unit_progress.get(&gs.unit.id).cloned(),
+                        )
+                    });
+                    self.guided_next_step_inner(true);
+                    if let Some((prev_step_idx, previous_unit_progress)) = pre_snapshot
+                        && let Some(gs) = self.guided.as_mut()
+                    {
+                        gs.warmup_advance_rollback = Some(WarmupAdvanceRollback {
+                            prev_step_idx,
+                            advanced_step_idx: gs.session.current_step_idx,
+                            previous_unit_progress,
+                        });
+                    }
+                }
+                RecallEffect::RollbackGuidedStep => {
+                    let rollback_info = self.guided.as_mut().and_then(|gs| {
+                        let rb = gs.warmup_advance_rollback.take()?;
+                        if gs.session.current_step_idx == rb.advanced_step_idx {
+                            gs.session.current_step_idx = rb.prev_step_idx;
+                            Some((gs.unit.id.clone(), rb.previous_unit_progress))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((unit_id, previous_unit_progress)) = rollback_info {
+                        match previous_unit_progress {
+                            Some(progress) => {
+                                self.unit_progress.insert(unit_id, progress);
+                            }
+                            None => {
+                                self.unit_progress.remove(&unit_id);
+                            }
+                        }
+                    }
+                }
+                RecallEffect::RefreshCardsAndStats => {
+                    self.refresh_cards_and_stats();
+                }
+                RecallEffect::ToastInfo(msg) => {
+                    self.messages.info(msg);
+                }
+                RecallEffect::ToastWarning(msg) => {
+                    self.messages.warning(msg);
+                }
+                RecallEffect::ToastError {
+                    scope,
+                    message,
+                    retryable,
+                } => {
+                    self.last_error = Some((scope, message.clone(), retryable));
+                    self.messages.error(message);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_recall_rating_settled(
+        &mut self,
+        host: RecallHost,
+        card_id: Uuid,
+        session_epoch: u64,
+        attempt_id: u64,
+        captured_mistake: Option<Mistake>,
+        result: Result<i64, String>,
+    ) {
+        if let Err(ref message) = result {
+            self.logger.error(&format!(
+                "复习评分写库失败 (host={host:?}, card={card_id}): {message}"
+            ));
+        }
+
+        match host {
+            RecallHost::GuidedWarmup => {
+                let Some(unit_id) = self.guided.as_ref().map(|g| g.unit.id.clone()) else {
+                    match result {
+                        Ok(_) => {
+                            if let Some(m) = captured_mistake {
+                                self.upsert_cached_mistake(m);
+                                self.refresh_cards_and_stats_with_mistakes();
+                            } else {
+                                self.refresh_cards_and_stats();
+                            }
+                        }
+                        Err(raw) => {
+                            let msg = format!("热身评分保存失败，请重试：{raw}");
+                            self.last_error = Some((ErrorScope::Guided, msg.clone(), true));
+                            self.messages.error(msg);
+                        }
+                    }
+                    return;
+                };
+
+                let formatted_result = result.map_err(|raw| {
+                    let will_restore_visible_prompt = self.guided.as_ref().is_some_and(|g| {
+                        g.recall.session_epoch == session_epoch
+                            && !g.recall.guided_post_warmup_progressed
+                    });
+                    let card_exists = self.cards.iter().any(|c| c.id == card_id);
+                    if will_restore_visible_prompt && card_exists {
+                        format!("热身评分保存失败，已恢复本题，请重试：{raw}")
+                    } else {
+                        format!("热身评分保存失败，请重试：{raw}")
+                    }
+                });
+
+                let now_ms = now_utc_ms();
+                let mut effects = {
+                    let items = &self.items;
+                    let cards = &self.cards;
+                    let builtin_lexicon = &self.builtin_lexicon;
+                    let curriculum_units = &self.curriculum_units;
+                    let desired_retention = self.profile.effective_desired_retention();
+                    let ctx = RecallContext {
+                        items,
+                        cards,
+                        builtin_lexicon,
+                        curriculum_units,
+                        current_unit_id: Some(unit_id.as_str()),
+                        desired_retention,
+                        now_ms,
+                    };
+                    let Some(gs) = self.guided.as_mut() else {
+                        return;
+                    };
+                    let eff = gs.recall.apply_rating_settled(
+                        card_id,
+                        session_epoch,
+                        attempt_id,
+                        formatted_result,
+                        &ctx,
+                    );
+                    if gs.recall.pending_ratings.is_empty()
+                        && (gs.recall.queue.is_empty() || gs.recall.guided_post_warmup_progressed)
+                    {
+                        gs.warmup_advance_rollback = None;
+                    }
+                    eff
+                };
+
+                if let Some(mistake) = captured_mistake {
+                    self.upsert_cached_mistake(mistake);
+                    let had_refresh = effects
+                        .iter()
+                        .any(|e| matches!(e, RecallEffect::RefreshCardsAndStats));
+                    effects.retain(|e| !matches!(e, RecallEffect::RefreshCardsAndStats));
+                    self.execute_recall_effects(host, effects);
+                    if had_refresh {
+                        self.refresh_cards_and_stats_with_mistakes();
+                    }
+                } else {
+                    self.execute_recall_effects(host, effects);
+                }
+            }
+            RecallHost::StandaloneReview => {
+                // Standalone review still uses legacy AppState fields until ARCH-1 PR-3.
+                self.review_rating_pending.remove(&card_id);
+                match result {
+                    Ok(_) => {
+                        if let Some(mistake) = captured_mistake {
+                            self.upsert_cached_mistake(mistake);
+                            self.refresh_cards_and_stats_with_mistakes();
+                        } else {
+                            self.refresh_cards_and_stats();
+                        }
+                    }
+                    Err(raw) => {
+                        let msg = format!("评分保存失败，本题未提交，请重试：{raw}");
+                        self.last_error = Some((ErrorScope::Review, msg.clone(), true));
+                        self.messages.error(msg);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_recall_voice_transcribed(
+        &mut self,
+        host: RecallHost,
+        session_epoch: u64,
+        seq: u64,
+        card_id: Uuid,
+        audio_path: PathBuf,
+        transcript: String,
+    ) {
+        match host {
+            RecallHost::GuidedWarmup => {
+                let effects = match self.guided.as_mut() {
+                    Some(gs) => gs.recall.apply_voice_transcript(
+                        session_epoch,
+                        seq,
+                        card_id,
+                        audio_path,
+                        transcript,
+                    ),
+                    None => vec![RecallEffect::ReclaimRecordings(vec![audio_path])],
+                };
+                self.execute_recall_effects(host, effects);
+            }
+            RecallHost::StandaloneReview => {
+                if !self.asr_review.is_active(seq) {
+                    self.reclaim_unreferenced_owned_recordings([audio_path]);
+                    return;
+                }
+                self.apply_review_voice_transcript(card_id, audio_path, transcript);
+            }
+        }
+    }
+
+    pub(crate) fn apply_recall_asr_cancelled(
+        &mut self,
+        host: RecallHost,
+        session_epoch: u64,
+        seq: u64,
+    ) {
+        match host {
+            RecallHost::GuidedWarmup => {
+                if let Some(gs) = self.guided.as_mut() {
+                    gs.recall.cancel_voice_loading(session_epoch, seq);
+                }
+            }
+            RecallHost::StandaloneReview => {
+                if self.asr_review.is_current(seq) && self.review_recall.voice_status.is_loading() {
+                    self.review_recall.voice_status = crate::events::AsyncStatus::Idle;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_recall_voice_failed(
+        &mut self,
+        host: RecallHost,
+        session_epoch: u64,
+        seq: u64,
+        card_id: Uuid,
+        message: String,
+        retryable: bool,
+    ) {
+        match host {
+            RecallHost::GuidedWarmup => {
+                let effects = match self.guided.as_mut() {
+                    Some(gs) => gs.recall.apply_voice_failed(
+                        session_epoch,
+                        seq,
+                        card_id,
+                        message,
+                        retryable,
+                    ),
+                    None => Vec::new(),
+                };
+                self.execute_recall_effects(host, effects);
+            }
+            RecallHost::StandaloneReview => {
+                if self.asr_review.is_active(seq)
+                    && self.current_review.as_ref().map(|c| c.id) == Some(card_id)
+                    && self.review_recall.voice_status.is_loading()
+                {
+                    self.review_recall.voice_status = crate::events::AsyncStatus::Error {
+                        message: message.clone(),
+                        retryable,
+                    };
+                    self.last_error = Some((ErrorScope::Review, message.clone(), retryable));
+                    self.messages.error(message);
+                }
+            }
+        }
+    }
+}
