@@ -67,7 +67,7 @@ pub fn view(s: &AppState, ui: &UiCtx, active: PracticeTab) -> El {
         .w_full()
         .gap(20.0)
         .child(switcher)
-        .children(s.tts_state.notice.as_deref().map(|note| {
+        .children(s.settings.tts_state.notice.as_deref().map(|note| {
             Alert::new(note)
                 .key("practice-tts-notice")
                 .alert_type(AlertType::Warning)

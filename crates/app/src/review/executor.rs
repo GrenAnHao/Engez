@@ -5,26 +5,27 @@ use std::sync::atomic::Ordering;
 use english_core::Mistake;
 use uuid::Uuid;
 
+use crate::curriculum::WarmupAdvanceRollback;
 use crate::events::{AppEvent, ErrorScope, MistakeFailureKind};
-use crate::review::{RatingPersistJob, RecallContext, RecallEffect, RecallHost};
+use crate::mistakes::MistakeEvent;
+use crate::review::{RatingPersistJob, RecallContext, RecallEffect, RecallHost, ReviewEvent};
 use crate::state::{AppState, NavRoute, now_utc_ms};
-use crate::state_v2::WarmupAdvanceRollback;
 
 /// Result returned by a rating persistence worker: `(next_due_ms, captured_mistake, mistake_err)`.
 pub type PersistRatingOutcome = Result<(i64, Option<Mistake>, Option<String>), String>;
 
 impl AppState {
-    /// Synchronizes the standalone review queue with updated `self.cards` and `self.plan` after
+    /// Synchronizes the standalone review queue with updated `self.lexicon.cards` and `self.plan` after
     /// `SnapshotLoaded` or `CardsAndStatsRefreshed` (idle rebuild + non-existent card pruning).
     pub(crate) fn sync_review_queue_after_cards_snapshot(&mut self) {
         let now_ms = now_utc_ms();
         let on_review_route = self.route == NavRoute::ReviewQueue;
         let effects = {
             let ctx = RecallContext {
-                items: &self.items,
-                cards: &self.cards,
-                builtin_lexicon: &self.builtin_lexicon,
-                curriculum_units: &self.curriculum_units,
+                items: &self.lexicon.items,
+                cards: &self.lexicon.cards,
+                builtin_lexicon: &self.lexicon.builtin_lexicon,
+                curriculum_units: &self.curriculum.curriculum_units,
                 current_unit_id: None,
                 desired_retention: self.profile.effective_desired_retention(),
                 now_ms,
@@ -46,10 +47,10 @@ impl AppState {
         now_ms: i64,
     ) -> RecallContext<'a> {
         RecallContext {
-            items: &self.items,
-            cards: &self.cards,
-            builtin_lexicon: &self.builtin_lexicon,
-            curriculum_units: &self.curriculum_units,
+            items: &self.lexicon.items,
+            cards: &self.lexicon.cards,
+            builtin_lexicon: &self.lexicon.builtin_lexicon,
+            curriculum_units: &self.curriculum.curriculum_units,
             current_unit_id,
             desired_retention: self.profile.effective_desired_retention(),
             now_ms,
@@ -59,7 +60,7 @@ impl AppState {
     /// Unified asynchronous SQLite persistence executor for [`RecallSession`] rating jobs.
     ///
     /// Executes `Storage::record_card_review_tx` (plus optional `Again` mistake capture) inside
-    /// `spawn_blocking` and always replies with a single [`AppEvent::RatingSettled`] event.
+    /// `spawn_blocking` and always replies with a single [`ReviewEvent::RatingSettled`] event.
     pub fn run_persist_rating(&self, job: RatingPersistJob) {
         let storage = Arc::clone(&self.storage);
         self.run_persist_rating_with(job, move |job| {
@@ -97,12 +98,12 @@ impl AppState {
             match res {
                 Ok(Ok((next_due_ms, captured_mistake, mistake_err))) => {
                     if let Some(message) = mistake_err {
-                        let _ = tx.send(AppEvent::MistakePersistenceFailed {
-                            kind: MistakeFailureKind::Capture,
+                        let _ = tx.send(AppEvent::Mistakes(MistakeEvent::PersistenceFailed {
+                            kind: Box::new(MistakeFailureKind::Capture),
                             message,
-                        });
+                        }));
                     }
-                    let _ = tx.send(AppEvent::RatingSettled {
+                    let _ = tx.send(AppEvent::Review(ReviewEvent::RatingSettled {
                         host,
                         card_id,
                         session_epoch,
@@ -110,10 +111,10 @@ impl AppState {
                         applied_optimistically,
                         captured_mistake,
                         result: Ok(next_due_ms),
-                    });
+                    }));
                 }
                 Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::RatingSettled {
+                    let _ = tx.send(AppEvent::Review(ReviewEvent::RatingSettled {
                         host,
                         card_id,
                         session_epoch,
@@ -121,10 +122,10 @@ impl AppState {
                         applied_optimistically,
                         captured_mistake: None,
                         result: Err(message),
-                    });
+                    }));
                 }
                 Err(join_err) => {
-                    let _ = tx.send(AppEvent::RatingSettled {
+                    let _ = tx.send(AppEvent::Review(ReviewEvent::RatingSettled {
                         host,
                         card_id,
                         session_epoch,
@@ -132,7 +133,7 @@ impl AppState {
                         applied_optimistically,
                         captured_mistake: None,
                         result: Err(format!("评分后台任务异常：{join_err}")),
-                    });
+                    }));
                 }
             }
             if let Some(w) = waker {
@@ -188,14 +189,14 @@ impl AppState {
                     {
                         let audio = hybrid.audio_mut();
                         if audio.load_audio(&path).is_ok() {
-                            audio.set_rate(f64::from(self.listening_material_rate));
+                            audio.set_rate(f64::from(self.practice.listening_material_rate));
                             audio.play_segment(front.start_ms, front.end_ms, false);
                             played = true;
                         }
                     }
                     if played {
                         self.stop_local_tts();
-                        self.listening_is_playing = true;
+                        self.practice.listening_is_playing = true;
                     } else if !fallback_text.trim().is_empty() {
                         self.speak_english(&fallback_text);
                     }
@@ -217,7 +218,7 @@ impl AppState {
                         }
                         audio.set_rate(1.0);
                         audio.play();
-                        self.listening_is_playing = true;
+                        self.practice.listening_is_playing = true;
                     }
                 }
                 RecallEffect::ReclaimRecordings(paths) => {
@@ -240,31 +241,36 @@ impl AppState {
                             .await
                         {
                             Ok(transcript) if !cancel.load(Ordering::SeqCst) => {
-                                let _ = tx.send(AppEvent::RecallVoiceTranscribed {
-                                    host: ev_host,
-                                    session_epoch,
-                                    seq,
-                                    card_id,
-                                    audio_path: path,
-                                    transcript,
-                                });
+                                let _ = tx.send(AppEvent::Review(
+                                    ReviewEvent::RecallVoiceTranscribed {
+                                        host: ev_host,
+                                        session_epoch,
+                                        seq,
+                                        card_id,
+                                        audio_path: path,
+                                        transcript,
+                                    },
+                                ));
                             }
                             Ok(_) | Err(english_ai::AiError::Cancelled) => {
-                                let _ = tx.send(AppEvent::RecallAsrCancelled {
-                                    host: ev_host,
-                                    session_epoch,
-                                    seq,
-                                });
+                                let _ =
+                                    tx.send(AppEvent::Review(ReviewEvent::RecallAsrCancelled {
+                                        host: ev_host,
+                                        session_epoch,
+                                        seq,
+                                    }));
                             }
                             Err(err) => {
-                                let _ = tx.send(AppEvent::RecallVoiceTranscribeFailed {
-                                    host: ev_host,
-                                    session_epoch,
-                                    seq,
-                                    card_id,
-                                    message: err.to_string(),
-                                    retryable: err.is_retryable(),
-                                });
+                                let _ = tx.send(AppEvent::Review(
+                                    ReviewEvent::RecallVoiceTranscribeFailed {
+                                        host: ev_host,
+                                        session_epoch,
+                                        seq,
+                                        card_id,
+                                        message: err.to_string(),
+                                        retryable: err.is_retryable(),
+                                    },
+                                ));
                             }
                         }
                         if let Some(w) = waker {
@@ -280,15 +286,15 @@ impl AppState {
                     }
                 }
                 RecallEffect::AdvanceGuidedStep => {
-                    let pre_snapshot = self.guided.as_ref().map(|gs| {
+                    let pre_snapshot = self.curriculum.guided.as_ref().map(|gs| {
                         (
                             gs.session.current_step_idx,
-                            self.unit_progress.get(&gs.unit.id).cloned(),
+                            self.curriculum.unit_progress.get(&gs.unit.id).cloned(),
                         )
                     });
                     self.guided_next_step_inner(true);
                     if let Some((prev_step_idx, previous_unit_progress)) = pre_snapshot
-                        && let Some(gs) = self.guided.as_mut()
+                        && let Some(gs) = self.curriculum.guided.as_mut()
                     {
                         gs.warmup_advance_rollback = Some(WarmupAdvanceRollback {
                             prev_step_idx,
@@ -298,7 +304,7 @@ impl AppState {
                     }
                 }
                 RecallEffect::RollbackGuidedStep => {
-                    let rollback_info = self.guided.as_mut().and_then(|gs| {
+                    let rollback_info = self.curriculum.guided.as_mut().and_then(|gs| {
                         let rb = gs.warmup_advance_rollback.take()?;
                         if gs.session.current_step_idx == rb.advanced_step_idx {
                             gs.session.current_step_idx = rb.prev_step_idx;
@@ -310,10 +316,10 @@ impl AppState {
                     if let Some((unit_id, previous_unit_progress)) = rollback_info {
                         match previous_unit_progress {
                             Some(progress) => {
-                                self.unit_progress.insert(unit_id, progress);
+                                self.curriculum.unit_progress.insert(unit_id, progress);
                             }
                             None => {
-                                self.unit_progress.remove(&unit_id);
+                                self.curriculum.unit_progress.remove(&unit_id);
                             }
                         }
                     }
@@ -356,7 +362,8 @@ impl AppState {
 
         match host {
             RecallHost::GuidedWarmup => {
-                let Some(unit_id) = self.guided.as_ref().map(|g| g.unit.id.clone()) else {
+                let Some(unit_id) = self.curriculum.guided.as_ref().map(|g| g.unit.id.clone())
+                else {
                     match result {
                         Ok(_) => {
                             if let Some(m) = captured_mistake {
@@ -376,11 +383,12 @@ impl AppState {
                 };
 
                 let formatted_result = result.map_err(|raw| {
-                    let will_restore_visible_prompt = self.guided.as_ref().is_some_and(|g| {
-                        g.recall.session_epoch == session_epoch
-                            && !g.recall.guided_post_warmup_progressed
-                    });
-                    let card_exists = self.cards.iter().any(|c| c.id == card_id);
+                    let will_restore_visible_prompt =
+                        self.curriculum.guided.as_ref().is_some_and(|g| {
+                            g.recall.session_epoch == session_epoch
+                                && !g.recall.guided_post_warmup_progressed
+                        });
+                    let card_exists = self.lexicon.cards.iter().any(|c| c.id == card_id);
                     if will_restore_visible_prompt && card_exists {
                         format!("热身评分保存失败，已恢复本题，请重试：{raw}")
                     } else {
@@ -390,10 +398,10 @@ impl AppState {
 
                 let now_ms = now_utc_ms();
                 let mut effects = {
-                    let items = &self.items;
-                    let cards = &self.cards;
-                    let builtin_lexicon = &self.builtin_lexicon;
-                    let curriculum_units = &self.curriculum_units;
+                    let items = &self.lexicon.items;
+                    let cards = &self.lexicon.cards;
+                    let builtin_lexicon = &self.lexicon.builtin_lexicon;
+                    let curriculum_units = &self.curriculum.curriculum_units;
                     let desired_retention = self.profile.effective_desired_retention();
                     let ctx = RecallContext {
                         items,
@@ -404,7 +412,7 @@ impl AppState {
                         desired_retention,
                         now_ms,
                     };
-                    let Some(gs) = self.guided.as_mut() else {
+                    let Some(gs) = self.curriculum.guided.as_mut() else {
                         return;
                     };
                     let eff = gs.recall.apply_rating_settled(
@@ -442,10 +450,10 @@ impl AppState {
                 let now_ms = now_utc_ms();
                 let mut effects = {
                     let ctx = RecallContext {
-                        items: &self.items,
-                        cards: &self.cards,
-                        builtin_lexicon: &self.builtin_lexicon,
-                        curriculum_units: &self.curriculum_units,
+                        items: &self.lexicon.items,
+                        cards: &self.lexicon.cards,
+                        builtin_lexicon: &self.lexicon.builtin_lexicon,
+                        curriculum_units: &self.curriculum.curriculum_units,
                         current_unit_id: None,
                         desired_retention: self.profile.effective_desired_retention(),
                         now_ms,
@@ -486,10 +494,10 @@ impl AppState {
         let now_ms = now_utc_ms();
         let mut effects = {
             let ctx = RecallContext {
-                items: &self.items,
-                cards: &self.cards,
-                builtin_lexicon: &self.builtin_lexicon,
-                curriculum_units: &self.curriculum_units,
+                items: &self.lexicon.items,
+                cards: &self.lexicon.cards,
+                builtin_lexicon: &self.lexicon.builtin_lexicon,
+                curriculum_units: &self.curriculum.curriculum_units,
                 current_unit_id: None,
                 desired_retention: self.profile.effective_desired_retention(),
                 now_ms,
@@ -548,7 +556,7 @@ impl AppState {
     ) {
         match host {
             RecallHost::GuidedWarmup => {
-                let effects = match self.guided.as_mut() {
+                let effects = match self.curriculum.guided.as_mut() {
                     Some(gs) => gs.recall.apply_voice_transcript(
                         session_epoch,
                         seq,
@@ -581,7 +589,7 @@ impl AppState {
     ) {
         match host {
             RecallHost::GuidedWarmup => {
-                if let Some(gs) = self.guided.as_mut() {
+                if let Some(gs) = self.curriculum.guided.as_mut() {
                     gs.recall.cancel_voice_loading(session_epoch, seq);
                 }
             }
@@ -602,7 +610,7 @@ impl AppState {
     ) {
         match host {
             RecallHost::GuidedWarmup => {
-                let effects = match self.guided.as_mut() {
+                let effects = match self.curriculum.guided.as_mut() {
                     Some(gs) => gs.recall.apply_voice_failed(
                         session_epoch,
                         seq,

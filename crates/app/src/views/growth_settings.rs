@@ -52,40 +52,43 @@ fn render_overview(s: &AppState, ui: &UiCtx) -> El {
     let now_ms = now_utc_ms();
     let vocab_est = s.estimated_vocab();
     let known = s
-        .word_states
+        .word_states()
         .values()
         .filter(|w| w.state == WordFamiliarity::Known)
         .count();
     let learning = s
-        .word_states
+        .word_states()
         .values()
         .filter(|w| w.state == WordFamiliarity::Learning)
         .count();
     let ignored = s
-        .word_states
+        .word_states()
         .values()
         .filter(|w| w.state == WordFamiliarity::Ignored)
         .count();
     let total_tracked = (known + learning + ignored).max(1);
 
     let total_phonemes = s.phoneme_catalog().len().max(48);
-    let mastered_phonemes = s.phonetics.mastered_count();
-    let practiced_phonemes = s.phonetics.practiced_count();
-    let unresolved_count = s.mistakes.iter().filter(|m| !m.resolved).count();
+    let mastered_phonemes = s.practice.phonetics.mastered_count();
+    let practiced_phonemes = s.practice.phonetics.practiced_count();
+    let unresolved_count = s.mistakes.items.iter().filter(|m| !m.resolved).count();
 
-    let unit_progress_vec: Vec<_> = s.unit_progress.values().cloned().collect();
+    let unit_progress_vec: Vec<_> = s.curriculum.unit_progress.values().cloned().collect();
     let day_boundary = s.current_day_boundary();
     let heatmap = compute_activity_heatmap_with_boundary(
         now_ms,
         12,
         &s.reviews,
-        &s.speaking_sessions,
-        &s.shadowing_attempts,
+        &s.practice.speaking_sessions,
+        &s.practice.shadowing_attempts,
         &unit_progress_vec,
         day_boundary,
     );
-    let shadow_summary =
-        compute_shadowing_summary_with_boundary(now_ms, &s.shadowing_attempts, day_boundary);
+    let shadow_summary = compute_shadowing_summary_with_boundary(
+        now_ms,
+        &s.practice.shadowing_attempts,
+        day_boundary,
+    );
 
     let export_btn = Button::new("导出数据")
         .key("stats-export-btn")
@@ -102,7 +105,7 @@ fn render_overview(s: &AppState, ui: &UiCtx) -> El {
     let course_hint = format!(
         "已完成 {} / {} 节课程",
         s.completed_units_count(),
-        s.curriculum_units.len()
+        s.curriculum.curriculum_units.len()
     );
     let phonetics_hint = format!(
         "已练 {} 音素 · 跟读 {} 次",
@@ -209,6 +212,7 @@ fn render_overview(s: &AppState, ui: &UiCtx) -> El {
 
     let phoneme_pct = (mastered_phonemes as f32 / total_phonemes as f32 * 100.0).clamp(0.0, 100.0);
     let diag_summary_text = s
+        .practice
         .phonetics
         .diagnostics
         .first()
@@ -383,6 +387,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
     });
 
     let wb_options: Vec<SelectOption> = s
+        .wordbook
         .wordbooks
         .iter()
         .map(|w| {
@@ -535,8 +540,8 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
     );
 
     // 2. Offline Lexicon & External ECDICT
-    let ecdict_status_label = if s.ecdict_attached {
-        match s.ecdict_entry_count {
+    let ecdict_status_label = if s.settings.ecdict_attached {
+        match s.settings.ecdict_entry_count {
             Some(count) => format!("外部 ECDICT 已挂载（{count} 词条）"),
             None => "外部 ECDICT 已挂载".to_owned(),
         }
@@ -557,13 +562,13 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .gap(10.0)
                             .center_y()
                             .child(
-                                Tag::new(format!("内置离线词典 {} 词", s.lexicon_count))
+                                Tag::new(format!("内置离线词典 {} 词", s.lexicon.lexicon_count))
                                     .color(TagColor::Processing)
                                     .build(ui),
                             )
                             .child(
                                 Tag::new(ecdict_status_label)
-                                    .color(if s.ecdict_attached {
+                                    .color(if s.settings.ecdict_attached {
                                         TagColor::Success
                                     } else {
                                         TagColor::Default
@@ -587,7 +592,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .gap(10.0)
                             .center_y()
                             .child(
-                                Button::new(if s.settings_draft.ecdict_downloading {
+                                Button::new(if s.settings.settings_draft.ecdict_downloading {
                                     "正在下载并挂载..."
                                 } else {
                                     "一键下载完整 ECDICT（约 207 MB）"
@@ -595,11 +600,11 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                 .key("set-ecdict-download-btn")
                                 .primary()
                                 .icon(&icons::DOWNLOAD)
-                                .disabled(s.settings_draft.ecdict_downloading)
+                                .disabled(s.settings.settings_draft.ecdict_downloading)
                                 .on_press(|st: &mut AppState| st.download_and_attach_ecdict())
                                 .build(ui),
                             )
-                            .children(s.settings_draft.ecdict_downloading.then(|| {
+                            .children(s.settings.settings_draft.ecdict_downloading.then(|| {
                                 Button::new("取消下载")
                                     .key("set-ecdict-cancel-btn")
                                     .danger(true)
@@ -618,10 +623,10 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                     })
                                     .build(ui),
                             )
-                            .children(s.ecdict_attached.then(|| {
+                            .children(s.settings.ecdict_attached.then(|| {
                                 Button::new("卸载外部词典")
                                     .key("set-ecdict-detach")
-                                    .disabled(s.settings_draft.ecdict_downloading)
+                                    .disabled(s.settings.settings_draft.ecdict_downloading)
                                     .on_press(|st: &mut AppState| st.detach_external_ecdict())
                                     .build(ui)
                             })),
@@ -634,13 +639,16 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .child(Text::new("下载地址").secondary().build(ui))
                             .child(
                                 el().grow(1.0).min_w(0.0).child(
-                                    Input::new("set-ecdict-url", &s.settings_draft.ecdict_url_edit)
-                                        .placeholder(crate::state_v2::DEFAULT_ECDICT_DOWNLOAD_URL)
-                                        .disabled(s.settings_draft.ecdict_downloading)
-                                        .on_edit(|st: &mut AppState| {
-                                            &mut st.settings_draft.ecdict_url_edit
-                                        })
-                                        .build(ui),
+                                    Input::new(
+                                        "set-ecdict-url",
+                                        &s.settings.settings_draft.ecdict_url_edit,
+                                    )
+                                    .placeholder(crate::state_v2::DEFAULT_ECDICT_DOWNLOAD_URL)
+                                    .disabled(s.settings.settings_draft.ecdict_downloading)
+                                    .on_edit(|st: &mut AppState| {
+                                        &mut st.settings.settings_draft.ecdict_url_edit
+                                    })
+                                    .build(ui),
                                 ),
                             )
                             .child(
@@ -648,11 +656,12 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                     .key("set-ecdict-url-mirror")
                                     .text_btn()
                                     .size(ComponentSize::Small)
-                                    .disabled(s.settings_draft.ecdict_downloading)
+                                    .disabled(s.settings.settings_draft.ecdict_downloading)
                                     .on_press(|st: &mut AppState| {
-                                        st.settings_draft.ecdict_url_edit = rune::TextEdit::new(
-                                            crate::state_v2::MIRROR_ECDICT_DOWNLOAD_URL,
-                                        );
+                                        st.settings.settings_draft.ecdict_url_edit =
+                                            rune::TextEdit::new(
+                                                crate::ecdict_manager::MIRROR_ECDICT_DOWNLOAD_URL,
+                                            );
                                     })
                                     .build(ui),
                             )
@@ -661,49 +670,60 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                     .key("set-ecdict-url-reset")
                                     .text_btn()
                                     .size(ComponentSize::Small)
-                                    .disabled(s.settings_draft.ecdict_downloading)
+                                    .disabled(s.settings.settings_draft.ecdict_downloading)
                                     .on_press(|st: &mut AppState| {
-                                        st.settings_draft.ecdict_url_edit = rune::TextEdit::new(
-                                            crate::state_v2::DEFAULT_ECDICT_DOWNLOAD_URL,
-                                        );
+                                        st.settings.settings_draft.ecdict_url_edit =
+                                            rune::TextEdit::new(
+                                                crate::ecdict_manager::DEFAULT_ECDICT_DOWNLOAD_URL,
+                                            );
                                     })
                                     .build(ui),
                             ),
                     )
-                    .children(s.settings_draft.ecdict_downloading.then(|| {
+                    .children(s.settings.settings_draft.ecdict_downloading.then(|| {
                         col()
                             .w_full()
                             .gap(6.0)
                             .child(
-                                Progress::new(s.settings_draft.ecdict_download_pct)
+                                Progress::new(s.settings.settings_draft.ecdict_download_pct)
                                     .show_info(true)
                                     .build(ui),
                             )
-                            .children(s.settings_draft.ecdict_download_stage.as_deref().map(
-                                |stage| {
-                                    text(stage)
-                                        .font(theme.font_sm())
-                                        .color(theme.color_text_secondary)
-                                        .wrap()
-                                },
-                            ))
+                            .children(
+                                s.settings
+                                    .settings_draft
+                                    .ecdict_download_stage
+                                    .as_deref()
+                                    .map(|stage| {
+                                        text(stage)
+                                            .font(theme.font_sm())
+                                            .color(theme.color_text_secondary)
+                                            .wrap()
+                                    }),
+                            )
                     }))
-                    .children(s.settings_draft.ecdict_notice.as_ref().map(|(ok, msg)| {
-                        Alert::new(msg)
-                            .alert_type(if *ok {
-                                AlertType::Success
-                            } else {
-                                AlertType::Warning
-                            })
-                            .show_icon(true)
-                            .build(ui)
-                    })),
+                    .children(
+                        s.settings
+                            .settings_draft
+                            .ecdict_notice
+                            .as_ref()
+                            .map(|(ok, msg)| {
+                                Alert::new(msg)
+                                    .alert_type(if *ok {
+                                        AlertType::Success
+                                    } else {
+                                        AlertType::Warning
+                                    })
+                                    .show_icon(true)
+                                    .build(ui)
+                            }),
+                    ),
             ),
         ui,
     );
 
     // 3. TTS Engine & Voice Selector (reads background-cached voice catalog; never probes OS speech on UI render)
-    let en_voices = &s.tts_state.local_tts_voices;
+    let en_voices = &s.settings.tts_state.local_tts_voices;
     let voice_opts: Vec<SelectOption> = en_voices
         .iter()
         .map(|v| SelectOption::new(v.id.clone(), format!("{} ({})", v.name, v.language)))
@@ -822,7 +842,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                     .color(theme.color_text_secondary)
                                     .wrap(),
                             )
-                    } else if !s.tts_state.local_tts_voices_ready {
+                    } else if !s.settings.tts_state.local_tts_voices_ready {
                         Text::new("正在检测系统英文音色...").secondary().build(ui)
                     } else if en_voices.is_empty() {
                         Alert::new("未检测到系统英文语音包。可在 Windows 设置 → 时间和语言 → 语音 中添加 English (US)，或切换到在线神经语音（/audio/speech）。")
@@ -894,8 +914,8 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
     );
 
     // 4. AI / ASR Credentials (persisted to config.toml, never SQLite)
-    let src = &s.ai_config_sources;
-    let test_feedback = match &s.settings_draft.test_status {
+    let src = &s.settings.ai_config_sources;
+    let test_feedback = match &s.settings.settings_draft.test_status {
         AsyncStatus::Idle => None,
         AsyncStatus::Loading(tip) => Some(Spin::new().spinning(true).tip(tip).build(ui)),
         AsyncStatus::Ready(res) => Some(
@@ -921,12 +941,13 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
     };
 
     let cur_base = s
+        .settings
         .settings_draft
         .base_url_edit
         .text
         .trim()
         .trim_end_matches('/');
-    let cur_model = s.settings_draft.model_edit.text.trim();
+    let cur_model = s.settings.settings_draft.model_edit.text.trim();
     let preset_buttons = english_ai::PROVIDER_PRESETS.iter().map(|preset| {
         let is_active = cur_base == preset.base_url && cur_model == preset.model;
         let mut btn = Button::new(preset.label)
@@ -941,8 +962,8 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
         btn.build(ui)
     });
     let resolved_chat_url = english_ai::resolve_chat_url(
-        &s.settings_draft.base_url_edit.text,
-        &s.settings_draft.chat_path_edit.text,
+        &s.settings.settings_draft.base_url_edit.text,
+        &s.settings.settings_draft.chat_path_edit.text,
     );
 
     let ai_card = elevated_card(
@@ -971,12 +992,14 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                         ui,
                         "接口 Base URL",
                         src.base_url,
-                        Input::new("set-ai-url", &s.settings_draft.base_url_edit)
+                        Input::new("set-ai-url", &s.settings.settings_draft.base_url_edit)
                             .placeholder(
                                 "https://api.deepseek.com/v1（可填任意 OpenAI Chat 兼容地址）",
                             )
                             .width(420.0)
-                            .on_edit(|st: &mut AppState| &mut st.settings_draft.base_url_edit)
+                            .on_edit(|st: &mut AppState| {
+                                &mut st.settings.settings_draft.base_url_edit
+                            })
                             .build(ui),
                     ))
                     .child(
@@ -987,15 +1010,16 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                 ui,
                                 "Chat 接口路径",
                                 src.chat_path,
-                                Input::new("set-ai-chat-path", &s.settings_draft.chat_path_edit)
-                                    .placeholder(
-                                        "/chat/completions（或填完整 https://... 接口地址）",
-                                    )
-                                    .width(420.0)
-                                    .on_edit(|st: &mut AppState| {
-                                        &mut st.settings_draft.chat_path_edit
-                                    })
-                                    .build(ui),
+                                Input::new(
+                                    "set-ai-chat-path",
+                                    &s.settings.settings_draft.chat_path_edit,
+                                )
+                                .placeholder("/chat/completions（或填完整 https://... 接口地址）")
+                                .width(420.0)
+                                .on_edit(|st: &mut AppState| {
+                                    &mut st.settings.settings_draft.chat_path_edit
+                                })
+                                .build(ui),
                             ))
                             .child(
                                 row().w_full().gap(12.0).child(el().w(200.0)).child(
@@ -1012,12 +1036,17 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                         src.api_key,
                         PasswordInput::new(
                             "set-ai-key",
-                            &s.settings_draft.api_key_edit,
-                            s.settings_draft.api_key_visible,
+                            &s.settings.settings_draft.api_key_edit,
+                            s.settings.settings_draft.api_key_visible,
                         )
                         .placeholder(
-                            if s.settings_draft.api_key_from_env
-                                && s.settings_draft.api_key_edit.text.trim().is_empty()
+                            if s.settings.settings_draft.api_key_from_env
+                                && s.settings
+                                    .settings_draft
+                                    .api_key_edit
+                                    .text
+                                    .trim()
+                                    .is_empty()
                             {
                                 "由环境变量提供（保存不会写入文件）"
                             } else {
@@ -1026,11 +1055,12 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                         )
                         .width(420.0)
                         .on_edit(|st: &mut AppState| {
-                            st.settings_draft.api_key_dirty = true;
-                            &mut st.settings_draft.api_key_edit
+                            st.settings.settings_draft.api_key_dirty = true;
+                            &mut st.settings.settings_draft.api_key_edit
                         })
                         .on_toggle_visible(|st: &mut AppState| {
-                            st.settings_draft.api_key_visible = !st.settings_draft.api_key_visible;
+                            st.settings.settings_draft.api_key_visible =
+                                !st.settings.settings_draft.api_key_visible;
                         })
                         .build(ui),
                     ))
@@ -1038,34 +1068,44 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                         ui,
                         "对话模型",
                         src.model,
-                        Input::new("set-ai-model", &s.settings_draft.model_edit)
+                        Input::new("set-ai-model", &s.settings.settings_draft.model_edit)
                             .placeholder("deepseek-chat（可自定义任意模型名）")
                             .width(320.0)
-                            .on_edit(|st: &mut AppState| &mut st.settings_draft.model_edit)
+                            .on_edit(|st: &mut AppState| &mut st.settings.settings_draft.model_edit)
                             .build(ui),
                     ))
                     .child(config_field(
                         ui,
                         "Whisper 模型",
                         src.whisper_model,
-                        Input::new("set-whisper-model", &s.settings_draft.whisper_model_edit)
-                            .width(320.0)
-                            .on_edit(|st: &mut AppState| &mut st.settings_draft.whisper_model_edit)
-                            .build(ui),
+                        Input::new(
+                            "set-whisper-model",
+                            &s.settings.settings_draft.whisper_model_edit,
+                        )
+                        .width(320.0)
+                        .on_edit(|st: &mut AppState| {
+                            &mut st.settings.settings_draft.whisper_model_edit
+                        })
+                        .build(ui),
                     ))
                     .child(config_field(
                         ui,
                         "本地 whisper.cpp 路径（可选）",
                         src.whisper_cpp_bin,
-                        Input::new("set-whisper-bin", &s.settings_draft.whisper_cpp_bin_edit)
-                            .placeholder("留空则使用远端 Whisper API")
-                            .width(420.0)
-                            .disabled(s.asr_installing || s.homebrew_whisper_detecting)
-                            .on_edit(|st: &mut AppState| {
-                                st.settings_draft.whisper_paths_dirty = true;
-                                &mut st.settings_draft.whisper_cpp_bin_edit
-                            })
-                            .build(ui),
+                        Input::new(
+                            "set-whisper-bin",
+                            &s.settings.settings_draft.whisper_cpp_bin_edit,
+                        )
+                        .placeholder("留空则使用远端 Whisper API")
+                        .width(420.0)
+                        .disabled(
+                            s.settings.asr_installing || s.settings.homebrew_whisper_detecting,
+                        )
+                        .on_edit(|st: &mut AppState| {
+                            st.settings.settings_draft.whisper_paths_dirty = true;
+                            &mut st.settings.settings_draft.whisper_cpp_bin_edit
+                        })
+                        .build(ui),
                     ))
                     .child(config_field(
                         ui,
@@ -1073,14 +1113,16 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                         src.whisper_cpp_model,
                         Input::new(
                             "set-whisper-cpp-model",
-                            &s.settings_draft.whisper_cpp_model_edit,
+                            &s.settings.settings_draft.whisper_cpp_model_edit,
                         )
                         .placeholder("例如：ggml-base.en.bin（配合本地 whisper.cpp 使用）")
                         .width(420.0)
-                        .disabled(s.asr_installing || s.homebrew_whisper_detecting)
+                        .disabled(
+                            s.settings.asr_installing || s.settings.homebrew_whisper_detecting,
+                        )
                         .on_edit(|st: &mut AppState| {
-                            st.settings_draft.whisper_paths_dirty = true;
-                            &mut st.settings_draft.whisper_cpp_model_edit
+                            st.settings.settings_draft.whisper_paths_dirty = true;
+                            &mut st.settings.settings_draft.whisper_cpp_model_edit
                         })
                         .build(ui),
                     ))
@@ -1089,10 +1131,15 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                         ui,
                         "超时秒数",
                         src.timeout_secs,
-                        Input::new("set-ai-timeout", &s.settings_draft.timeout_secs_edit)
-                            .width(120.0)
-                            .on_edit(|st: &mut AppState| &mut st.settings_draft.timeout_secs_edit)
-                            .build(ui),
+                        Input::new(
+                            "set-ai-timeout",
+                            &s.settings.settings_draft.timeout_secs_edit,
+                        )
+                        .width(120.0)
+                        .on_edit(|st: &mut AppState| {
+                            &mut st.settings.settings_draft.timeout_secs_edit
+                        })
+                        .build(ui),
                     ))
                     .child(config_field(
                         ui,
@@ -1100,12 +1147,12 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                         src.whisper_timeout_secs,
                         Input::new(
                             "set-whisper-timeout",
-                            &s.settings_draft.whisper_timeout_secs_edit,
+                            &s.settings.settings_draft.whisper_timeout_secs_edit,
                         )
                         .placeholder("默认 180，本地 CPU 推理可调大")
                         .width(220.0)
                         .on_edit(|st: &mut AppState| {
-                            &mut st.settings_draft.whisper_timeout_secs_edit
+                            &mut st.settings.settings_draft.whisper_timeout_secs_edit
                         })
                         .build(ui),
                     ))
@@ -1115,7 +1162,10 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                             .child(
                                 Button::new("仅保存配置")
                                     .key("set-ai-save-only")
-                                    .disabled(s.asr_installing || s.homebrew_whisper_detecting)
+                                    .disabled(
+                                        s.settings.asr_installing
+                                            || s.settings.homebrew_whisper_detecting,
+                                    )
                                     .on_press(|st: &mut AppState| st.save_and_test_ai_config(false))
                                     .build(ui),
                             )
@@ -1124,9 +1174,9 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                     .key("set-ai-save-test")
                                     .primary()
                                     .disabled(
-                                        s.settings_draft.test_status.is_loading()
-                                            || s.asr_installing
-                                            || s.homebrew_whisper_detecting,
+                                        s.settings.settings_draft.test_status.is_loading()
+                                            || s.settings.asr_installing
+                                            || s.settings.homebrew_whisper_detecting,
                                     )
                                     .on_press(|st: &mut AppState| st.save_and_test_ai_config(true))
                                     .build(ui),
@@ -1298,6 +1348,7 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                             "set-export-include-external-audio",
                                             s.backup.include_external_audio_in_zip,
                                         )
+                                        .label("包含引用的外部音频副本")
                                         .disabled(backup_busy)
                                         .on_change(|st: &mut AppState| {
                                             st.backup.include_external_audio_in_zip =
@@ -1329,10 +1380,18 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                                     .title("导出个人学习数据备份 (JSON)")
                                                     .file_name("english-studio-user-data.json")
                                                     .filter(FileFilter::new("JSON", ["json"]));
-                                                if let Some(path) = host.save_file(&opts) {
-                                                    st.export_user_data_to_path(path);
-                                                }
-                                                let _ = tx;
+                                                host.request_save_file(
+                                                    HostState::Any(st),
+                                                    &opts,
+                                                    tx,
+                                                    Box::new(|state, picked, _| {
+                                                        if let Some(st) = state.cast::<AppState>()
+                                                            && let Some(path) = picked
+                                                        {
+                                                            st.export_user_data_to_path(path);
+                                                        }
+                                                    }),
+                                                );
                                             })
                                             .build(ui),
                                     )
@@ -1347,10 +1406,18 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                                     .title("导出完整备份（JSON + 个人音频 ZIP）")
                                                     .file_name("english-studio-full-backup.zip")
                                                     .filter(FileFilter::new("ZIP", ["zip"]));
-                                                if let Some(path) = host.save_file(&opts) {
-                                                    st.export_user_data_zip_to_path(path);
-                                                }
-                                                let _ = tx;
+                                                host.request_save_file(
+                                                    HostState::Any(st),
+                                                    &opts,
+                                                    tx,
+                                                    Box::new(|state, picked, _| {
+                                                        if let Some(st) = state.cast::<AppState>()
+                                                            && let Some(path) = picked
+                                                        {
+                                                            st.export_user_data_zip_to_path(path);
+                                                        }
+                                                    }),
+                                                );
                                             })
                                             .build(ui),
                                     ),
@@ -1373,13 +1440,13 @@ fn render_settings(s: &AppState, ui: &UiCtx) -> El {
                                             .build(ui),
                                     )
                                     .child(
-                                        Button::new(if s.tts_cache_clearing {
+                                        Button::new(if s.settings.tts_cache_clearing {
                                             "正在清理缓存..."
                                         } else {
                                             "清理 TTS 缓存"
                                         })
                                         .key("set-clear-tts-cache")
-                                        .disabled(s.tts_cache_clearing)
+                                        .disabled(s.settings.tts_cache_clearing)
                                         .on_press(|st: &mut AppState| st.clear_tts_cache())
                                         .build(ui),
                                     ),
@@ -1437,13 +1504,13 @@ fn config_field(ui: &UiCtx, label: &str, source: ConfigValueSource, control: El)
 #[cfg(target_os = "macos")]
 fn render_macos_homebrew_whisper_button(s: &AppState, ui: &UiCtx) -> Option<El> {
     Some(
-        Button::new(if s.homebrew_whisper_detecting {
+        Button::new(if s.settings.homebrew_whisper_detecting {
             "正在检测 Homebrew whisper-cli..."
         } else {
             "自动检测 Homebrew whisper-cli"
         })
         .key("set-detect-homebrew-whisper")
-        .disabled(s.homebrew_whisper_detecting || s.asr_installing)
+        .disabled(s.settings.homebrew_whisper_detecting || s.settings.asr_installing)
         .on_press(|st: &mut AppState| {
             st.detect_homebrew_whisper_cli();
         })
@@ -1462,9 +1529,10 @@ fn render_offline_whisper_controls(
     src: &english_ai::AiConfigSources,
 ) -> El {
     let theme = ui.theme();
-    let busy = s.asr_installing || s.homebrew_whisper_detecting;
+    let busy = s.settings.asr_installing || s.settings.homebrew_whisper_detecting;
     let asr_root = s.paths.assets_dir.join("asr");
     let custom_model_path = s
+        .settings
         .ai_config
         .whisper_cpp_model
         .as_deref()
@@ -1476,10 +1544,10 @@ fn render_offline_whisper_controls(
         .map(|tier| SelectOption::new(tier.as_str(), tier.label_zh()))
         .collect();
 
-    let download_label = if s.asr_installing {
+    let download_label = if s.settings.asr_installing {
         "正在下载并应用离线模型..."
     } else if english_storage::official_bin_bundle_for_current_platform().is_some() {
-        if s.ai_config.whisper_cpp_bin.is_some() {
+        if s.settings.ai_config.whisper_cpp_bin.is_some() {
             "下载并应用所选模型档位（含校验程序包）"
         } else {
             "一键下载离线转写组件（应用所选档位）"
@@ -1488,11 +1556,11 @@ fn render_offline_whisper_controls(
         "下载并应用所选离线模型档位"
     };
 
-    let small_timeout_hint: Option<El> = if s.selected_whisper_model_tier
+    let small_timeout_hint: Option<El> = if s.settings.selected_whisper_model_tier
         == english_storage::WhisperModelTier::Small
-        && s.ai_config.whisper_timeout_secs < SMALL_TIER_RECOMMENDED_TIMEOUT_SECS
+        && s.settings.ai_config.whisper_timeout_secs < SMALL_TIER_RECOMMENDED_TIMEOUT_SECS
     {
-        let cur = s.ai_config.whisper_timeout_secs;
+        let cur = s.settings.ai_config.whisper_timeout_secs;
         let el_hint = match src.whisper_timeout_secs {
             ConfigValueSource::Default => col()
                 .w_full()
@@ -1547,7 +1615,7 @@ fn render_offline_whisper_controls(
                 .child(el().w(200.0).child(Text::new("离线模型档位（仅本地）").build(ui)))
                 .child(
                     Select::new("set-offline-whisper-tier", tier_options)
-                        .value(Some(s.selected_whisper_model_tier.as_str()))
+                        .value(Some(s.settings.selected_whisper_model_tier.as_str()))
                         .width(420.0)
                         .disabled(busy)
                         .on_choose::<AppState>(|st, val, _| {
@@ -1584,7 +1652,9 @@ fn render_offline_whisper_controls(
                 .child(
                     Button::new("取消下载")
                         .key("set-cancel-offline-asr")
-                        .disabled(!s.asr_installing && !s.homebrew_whisper_detecting)
+                        .disabled(
+                            !s.settings.asr_installing && !s.settings.homebrew_whisper_detecting,
+                        )
                         .on_press(|st: &mut AppState| {
                             st.cancel_offline_asr_install();
                         })
@@ -1592,16 +1662,18 @@ fn render_offline_whisper_controls(
                 )
                 .children(render_macos_homebrew_whisper_button(s, ui)),
         )
-        .children(s.asr_installing.then(|| {
-            Progress::new(s.asr_install_pct).show_info(true).build(ui)
+        .children(s.settings.asr_installing.then(|| {
+            Progress::new(s.settings.asr_install_pct)
+                .show_info(true)
+                .build(ui)
         }))
-        .children(s.asr_install_stage.as_deref().map(|stage| {
+        .children(s.settings.asr_install_stage.as_deref().map(|stage| {
             text(stage)
                 .font(theme.font_sm())
                 .color(theme.color_text_secondary)
                 .wrap()
         }))
-        .children(s.asr_install_notice.as_ref().map(|(ok, msg)| {
+        .children(s.settings.asr_install_notice.as_ref().map(|(ok, msg)| {
             Alert::new(msg)
                 .key("set-asr-install-notice")
                 .alert_type(if *ok {
@@ -1612,17 +1684,22 @@ fn render_offline_whisper_controls(
                 .show_icon(true)
                 .build(ui)
         }))
-        .children(s.homebrew_whisper_notice.as_ref().map(|(ok, msg)| {
-            Alert::new(msg)
-                .key("set-homebrew-whisper-notice")
-                .alert_type(if *ok {
-                    AlertType::Success
-                } else {
-                    AlertType::Warning
-                })
-                .show_icon(true)
-                .build(ui)
-        }))
+        .children(
+            s.settings
+                .homebrew_whisper_notice
+                .as_ref()
+                .map(|(ok, msg)| {
+                    Alert::new(msg)
+                        .key("set-homebrew-whisper-notice")
+                        .alert_type(if *ok {
+                            AlertType::Success
+                        } else {
+                            AlertType::Warning
+                        })
+                        .show_icon(true)
+                        .build(ui)
+                }),
+        )
         .children(small_timeout_hint)
         .child(
             text(

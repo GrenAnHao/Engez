@@ -9,10 +9,15 @@ use crate::views::common::{elevated_card, item_kind_label, soft_shadow};
 
 /// Full-width inline editor card for the currently selected item in `收藏与卡片`.
 pub fn render_item_detail_card(s: &AppState, ui: &UiCtx) -> Option<El> {
-    let item_id = s.selected_vocab_item_id?;
-    let item = s.items.iter().find(|i| i.id == item_id)?;
-    let count = s.card_counts_by_item.get(&item.id).copied().unwrap_or(0);
-    let ct_value = s.vocab_manual_card_type.as_str();
+    let item_id = s.lexicon.selected_vocab_item_id?;
+    let item = s.lexicon.items.iter().find(|i| i.id == item_id)?;
+    let count = s
+        .lexicon
+        .card_counts_by_item
+        .get(&item.id)
+        .copied()
+        .unwrap_or(0);
+    let ct_value = s.lexicon.vocab_manual_card_type.as_str();
     let speak_text = item.text.clone();
 
     let extra = row()
@@ -33,7 +38,7 @@ pub fn render_item_detail_card(s: &AppState, ui: &UiCtx) -> Option<El> {
                 .size(ComponentSize::Small)
                 .text_btn()
                 .icon(&icons::CLOSE)
-                .on_press(|st: &mut AppState| st.selected_vocab_item_id = None)
+                .on_press(|st: &mut AppState| st.lexicon.selected_vocab_item_id = None)
                 .build(ui),
         )
         .child(
@@ -61,17 +66,17 @@ pub fn render_item_detail_card(s: &AppState, ui: &UiCtx) -> Option<El> {
         .gap(10.0)
         .child(Text::new("释义 / 翻译").secondary().build(ui))
         .child(
-            Input::new("vocab-detail-trans", &s.vocab_translation_edit)
+            Input::new("vocab-detail-trans", &s.lexicon.vocab_translation_edit)
                 .placeholder("输入中文释义")
-                .on_edit(|st: &mut AppState| &mut st.vocab_translation_edit)
+                .on_edit(|st: &mut AppState| &mut st.lexicon.vocab_translation_edit)
                 .build(ui),
         )
         .child(Text::new("备注").secondary().build(ui))
         .child(
-            TextArea::new("vocab-detail-note", &s.vocab_note_edit)
+            TextArea::new("vocab-detail-note", &s.lexicon.vocab_note_edit)
                 .rows(3)
                 .placeholder("添加语境或个人笔记")
-                .on_edit(|st: &mut AppState| &mut st.vocab_note_edit)
+                .on_edit(|st: &mut AppState| &mut st.lexicon.vocab_note_edit)
                 .build(ui),
         )
         .child(
@@ -106,7 +111,7 @@ pub fn render_item_detail_card(s: &AppState, ui: &UiCtx) -> Option<El> {
             .width(180.0)
             .on_choose::<AppState>(|st, v, _| {
                 if let Ok(ct) = v.parse::<CardType>() {
-                    st.vocab_manual_card_type = ct;
+                    st.lexicon.vocab_manual_card_type = ct;
                 }
             })
             .build(ui),
@@ -121,8 +126,12 @@ pub fn render_item_detail_card(s: &AppState, ui: &UiCtx) -> Option<El> {
             ),
         );
 
-    let mut item_cards: Vec<&english_core::Card> =
-        s.cards.iter().filter(|c| c.item_id == item_id).collect();
+    let mut item_cards: Vec<&english_core::Card> = s
+        .lexicon
+        .cards
+        .iter()
+        .filter(|c| c.item_id == item_id)
+        .collect();
     item_cards.sort_by_key(|c| c.created_at);
     let cards_list = if item_cards.is_empty() {
         col()
@@ -210,11 +219,11 @@ pub fn render_item_detail_card(s: &AppState, ui: &UiCtx) -> Option<El> {
 
 /// Full-width inline card for AI contextual explanations and draft card creation.
 pub fn render_ai_explain_card(s: &AppState, ui: &UiCtx) -> Option<El> {
-    if matches!(s.ai_status, AsyncStatus::Idle) && !s.ai_draft_open {
+    if matches!(s.lexicon.ai_status, AsyncStatus::Idle) && !s.lexicon.ai_draft_open {
         return None;
     }
 
-    let ai_block = match &s.ai_status {
+    let ai_block = match &s.lexicon.ai_status {
         AsyncStatus::Idle => None,
         AsyncStatus::Loading(tip) => Some(Spin::new().spinning(true).tip(tip).build(ui)),
         AsyncStatus::Error { message, retryable } => {
@@ -222,7 +231,7 @@ pub fn render_ai_explain_card(s: &AppState, ui: &UiCtx) -> Option<El> {
                 .key("ai-error-alert")
                 .alert_type(AlertType::Error)
                 .show_icon(true);
-            if *retryable && s.pending_ai_retry.is_some() {
+            if *retryable && s.lexicon.pending_ai_retry.is_some() {
                 alert = alert.action(
                     Button::new("重试")
                         .key("ai-retry-btn")
@@ -379,17 +388,17 @@ pub fn render_ai_explain_card(s: &AppState, ui: &UiCtx) -> Option<El> {
         .gap(8.0)
         .child(Text::new("正面").secondary().build(ui))
         .child(
-            Input::new("draft-front", &s.draft_front_edit)
+            Input::new("draft-front", &s.lexicon.draft_front_edit)
                 .placeholder("卡片正面")
-                .on_edit(|st: &mut AppState| &mut st.draft_front_edit)
+                .on_edit(|st: &mut AppState| &mut st.lexicon.draft_front_edit)
                 .build(ui),
         )
         .child(Text::new("背面").secondary().build(ui))
         .child(
-            TextArea::new("draft-back", &s.draft_back_edit)
+            TextArea::new("draft-back", &s.lexicon.draft_back_edit)
                 .rows(2)
                 .placeholder("卡片背面")
-                .on_edit(|st: &mut AppState| &mut st.draft_back_edit)
+                .on_edit(|st: &mut AppState| &mut st.lexicon.draft_back_edit)
                 .build(ui),
         );
 
@@ -398,17 +407,17 @@ pub fn render_ai_explain_card(s: &AppState, ui: &UiCtx) -> Option<El> {
         .gap(8.0)
         .child(Text::new("释义 / 翻译").secondary().build(ui))
         .child(
-            Input::new("draft-trans", &s.draft_translation_edit)
+            Input::new("draft-trans", &s.lexicon.draft_translation_edit)
                 .placeholder("中文释义")
-                .on_edit(|st: &mut AppState| &mut st.draft_translation_edit)
+                .on_edit(|st: &mut AppState| &mut st.lexicon.draft_translation_edit)
                 .build(ui),
         )
         .child(Text::new("备注").secondary().build(ui))
         .child(
-            TextArea::new("draft-note", &s.draft_note_edit)
+            TextArea::new("draft-note", &s.lexicon.draft_note_edit)
                 .rows(2)
                 .placeholder("搭配、例句或笔记")
-                .on_edit(|st: &mut AppState| &mut st.draft_note_edit)
+                .on_edit(|st: &mut AppState| &mut st.lexicon.draft_note_edit)
                 .build(ui),
         );
 
@@ -433,11 +442,11 @@ pub fn render_ai_explain_card(s: &AppState, ui: &UiCtx) -> Option<El> {
                             SelectOption::new("sentence", "句子"),
                         ],
                     )
-                    .value(Some(s.draft_card_type.as_str()))
+                    .value(Some(s.lexicon.draft_card_type.as_str()))
                     .width(120.0)
                     .on_choose::<AppState>(|st, v, _| {
                         if let Ok(ct) = v.parse::<CardType>() {
-                            st.draft_card_type = ct;
+                            st.lexicon.draft_card_type = ct;
                         }
                     })
                     .build(ui),
@@ -485,12 +494,12 @@ pub fn render_ai_explain_card(s: &AppState, ui: &UiCtx) -> Option<El> {
 
 /// Full-width inline feedback card for speaking recording analysis.
 pub fn render_speaking_feedback_card(s: &AppState, ui: &UiCtx) -> Option<El> {
-    if matches!(s.speaking_status, AsyncStatus::Idle) {
+    if matches!(s.practice.speaking_status, AsyncStatus::Idle) {
         return None;
     }
     let theme = ui.theme();
 
-    let body = match &s.speaking_status {
+    let body = match &s.practice.speaking_status {
         AsyncStatus::Idle => return None,
         AsyncStatus::Loading(tip) => Spin::new().spinning(true).tip(tip).build(ui),
         AsyncStatus::Error { message, retryable } => {
@@ -498,7 +507,7 @@ pub fn render_speaking_feedback_card(s: &AppState, ui: &UiCtx) -> Option<El> {
                 .key("right-speaking-error-alert")
                 .alert_type(AlertType::Error)
                 .show_icon(true);
-            if *retryable && s.pending_speaking_retry.is_some() {
+            if *retryable && s.practice.pending_speaking_retry.is_some() {
                 alert = alert.action(
                     Button::new("重试")
                         .key("right-speaking-retry-btn")
@@ -577,12 +586,12 @@ pub fn render_speaking_feedback_card(s: &AppState, ui: &UiCtx) -> Option<El> {
                         .child(
                             Checkbox::new(
                                 "speaking-gen-card-chk",
-                                s.speaking_create_card_with_mistakes,
+                                s.practice.speaking_create_card_with_mistakes,
                             )
                             .label("同步生成 speaking 复习卡片")
                             .on_change(|st: &mut AppState| {
-                                st.speaking_create_card_with_mistakes =
-                                    !st.speaking_create_card_with_mistakes;
+                                st.practice.speaking_create_card_with_mistakes =
+                                    !st.practice.speaking_create_card_with_mistakes;
                             })
                             .build(ui),
                         )

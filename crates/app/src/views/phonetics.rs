@@ -24,7 +24,7 @@ use crate::views::shadowing_charts::{dual_waveform_canvas_shared, pitch_contour_
 
 pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let mastered = s.phonetics.mastered_count();
+    let mastered = s.practice.phonetics.mastered_count();
     let total = s.phoneme_catalog().len().max(48);
 
     let sub_switcher = Segmented::new(
@@ -35,10 +35,10 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             SegmentedOption::new(PhoneticsSubTab::Shadowing.key(), "跟读与语调"),
             SegmentedOption::new(PhoneticsSubTab::Diagnostic.key(), "难点快速诊断"),
         ],
-        s.phonetics.sub_tab.key(),
+        s.practice.phonetics.sub_tab.key(),
     )
     .on_change::<AppState>(|st, val, _| {
-        st.phonetics.sub_tab = match val {
+        st.practice.phonetics.sub_tab = match val {
             "minimal_pairs" => PhoneticsSubTab::MinimalPairs,
             "shadowing" => {
                 st.ensure_shadowing_default_target();
@@ -78,7 +78,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 })),
         );
 
-    let audio_notice = s.phonetics.audio_notice.as_deref().map(|msg| {
+    let audio_notice = s.practice.phonetics.audio_notice.as_deref().map(|msg| {
         Alert::new(msg)
             .key("ph-audio-notice")
             .alert_type(AlertType::Warning)
@@ -86,7 +86,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             .build(ui)
     });
 
-    let body = match s.phonetics.sub_tab {
+    let body = match s.practice.phonetics.sub_tab {
         PhoneticsSubTab::Chart => render_chart_view(s, ui),
         PhoneticsSubTab::MinimalPairs => render_minimal_pairs_view(s, ui),
         PhoneticsSubTab::Shadowing => render_shadowing_view(s, ui),
@@ -110,11 +110,11 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         .child(header)
         .children(audio_notice)
         .child(body)
-        .children((!s.phonetics.progress_by_id.is_empty()).then(|| {
+        .children((!s.practice.phonetics.progress_by_id.is_empty()).then(|| {
             el().w_full().child(
                 text(format!(
                     "已跟听 {} 个音素 · 提示：辨音训练支持 Space 重播、1/2 选择、Enter 下一题、R 连听对比",
-                    s.phonetics.practiced_count()
+                    s.practice.phonetics.practiced_count()
                 ))
                 .font(theme.font_sm())
                 .color(theme.color_text_tertiary),
@@ -128,7 +128,7 @@ fn render_chart_view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
     let catalog = s.phoneme_catalog();
     let selected = s
-        .find_phoneme(&s.phonetics.selected_phoneme_id)
+        .find_phoneme(&s.practice.phonetics.selected_phoneme_id)
         .or_else(|| catalog.first());
 
     let category_switch = Segmented::new(
@@ -137,10 +137,10 @@ fn render_chart_view(s: &AppState, ui: &UiCtx) -> El {
             SegmentedOption::new(PhonemeChartTab::Vowels.key(), "元音 (20)"),
             SegmentedOption::new(PhonemeChartTab::Consonants.key(), "辅音 (28)"),
         ],
-        s.phonetics.chart_tab.key(),
+        s.practice.phonetics.chart_tab.key(),
     )
     .on_change::<AppState>(|st, val, _| {
-        st.phonetics.chart_tab = if val == "consonants" {
+        st.practice.phonetics.chart_tab = if val == "consonants" {
             PhonemeChartTab::Consonants
         } else {
             PhonemeChartTab::Vowels
@@ -148,7 +148,7 @@ fn render_chart_view(s: &AppState, ui: &UiCtx) -> El {
     })
     .build(ui);
 
-    let cn_active = s.phonetics.cn_priority_only;
+    let cn_active = s.practice.phonetics.cn_priority_only;
     let priority_toggle = el()
         .key("ph-cn-priority-pill")
         .px(10.0)
@@ -175,7 +175,8 @@ fn render_chart_view(s: &AppState, ui: &UiCtx) -> El {
                     Switch::new("ph-cn-priority-toggle", cn_active)
                         .size(ComponentSize::Small)
                         .on_change(|st: &mut AppState| {
-                            st.phonetics.cn_priority_only = !st.phonetics.cn_priority_only;
+                            st.practice.phonetics.cn_priority_only =
+                                !st.practice.phonetics.cn_priority_only;
                         })
                         .build(ui),
                 )
@@ -183,7 +184,8 @@ fn render_chart_view(s: &AppState, ui: &UiCtx) -> El {
                     el().key("ph-cn-priority-label")
                         .cursor(Cursor::Pointer)
                         .on_press(|st: &mut AppState| {
-                            st.phonetics.cn_priority_only = !st.phonetics.cn_priority_only;
+                            st.practice.phonetics.cn_priority_only =
+                                !st.practice.phonetics.cn_priority_only;
                         })
                         .child(text("高亮中国学习者高频难点").font(theme.font_sm()).color(
                             if cn_active {
@@ -215,7 +217,7 @@ fn render_chart_view(s: &AppState, ui: &UiCtx) -> El {
         .child(status_dot_legend(theme.primary.base, "学习中", ui))
         .child(status_dot_legend(theme.warning.base, "高频难点", ui));
 
-    let chart_content = match s.phonetics.chart_tab {
+    let chart_content = match s.practice.phonetics.chart_tab {
         PhonemeChartTab::Vowels => render_vowel_panel(s, ui, catalog),
         PhonemeChartTab::Consonants => render_consonant_matrix(s, ui, catalog),
     };
@@ -279,7 +281,7 @@ fn status_dot_legend(color: rune::Color, label: &str, ui: &UiCtx) -> El {
 
 fn render_vowel_panel(s: &AppState, ui: &UiCtx, catalog: &[PhonemeEntry]) -> El {
     let theme = ui.theme();
-    let is_diph = s.phonetics.vowel_mode == VowelChartMode::Diphthongs;
+    let is_diph = s.practice.phonetics.vowel_mode == VowelChartMode::Diphthongs;
     let target_cat = if is_diph {
         PhonemeCategory::Diphthong
     } else {
@@ -301,10 +303,10 @@ fn render_vowel_panel(s: &AppState, ui: &UiCtx, catalog: &[PhonemeEntry]) -> El 
             SegmentedOption::new(VowelChartMode::Monophthongs.key(), "单元音 (12)"),
             SegmentedOption::new(VowelChartMode::Diphthongs.key(), "双元音 (8)"),
         ],
-        s.phonetics.vowel_mode.key(),
+        s.practice.phonetics.vowel_mode.key(),
     )
     .on_change::<AppState>(|st, val, _| {
-        st.phonetics.vowel_mode = if val == "diphthongs" {
+        st.practice.phonetics.vowel_mode = if val == "diphthongs" {
             VowelChartMode::Diphthongs
         } else {
             VowelChartMode::Monophthongs
@@ -316,12 +318,15 @@ fn render_vowel_panel(s: &AppState, ui: &UiCtx, catalog: &[PhonemeEntry]) -> El 
     let backdrop = vowel_trapezoid_backdrop(
         is_diph,
         &all_diphthongs,
-        &s.phonetics.selected_phoneme_id,
+        &s.practice.phonetics.selected_phoneme_id,
         ui,
     );
 
     let mut overlay = el()
-        .key(format!("ph-vowel-trap-{}", s.phonetics.vowel_mode.key()))
+        .key(format!(
+            "ph-vowel-trap-{}",
+            s.practice.phonetics.vowel_mode.key()
+        ))
         .w(VOWEL_TRAP_W)
         .h(VOWEL_TRAP_H)
         .child(backdrop)
@@ -532,20 +537,20 @@ fn render_consonant_matrix(s: &AppState, ui: &UiCtx, catalog: &[PhonemeEntry]) -
 
 fn phoneme_tile(s: &AppState, ui: &UiCtx, entry: &PhonemeEntry, w: f32, h: f32, scope: &str) -> El {
     let theme = ui.theme();
-    let selected = s.phonetics.selected_phoneme_id == entry.id;
-    let status = s.phonetics.status_of(&entry.id);
-    let dim_non_priority = s.phonetics.cn_priority_only && !entry.cn_priority;
+    let selected = s.practice.phonetics.selected_phoneme_id == entry.id;
+    let status = s.practice.phonetics.status_of(&entry.id);
+    let dim_non_priority = s.practice.phonetics.cn_priority_only && !entry.cn_priority;
 
     let bg = if selected {
         theme.primary.base
-    } else if s.phonetics.cn_priority_only && entry.cn_priority {
+    } else if s.practice.phonetics.cn_priority_only && entry.cn_priority {
         theme.warning.bg
     } else {
         theme.color_bg_container
     };
     let border = if selected {
         theme.primary.base
-    } else if s.phonetics.cn_priority_only && entry.cn_priority {
+    } else if s.practice.phonetics.cn_priority_only && entry.cn_priority {
         theme.warning.base
     } else {
         theme.color_border_secondary
@@ -615,7 +620,7 @@ fn phoneme_tile(s: &AppState, ui: &UiCtx, entry: &PhonemeEntry, w: f32, h: f32, 
 
 fn render_phoneme_detail_card(s: &AppState, ui: &UiCtx, entry: &PhonemeEntry) -> El {
     let theme = ui.theme();
-    let status = s.phonetics.status_of(&entry.id);
+    let status = s.practice.phonetics.status_of(&entry.id);
     let pid_play = entry.id.clone();
     let pid_contrast = entry.id.clone();
 
@@ -648,7 +653,7 @@ fn render_phoneme_detail_card(s: &AppState, ui: &UiCtx, entry: &PhonemeEntry) ->
                 .py(5.0)
                 .cursor(Cursor::Pointer)
                 .on_press(move |st: &mut AppState| {
-                    st.set_phonetics_rate(st.phonetics.drill_rate);
+                    st.set_phonetics_rate(st.practice.phonetics.drill_rate);
                     st.speak_english(&word_play);
                 })
                 .child(
@@ -891,33 +896,33 @@ fn render_minimal_pairs_view(s: &AppState, ui: &UiCtx) -> El {
             SegmentedOption::new(MinimalPairSourceTab::CustomPair.key(), "任意双音素对比"),
             SegmentedOption::new(MinimalPairSourceTab::WeakReview.key(), "混淆错题巩固"),
         ],
-        s.phonetics.pair_source_tab.key(),
+        s.practice.phonetics.pair_source_tab.key(),
     )
     .on_change::<AppState>(|st, val, _| match val {
         "custom" => {
-            st.phonetics.pair_source_tab = MinimalPairSourceTab::CustomPair;
-            let a = st.phonetics.custom_phoneme_a.clone();
-            let b = st.phonetics.custom_phoneme_b.clone();
+            st.practice.phonetics.pair_source_tab = MinimalPairSourceTab::CustomPair;
+            let a = st.practice.phonetics.custom_phoneme_a.clone();
+            let b = st.practice.phonetics.custom_phoneme_b.clone();
             st.start_custom_minimal_pairs(&a, &b);
         }
         "weak" => st.start_weak_confusion_review(),
-        _ => st.phonetics.pair_source_tab = MinimalPairSourceTab::CuratedPacks,
+        _ => st.practice.phonetics.pair_source_tab = MinimalPairSourceTab::CuratedPacks,
     })
     .build(ui);
 
-    let selector_area = match s.phonetics.pair_source_tab {
+    let selector_area = match s.practice.phonetics.pair_source_tab {
         MinimalPairSourceTab::CuratedPacks => render_pack_cards(s, ui),
         MinimalPairSourceTab::CustomPair => render_custom_pair_picker(s, ui),
         MinimalPairSourceTab::WeakReview => render_weak_confusion_summary(s, ui),
     };
 
-    let drill_area = if let Some(ref notice) = s.phonetics.custom_empty_notice {
+    let drill_area = if let Some(ref notice) = s.practice.phonetics.custom_empty_notice {
         Alert::new(notice)
             .key("ph-custom-empty-alert")
             .alert_type(AlertType::Info)
             .show_icon(true)
             .build(ui)
-    } else if let Some(sess) = s.phonetics.session.as_ref() {
+    } else if let Some(sess) = s.practice.phonetics.session.as_ref() {
         render_active_minimal_pair_card(s, ui, sess)
     } else {
         elevated_card_pad(
@@ -938,7 +943,7 @@ fn render_minimal_pairs_view(s: &AppState, ui: &UiCtx) -> El {
         .child(source_switch)
         .child(selector_area)
         .child(drill_area)
-        .children((s.phonetics.session.is_none() && !s.phonetics.confusions.is_empty()).then(|| {
+        .children((s.practice.phonetics.session.is_none() && !s.practice.phonetics.confusions.is_empty()).then(|| {
             text("提示：每次答题都会实时更新混淆统计，错得最多的音素对会自动置顶在「混淆错题巩固」。")
                 .font(theme.font_sm())
                 .color(theme.color_text_tertiary)
@@ -947,8 +952,8 @@ fn render_minimal_pairs_view(s: &AppState, ui: &UiCtx) -> El {
 
 fn render_pack_cards(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let weak_ids = s.phonetics.latest_weak_packs();
-    let active_pack_id = match s.phonetics.session.as_ref().map(|ss| &ss.mode) {
+    let weak_ids = s.practice.phonetics.latest_weak_packs();
+    let active_pack_id = match s.practice.phonetics.session.as_ref().map(|ss| &ss.mode) {
         Some(MinimalPairQueueMode::CuratedPack(id)) => Some(id.as_str()),
         _ => None,
     };
@@ -1032,18 +1037,18 @@ fn render_custom_pair_picker(s: &AppState, ui: &UiCtx) -> El {
         .collect();
 
     let sel_a = Select::new("ph-custom-a", opts.clone())
-        .value(Some(s.phonetics.custom_phoneme_a.as_str()))
+        .value(Some(s.practice.phonetics.custom_phoneme_a.as_str()))
         .width(200.0)
         .on_choose::<AppState>(|st, val, _| {
-            let b = st.phonetics.custom_phoneme_b.clone();
+            let b = st.practice.phonetics.custom_phoneme_b.clone();
             st.start_custom_minimal_pairs(val, &b);
         })
         .build(ui);
     let sel_b = Select::new("ph-custom-b", opts)
-        .value(Some(s.phonetics.custom_phoneme_b.as_str()))
+        .value(Some(s.practice.phonetics.custom_phoneme_b.as_str()))
         .width(200.0)
         .on_choose::<AppState>(|st, val, _| {
-            let a = st.phonetics.custom_phoneme_a.clone();
+            let a = st.practice.phonetics.custom_phoneme_a.clone();
             st.start_custom_minimal_pairs(&a, val);
         })
         .build(ui);
@@ -1076,8 +1081,8 @@ fn render_custom_pair_picker(s: &AppState, ui: &UiCtx) -> El {
                         .key("ph-gen-custom-btn")
                         .primary()
                         .on_press(|st: &mut AppState| {
-                            let a = st.phonetics.custom_phoneme_a.clone();
-                            let b = st.phonetics.custom_phoneme_b.clone();
+                            let a = st.practice.phonetics.custom_phoneme_a.clone();
+                            let b = st.practice.phonetics.custom_phoneme_b.clone();
                             st.start_custom_minimal_pairs(&a, &b);
                         })
                         .build(ui),
@@ -1091,6 +1096,7 @@ fn render_custom_pair_picker(s: &AppState, ui: &UiCtx) -> El {
 fn render_weak_confusion_summary(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
     let rows: Vec<_> = s
+        .practice
         .phonetics
         .confusions
         .iter()
@@ -1190,7 +1196,7 @@ fn render_active_minimal_pair_card(
                                 .key("ph-drill-restart")
                                 .primary()
                                 .on_press(|st: &mut AppState| {
-                                    let kind = st.phonetics.drill_kind;
+                                    let kind = st.practice.phonetics.drill_kind;
                                     st.set_minimal_pair_drill_kind(kind);
                                 })
                                 .build(ui),
@@ -1199,7 +1205,7 @@ fn render_active_minimal_pair_card(
                             Button::new("查看 48 音标总览")
                                 .key("ph-drill-back-chart")
                                 .on_press(|st: &mut AppState| {
-                                    st.phonetics.sub_tab = PhoneticsSubTab::Chart;
+                                    st.practice.phonetics.sub_tab = PhoneticsSubTab::Chart;
                                 })
                                 .build(ui),
                         ),
@@ -1218,7 +1224,7 @@ fn render_active_minimal_pair_card(
             SegmentedOption::new(MinimalPairDrillKind::AbChoice.key(), "听音选词 (A/B)"),
             SegmentedOption::new(MinimalPairDrillKind::SameDifferent.key(), "同异判断"),
         ],
-        s.phonetics.drill_kind.key(),
+        s.practice.phonetics.drill_kind.key(),
     )
     .on_change::<AppState>(|st, val, _| {
         let k = if val == "same_diff" {
@@ -1236,7 +1242,7 @@ fn render_active_minimal_pair_card(
             SegmentedOption::new("0.75", "0.75× 慢速"),
             SegmentedOption::new("1.0", "1.0× 常速"),
         ],
-        if s.phonetics.drill_rate < 0.9 {
+        if s.practice.phonetics.drill_rate < 0.9 {
             "0.75"
         } else {
             "1.0"
@@ -1538,7 +1544,7 @@ fn compact_phoneme_compare(entry: &PhonemeEntry, sample_word: &str, ui: &UiCtx) 
 
 fn render_diagnostic_view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    if let Some(ref sum) = s.phonetics.diagnostic_summary {
+    if let Some(ref sum) = s.practice.phonetics.diagnostic_summary {
         let acc = english_core::percent_ratio(sum.correct_count, sum.total_questions, 0);
         let weak_cards: Vec<_> = sum
             .weak_pack_ids
@@ -1620,7 +1626,7 @@ fn render_diagnostic_view(s: &AppState, ui: &UiCtx) -> El {
                                     .key("ph-diag-retest")
                                     .on_press(|st: &mut AppState| {
                                         st.start_phonetics_diagnostic(
-                                            st.phonetics.diagnostic_full_mode,
+                                            st.practice.phonetics.diagnostic_full_mode,
                                         )
                                     })
                                     .build(ui),
@@ -1632,7 +1638,8 @@ fn render_diagnostic_view(s: &AppState, ui: &UiCtx) -> El {
                                         Button::new("进入 48 音标总览")
                                             .key("ph-diag-to-chart")
                                             .on_press(|st: &mut AppState| {
-                                                st.phonetics.sub_tab = PhoneticsSubTab::Chart;
+                                                st.practice.phonetics.sub_tab =
+                                                    PhoneticsSubTab::Chart;
                                             })
                                             .build(ui),
                                     )
@@ -1653,7 +1660,7 @@ fn render_diagnostic_view(s: &AppState, ui: &UiCtx) -> El {
         );
     }
 
-    if let Some(engine) = s.phonetics.diagnostic_engine.as_ref()
+    if let Some(engine) = s.practice.phonetics.diagnostic_engine.as_ref()
         && let Some(q) = engine.current_question()
     {
         let idx = engine.current_index() + 1;
@@ -1710,7 +1717,7 @@ fn render_diagnostic_view(s: &AppState, ui: &UiCtx) -> El {
                                         SegmentedOption::new("0.75", "0.75×"),
                                         SegmentedOption::new("1.0", "1.0×"),
                                     ],
-                                    if s.phonetics.drill_rate < 0.9 {
+                                    if s.practice.phonetics.drill_rate < 0.9 {
                                         "0.75"
                                     } else {
                                         "1.0"
@@ -1764,7 +1771,7 @@ fn render_diagnostic_view(s: &AppState, ui: &UiCtx) -> El {
         );
     }
 
-    let latest_banner = s.phonetics.diagnostics.first().map(|last| {
+    let latest_banner = s.practice.phonetics.diagnostics.first().map(|last| {
         let pct = if last.total_questions <= 0 {
             0
         } else {
@@ -1826,7 +1833,7 @@ fn render_diagnostic_view(s: &AppState, ui: &UiCtx) -> El {
 
 fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let sh = &s.shadowing;
+    let sh = &s.practice.shadowing;
     let is_recording = sh.phase == ShadowingPhase::Recording;
     let has_ref_file = sh
         .ref_audio_path
@@ -1835,7 +1842,7 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
     let has_user_wav = sh.last_user_audio_path.is_some();
 
     let mut source_opts: Vec<SelectOption> = Vec::new();
-    for u in s.curriculum_units.iter().take(6) {
+    for u in s.curriculum.curriculum_units.iter().take(6) {
         for (li, line) in u.payload.lines.iter().take(2).enumerate() {
             source_opts.push(SelectOption::new(
                 format!("unit|{}|{li}", u.id),
@@ -1843,8 +1850,8 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
             ));
         }
     }
-    for mat in &s.materials {
-        if let Some(segs) = s.segments_by_material.get(&mat.id) {
+    for mat in &s.practice.materials {
+        if let Some(segs) = s.practice.segments_by_material.get(&mat.id) {
             for seg in segs.iter().take(3) {
                 source_opts.push(SelectOption::new(
                     format!("seg|{}|{}", mat.id, seg.id),
@@ -1859,7 +1866,7 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
             format!("[口语] {}", short_label(&sc.starter_line, 44)),
         ));
     }
-    for m in s.mistakes.iter().filter(|m| !m.resolved).take(5) {
+    for m in s.mistakes.items.iter().filter(|m| !m.resolved).take(5) {
         source_opts.push(SelectOption::new(
             format!("mis|{}", m.id),
             format!("[错题] {}", short_label(&m.corrected, 44)),
@@ -1895,7 +1902,7 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                                             ["unit", uid, li_s] => {
                                                 if let Ok(li) = li_s.parse::<usize>()
                                                     && let Some(u) = st
-                                                        .curriculum_units
+                                                        .curriculum.curriculum_units
                                                         .iter()
                                                         .find(|x| x.id == *uid)
                                                     && let Some(line) = u.payload.lines.get(li)
@@ -1914,9 +1921,9 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                                                     uuid::Uuid::parse_str(mid_s),
                                                     uuid::Uuid::parse_str(sid_s),
                                                 ) && let Some(mat) =
-                                                    st.materials.iter().find(|m| m.id == mid)
+                                                    st.practice.materials.iter().find(|m| m.id == mid)
                                                     && let Some(seg) = st
-                                                        .segments_by_material
+                                                        .practice.segments_by_material
                                                         .get(&mid)
                                                         .and_then(|segs| {
                                                             segs.iter().find(|x| x.id == sid)
@@ -1955,7 +1962,7 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                                             ["mis", mid_s] => {
                                                 if let Ok(mid) = uuid::Uuid::parse_str(mid_s)
                                                     && let Some(m) =
-                                                        st.mistakes.iter().find(|x| x.id == mid)
+                                                        st.mistakes.items.iter().find(|x| x.id == mid)
                                                 {
                                                     st.set_shadowing_target(
                                                         english_core::ShadowingSourceKind::Mistake,
@@ -1975,9 +1982,9 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                                 Input::new("sh-custom-input", &sh.custom_text_edit)
                                     .placeholder("或输入任意英文句子...")
                                     .width(280.0)
-                                    .on_edit(|st: &mut AppState| &mut st.shadowing.custom_text_edit)
+                                    .on_edit(|st: &mut AppState| &mut st.practice.shadowing.custom_text_edit)
                                     .on_submit(|st: &mut AppState, _| {
-                                        let txt = st.shadowing.custom_text_edit.text.clone();
+                                        let txt = st.practice.shadowing.custom_text_edit.text.clone();
                                         st.set_shadowing_target(
                                             english_core::ShadowingSourceKind::Custom,
                                             txt,
@@ -1992,7 +1999,7 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                                 Button::new("设为跟读句")
                                     .key("sh-apply-custom-btn")
                                     .on_press(|st: &mut AppState| {
-                                        let txt = st.shadowing.custom_text_edit.text.clone();
+                                        let txt = st.practice.shadowing.custom_text_edit.text.clone();
                                         st.set_shadowing_target(
                                             english_core::ShadowingSourceKind::Custom,
                                             txt,
@@ -2084,7 +2091,7 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                                     },
                                 )
                                 .on_change::<AppState>(|st, v, _| {
-                                    st.shadowing.rate = match v {
+                                    st.practice.shadowing.rate = match v {
                                         "0.75" => 0.75,
                                         "0.85" => 0.85,
                                         _ => 1.0,
@@ -2100,8 +2107,8 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                                     .child(
                                         Switch::new("sh-shadow-mode", sh.shadow_mode_enabled)
                                             .on_change(|st: &mut AppState| {
-                                                st.shadowing.shadow_mode_enabled =
-                                                    !st.shadowing.shadow_mode_enabled;
+                                                st.practice.shadowing.shadow_mode_enabled =
+                                                    !st.practice.shadowing.shadow_mode_enabled;
                                             })
                                             .build(ui),
                                     ),
@@ -2123,7 +2130,7 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                                 .value(Some(sh.shadow_trigger_mode.key()))
                                 .width(156.0)
                                 .on_choose::<AppState>(|st, v, _| {
-                                    st.shadowing.shadow_trigger_mode = if v == "overlap" {
+                                    st.practice.shadowing.shadow_trigger_mode = if v == "overlap" {
                                         ShadowingTriggerMode::Overlap
                                     } else {
                                         ShadowingTriggerMode::AfterRef
@@ -2162,7 +2169,7 @@ fn render_shadowing_view(s: &AppState, ui: &UiCtx) -> El {
                                 .danger(is_recording)
                                 .icon(&icons::AUDIO)
                                 .on_press(|st: &mut AppState| {
-                                    if st.shadowing.phase == ShadowingPhase::Recording {
+                                    if st.practice.shadowing.phase == ShadowingPhase::Recording {
                                         if let Err(e) = st.shadowing_stop_recording() {
                                             st.messages.warning(e);
                                         }

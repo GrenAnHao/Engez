@@ -26,7 +26,7 @@ fn new_test_state(dir: &std::path::Path) -> AppState {
     let paths = AppPaths::from_root(dir.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
     state
 }
@@ -62,7 +62,7 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
     let mut state = new_test_state(dir.path());
 
     // 1. Wordbook spelling error -> spelling_transposition
-    state.active_wordbook_batch = vec![LexiconEntry {
+    state.wordbook.active_wordbook_batch = vec![LexiconEntry {
         lemma: "receive".to_owned(),
         phonetic: None,
         pos: Some("v.".to_owned()),
@@ -78,7 +78,7 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
     state.wordbook_study.spelling_edit = rune::TextEdit::new("recieve");
     state.wordbook_submit_spelling();
     common::wait_until(&mut state, "spelling mistake captured", |s| {
-        s.mistakes.iter().any(|m| {
+        s.mistakes.items.iter().any(|m| {
             m.source == Some(MistakeSource::Spelling)
                 && m.error_tag.as_deref() == Some(MistakeErrorTag::SPELLING_TRANSPOSITION)
                 && m.corrected == "receive"
@@ -88,6 +88,7 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
     // 2. Minimal-pair wrong choice -> pronunciation + canonical phoneme_pair_key
     state.start_minimal_pair_pack("cn-dental-fricative");
     let expected = state
+        .practice
         .phonetics
         .session
         .as_ref()
@@ -98,11 +99,13 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
     state.submit_minimal_pair_choice(1 - expected);
     common::wait_until(&mut state, "pronunciation mistake captured", |s| {
         s.mistakes
+            .items
             .iter()
             .any(|m| m.source == Some(MistakeSource::Pronunciation) && m.phoneme_pair_key.is_some())
     });
     let pron_mistake = state
         .mistakes
+        .items
         .iter()
         .find(|m| m.source == Some(MistakeSource::Pronunciation))
         .expect("expected pronunciation mistake")
@@ -113,24 +116,29 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
     let pk = pron_mistake.phoneme_pair_key.unwrap();
     state.open_phonetics_from_mistake(&pk);
     assert_eq!(state.route, NavRoute::Practice(PracticeTab::Phonetics));
-    assert_eq!(state.phonetics.sub_tab, PhoneticsSubTab::MinimalPairs);
+    assert_eq!(
+        state.practice.phonetics.sub_tab,
+        PhoneticsSubTab::MinimalPairs
+    );
 
     // 3. Graded listening dictation failure + 1-click cause tagging
-    let unit = state.curriculum_units.first().cloned().unwrap();
+    let unit = state.curriculum.curriculum_units.first().cloned().unwrap();
     state.submit_graded_listening_attempt(&unit, 0, "wrong attempt".to_owned());
     common::wait_until(&mut state, "listening mistake captured", |s| {
-        s.mistakes_ui
+        s.mistakes
+            .ui
             .last_graded_listening_mistake_id
             .contains_key(&0)
     });
     let listen_mid = *state
-        .mistakes_ui
+        .mistakes
+        .ui
         .last_graded_listening_mistake_id
         .get(&0)
         .expect("expected listening mistake id");
     state.tag_listening_mistake(listen_mid, MistakeErrorTag::LISTENING_LINKING);
     common::wait_until(&mut state, "listening mistake tagged", |s| {
-        s.mistakes.iter().any(|m| {
+        s.mistakes.items.iter().any(|m| {
             m.id == listen_mid && m.error_tag.as_deref() == Some(MistakeErrorTag::LISTENING_LINKING)
         })
     });
@@ -140,7 +148,8 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
     state.library_tab = LibraryTab::Mistakes;
     state.start_offline_mistake_remediation(Some(MistakeSource::Spelling), None);
     let first_kind = state
-        .mistakes_ui
+        .mistakes
+        .ui
         .remediation
         .as_ref()
         .unwrap()
@@ -148,14 +157,16 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
         .unwrap()
         .drill_kind;
     assert_eq!(first_kind, RemediationDrillKind::Spelling);
-    state.mistakes_ui.remediation_input_edit = rune::TextEdit::new("receive");
+    state.mistakes.ui.remediation_input_edit = rune::TextEdit::new("receive");
     state.submit_remediation_typing();
     common::wait_until(&mut state, "remediation typing persisted", |s| {
-        s.mistakes_ui
+        s.mistakes
+            .ui
             .remediation_last_feedback
             .as_ref()
             .is_some_and(|f| f.passed)
             && s.mistakes
+                .items
                 .iter()
                 .any(|m| m.corrected == "receive" && m.correct_streak >= 1)
     });
@@ -177,7 +188,8 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
     assert!(state.handle_global_key(&plain_enter, &mut tx));
     assert!(
         state
-            .mistakes_ui
+            .mistakes
+            .ui
             .remediation
             .as_ref()
             .unwrap()
@@ -194,8 +206,8 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
     );
     let _ = build_shell(&state, &ui);
     state.route = NavRoute::Practice(PracticeTab::Listening);
-    state.graded_listening.unit_id = Some(unit.id.clone());
-    state.graded_listening.active_line_idx = Some(0);
+    state.practice.graded_listening.unit_id = Some(unit.id.clone());
+    state.practice.graded_listening.active_line_idx = Some(0);
     let _ = build_shell(&state, &ui);
 
     // 5. Review Again auto-captures a mistake too (persist backing item+card for clean FK update).
@@ -234,13 +246,13 @@ fn auto_capture_hooks_cause_tagging_and_remediation_work() {
     state.refresh_review_challenge();
     state.rate_current_card(Rating::Again);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !state.mistakes.iter().any(|m| m.corrected == "apple")
+    while !state.mistakes.items.iter().any(|m| m.corrected == "apple")
         && std::time::Instant::now() < deadline
     {
         state.drain_events();
         std::thread::sleep(Duration::from_millis(15));
     }
-    assert!(state.mistakes.iter().any(|m| m.corrected == "apple"));
+    assert!(state.mistakes.items.iter().any(|m| m.corrected == "apple"));
 }
 
 #[test]
@@ -259,8 +271,8 @@ fn shadowing_state_machine_analysis_whisper_diff_and_charts() {
         None,
     );
     assert_eq!(state.route, NavRoute::Practice(PracticeTab::Phonetics));
-    assert_eq!(state.phonetics.sub_tab, PhoneticsSubTab::Shadowing);
-    assert!(state.shadowing.intonation_guide.is_some());
+    assert_eq!(state.practice.phonetics.sub_tab, PhoneticsSubTab::Shadowing);
+    assert!(state.practice.shadowing.intonation_guide.is_some());
 
     // Record using FakeMicrophone + virtual clock, stop, and wait for real WAV analysis + DB save.
     rune::media::video::headless_reset();
@@ -269,7 +281,7 @@ fn shadowing_state_machine_analysis_whisper_diff_and_charts() {
         .shadowing_start_recording_with_fake(FakeMicrophone::sine(220.0, 0.35))
         .unwrap();
     assert!(
-        state.shadowing.last_user_audio_path.is_none(),
+        state.practice.shadowing.last_user_audio_path.is_none(),
         "last_user_audio_path must not be published before recording finishes"
     );
     for i in 1..=10 {
@@ -283,11 +295,12 @@ fn shadowing_state_machine_analysis_whisper_diff_and_charts() {
         "expected non-empty recorded WAV at {wav_path:?}"
     );
     assert!(matches!(
-        state.shadowing.asr_status,
+        state.practice.shadowing.asr_status,
         ShadowingAsrStatus::OfflineSelfCheck
     ));
     let deadline = std::time::Instant::now() + Duration::from_secs(6);
-    while (state.shadowing.user_analysis.is_none() || state.shadowing.recent_attempts.is_empty())
+    while (state.practice.shadowing.user_analysis.is_none()
+        || state.practice.shadowing.recent_attempts.is_empty())
         && state.last_error.is_none()
         && std::time::Instant::now() < deadline
     {
@@ -295,34 +308,37 @@ fn shadowing_state_machine_analysis_whisper_diff_and_charts() {
         std::thread::sleep(Duration::from_millis(15));
     }
     assert!(
-        state.shadowing.user_analysis.is_some(),
+        state.practice.shadowing.user_analysis.is_some(),
         "analysis missing, last_error={:?}",
         state.last_error
     );
-    assert!(state.shadowing.ref_analysis.is_some());
-    assert!(!state.shadowing.recent_attempts.is_empty());
+    assert!(state.practice.shadowing.ref_analysis.is_some());
+    assert!(!state.practice.shadowing.recent_attempts.is_empty());
 
     // Simulate A/B alternating state machine transitions deterministically (no sleep).
-    state.shadowing.phase = ShadowingPhase::PlayingRefForAb;
+    state.practice.shadowing.phase = ShadowingPhase::PlayingRefForAb;
     assert!(!state.tick_shadowing_at(1000, true, false, false));
     assert!(state.tick_shadowing_at(1100, false, false, false));
     assert!(matches!(
-        state.shadowing.phase,
+        state.practice.shadowing.phase,
         ShadowingPhase::AbGap { until_ms: 1450 }
     ));
     assert!(!state.tick_shadowing_at(1300, false, false, false));
     assert!(state.tick_shadowing_at(1450, false, false, false));
-    assert_eq!(state.shadowing.phase, ShadowingPhase::PlayingUserForAb);
+    assert_eq!(
+        state.practice.shadowing.phase,
+        ShadowingPhase::PlayingUserForAb
+    );
     assert!(state.tick_shadowing_at(2000, false, false, false));
-    assert_eq!(state.shadowing.phase, ShadowingPhase::Idle);
+    assert_eq!(state.practice.shadowing.phase, ShadowingPhase::Idle);
 
     // Shadowing AfterRef delay transitions cleanly.
-    state.shadowing.shadow_mode_enabled = true;
-    state.shadowing.shadow_trigger_mode = ShadowingTriggerMode::AfterRef;
-    state.shadowing.phase = ShadowingPhase::WaitingRefEndForShadow;
+    state.practice.shadowing.shadow_mode_enabled = true;
+    state.practice.shadowing.shadow_trigger_mode = ShadowingTriggerMode::AfterRef;
+    state.practice.shadowing.phase = ShadowingPhase::WaitingRefEndForShadow;
     assert!(state.tick_shadowing_at(3000, false, false, false));
     assert!(matches!(
-        state.shadowing.phase,
+        state.practice.shadowing.phase,
         ShadowingPhase::WaitingShadowDelay {
             start_at_ms: 3500,
             mode: ShadowingTriggerMode::AfterRef
@@ -330,9 +346,9 @@ fn shadowing_state_machine_analysis_whisper_diff_and_charts() {
     ));
 
     // Simulate Whisper transcript missing "think" and "sheep" -> weak phonemes surface /θ/ & /iː/.
-    let aid = state.shadowing.active_attempt_id.unwrap();
+    let aid = state.practice.shadowing.active_attempt_id.unwrap();
     state.apply_shadowing_transcript(aid, "I this is big".to_owned());
-    match &state.shadowing.asr_status {
+    match &state.practice.shadowing.asr_status {
         ShadowingAsrStatus::Ready {
             weak_phonemes,
             diff,
@@ -347,6 +363,7 @@ fn shadowing_state_machine_analysis_whisper_diff_and_charts() {
     state.shadowing_save_missed_words_to_mistakes();
     common::wait_until(&mut state, "shadowing missed words captured", |s| {
         s.mistakes
+            .items
             .iter()
             .filter(|m| m.error_tag.as_deref() == Some(MistakeErrorTag::SPEAKING_MISSED_WORD))
             .count()
@@ -364,17 +381,21 @@ fn shadowing_state_machine_analysis_whisper_diff_and_charts() {
             state.store.clone(),
             Rc::clone(&state.host),
         );
-        let _ = dual_waveform_canvas(Some(&ref_a), state.shadowing.user_analysis.as_ref(), &ui);
+        let _ = dual_waveform_canvas(
+            Some(&ref_a),
+            state.practice.shadowing.user_analysis.as_ref(),
+            &ui,
+        );
         let _ = pitch_contour_canvas(
             Some(&ref_a),
-            state.shadowing.user_analysis.as_ref(),
-            state.shadowing.intonation_guide.as_ref(),
+            state.practice.shadowing.user_analysis.as_ref(),
+            state.practice.shadowing.intonation_guide.as_ref(),
             &ui,
         );
         let _ = pitch_contour_canvas(
             None,
-            state.shadowing.user_analysis.as_ref(),
-            state.shadowing.intonation_guide.as_ref(),
+            state.practice.shadowing.user_analysis.as_ref(),
+            state.practice.shadowing.intonation_guide.as_ref(),
             &ui,
         );
         let _ = build_shell(&state, &ui);
@@ -387,7 +408,10 @@ fn shadowing_state_machine_analysis_whisper_diff_and_charts() {
         mods: Mods::default(),
     };
     assert!(state.handle_global_key(&key_b, &mut tx));
-    assert_eq!(state.shadowing.phase, ShadowingPhase::PlayingRefForAb);
+    assert_eq!(
+        state.practice.shadowing.phase,
+        ShadowingPhase::PlayingRefForAb
+    );
 
     let key_alt_b = KeyEvent {
         key: Key::Text("b".to_owned()),
@@ -425,9 +449,9 @@ fn shadowing_overlap_keeps_ref_playing_handles_unplug_and_cancels_on_navigate() 
     }
     rune::media::video::headless_frame(0.1);
     assert!(state.hybrid_audio.lock().unwrap().audio().is_playing());
-    state.shadowing.shadow_mode_enabled = true;
-    state.shadowing.shadow_trigger_mode = ShadowingTriggerMode::Overlap;
-    state.shadowing.phase = ShadowingPhase::WaitingShadowDelay {
+    state.practice.shadowing.shadow_mode_enabled = true;
+    state.practice.shadowing.shadow_trigger_mode = ShadowingTriggerMode::Overlap;
+    state.practice.shadowing.phase = ShadowingPhase::WaitingShadowDelay {
         start_at_ms: 0,
         mode: ShadowingTriggerMode::Overlap,
     };
@@ -438,12 +462,12 @@ fn shadowing_overlap_keeps_ref_playing_handles_unplug_and_cancels_on_navigate() 
         state.hybrid_audio.lock().unwrap().audio().is_playing(),
         "overlap shadowing must keep reference audio playing"
     );
-    assert_eq!(state.shadowing.phase, ShadowingPhase::Recording);
-    assert!(state.shadowing.last_user_audio_path.is_none());
+    assert_eq!(state.practice.shadowing.phase, ShadowingPhase::Recording);
+    assert!(state.practice.shadowing.last_user_audio_path.is_none());
 
     // 2. Switching routes cancels active recording cleanly.
     state.navigate(NavRoute::Learn);
-    assert_eq!(state.shadowing.phase, ShadowingPhase::Idle);
+    assert_eq!(state.practice.shadowing.phase, ShadowingPhase::Idle);
     assert!(!state.hybrid_audio.lock().unwrap().audio().is_recording());
 
     // 3. Mid-recording unplug triggers poll() interruption handling and analyzes partial audio.
@@ -466,11 +490,11 @@ fn shadowing_overlap_keeps_ref_playing_handles_unplug_and_cancels_on_navigate() 
     }
     let mut tx = Tx::default();
     state.poll(0.6, &mut tx);
-    assert_eq!(state.shadowing.phase, ShadowingPhase::Idle);
-    assert!(state.shadowing.last_user_audio_path.is_some());
+    assert_eq!(state.practice.shadowing.phase, ShadowingPhase::Idle);
+    assert!(state.practice.shadowing.last_user_audio_path.is_some());
 
     let deadline = std::time::Instant::now() + Duration::from_secs(6);
-    while state.shadowing.user_analysis.is_none()
+    while state.practice.shadowing.user_analysis.is_none()
         && state.last_error.is_none()
         && std::time::Instant::now() < deadline
     {
@@ -478,7 +502,7 @@ fn shadowing_overlap_keeps_ref_playing_handles_unplug_and_cancels_on_navigate() 
         std::thread::sleep(Duration::from_millis(15));
     }
     assert!(
-        state.shadowing.user_analysis.is_some(),
+        state.practice.shadowing.user_analysis.is_some(),
         "expected interrupted partial WAV to be analyzed, last_error={:?}",
         state.last_error
     );
@@ -512,7 +536,7 @@ fn input_device_config_persists_and_virtual_mic_suggests_physical() {
         "must preserve [ai] after clearing audio key: {raw_after}"
     );
 
-    state.audio_input_devices = vec![
+    state.settings.audio_input_devices = vec![
         english_audio::AudioInputDevice::new(
             "todesk-1",
             "麦克风 (ToDesk Virtual Audio)",
@@ -575,7 +599,7 @@ fn recorder_max_duration_auto_stops_in_poll_and_decimates_large_pitch_contours()
     let rec_path = state
         .shadowing_start_recording_with_fake(FakeMicrophone::sine(220.0, 0.35))
         .unwrap();
-    assert_eq!(state.shadowing.phase, ShadowingPhase::Recording);
+    assert_eq!(state.practice.shadowing.phase, ShadowingPhase::Recording);
 
     // Advance virtual clock beyond the 400 ms cap and tick AppState::poll.
     let mut tx = Tx::default();
@@ -587,8 +611,8 @@ fn recorder_max_duration_auto_stops_in_poll_and_decimates_large_pitch_contours()
         state.poll(t, &mut tx);
     }
 
-    assert_eq!(state.shadowing.phase, ShadowingPhase::Idle);
-    assert!(!state.speaking_is_recording);
+    assert_eq!(state.practice.shadowing.phase, ShadowingPhase::Idle);
+    assert!(!state.practice.speaking_is_recording);
     assert!(
         state
             .messages
@@ -604,11 +628,11 @@ fn recorder_max_duration_auto_stops_in_poll_and_decimates_large_pitch_contours()
             .collect::<Vec<_>>()
     );
     assert_eq!(
-        state.shadowing.last_user_audio_path.as_deref(),
+        state.practice.shadowing.last_user_audio_path.as_deref(),
         Some(rec_path.as_path())
     );
     common::wait_until(&mut state, "auto-stopped shadowing analysis ready", |s| {
-        s.shadowing.user_analysis.is_some()
+        s.practice.shadowing.user_analysis.is_some()
     });
 
     // Synthetic 60,000-point contour (10 min at 10 ms hop) must decimate cleanly to <= budget

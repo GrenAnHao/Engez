@@ -24,7 +24,7 @@ fn new_test_state(root: &Path) -> AppState {
     let paths = AppPaths::from_root(root.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
     state
 }
@@ -121,8 +121,8 @@ fn set_ready_asr_for_target(state: &mut AppState, target: &str, spoken: &str) ->
     let diff = compare_dictation(target, spoken);
     let missing = diff.missing_words.clone();
     let keys: Vec<String> = missing.iter().map(|w| w.to_ascii_lowercase()).collect();
-    state.shadowing.target_text = target.to_owned();
-    state.shadowing.asr_status = ShadowingAsrStatus::Ready {
+    state.practice.shadowing.target_text = target.to_owned();
+    state.practice.shadowing.asr_status = ShadowingAsrStatus::Ready {
         transcript: spoken.to_owned(),
         diff,
         weak_phonemes: Vec::new(),
@@ -163,19 +163,21 @@ fn capture_mistake_write_failure_reports_error_and_recovers() {
     });
 
     assert!(
-        !state.mistakes.iter().any(|x| x.id == mistake_id),
-        "failed capture must not insert a fake mistake into state.mistakes"
+        !state.mistakes.items.iter().any(|x| x.id == mistake_id),
+        "failed capture must not insert a fake mistake into state.mistakes.items"
     );
     assert!(
         !state
-            .mistakes_ui
+            .mistakes
+            .ui
             .last_graded_listening_mistake_id
             .contains_key(&4),
         "failed capture must not update listening mistake mapping"
     );
     assert!(
         !state
-            .mistakes_ui
+            .mistakes
+            .ui
             .last_imported_listening_mistake_id
             .contains_key(&seg_id)
     );
@@ -188,8 +190,9 @@ fn capture_mistake_write_failure_reports_error_and_recovers() {
     drop_triggers(&db_path, &triggers);
     state.capture_mistake_async(m, Some(4), Some(seg_id));
     common::wait_until(&mut state, "capture recovered after drop trigger", |s| {
-        s.mistakes.iter().any(|x| x.id == mistake_id)
-            && s.mistakes_ui
+        s.mistakes.items.iter().any(|x| x.id == mistake_id)
+            && s.mistakes
+                .ui
                 .last_graded_listening_mistake_id
                 .get(&4)
                 .is_some_and(|id| *id == mistake_id)
@@ -225,8 +228,8 @@ fn tag_listening_mistake_failure_rolls_back_and_respects_newer_tags() {
     }
     common::refresh_and_wait(&mut state);
     assert!(
-        state.mistakes.iter().any(|x| x.id == m.id),
-        "inserted mistake must be present in state.mistakes"
+        state.mistakes.items.iter().any(|x| x.id == m.id),
+        "inserted mistake must be present in state.mistakes.items"
     );
 
     let triggers = create_fail_triggers(&db_path, "mistakes", "tag", &["UPDATE"]);
@@ -236,6 +239,7 @@ fn tag_listening_mistake_failure_rolls_back_and_respects_newer_tags() {
     assert_eq!(
         state
             .mistakes
+            .items
             .iter()
             .find(|x| x.id == m.id)
             .and_then(|x| x.error_tag.as_deref()),
@@ -243,7 +247,8 @@ fn tag_listening_mistake_failure_rolls_back_and_respects_newer_tags() {
     );
     assert_eq!(
         state
-            .mistakes_ui
+            .mistakes
+            .ui
             .tagged_listening_causes
             .get(&m.id)
             .map(String::as_str),
@@ -257,6 +262,7 @@ fn tag_listening_mistake_failure_rolls_back_and_respects_newer_tags() {
     assert_eq!(
         state
             .mistakes
+            .items
             .iter()
             .find(|x| x.id == m.id)
             .and_then(|x| x.error_tag.as_deref()),
@@ -265,7 +271,8 @@ fn tag_listening_mistake_failure_rolls_back_and_respects_newer_tags() {
     );
     assert!(
         !state
-            .mistakes_ui
+            .mistakes
+            .ui
             .tagged_listening_causes
             .contains_key(&m.id),
         "tagged_listening_causes must roll back to absent (previous_ui_tag was None)"
@@ -275,6 +282,7 @@ fn tag_listening_mistake_failure_rolls_back_and_respects_newer_tags() {
     state.tag_listening_mistake(m.id, MistakeErrorTag::LISTENING_LINKING);
     common::wait_until(&mut state, "tag recovered after drop trigger", |s| {
         s.mistakes
+            .items
             .iter()
             .find(|x| x.id == m.id)
             .and_then(|x| x.error_tag.as_deref())
@@ -289,11 +297,12 @@ fn tag_listening_mistake_failure_rolls_back_and_respects_newer_tags() {
     });
 
     // A late failure from an earlier click must not clobber a newer tag the user picked.
-    if let Some(cur) = state.mistakes.iter_mut().find(|x| x.id == m.id) {
+    if let Some(cur) = state.mistakes.items.iter_mut().find(|x| x.id == m.id) {
         cur.error_tag = Some(MistakeErrorTag::LISTENING_TOO_FAST.to_owned());
     }
     state
-        .mistakes_ui
+        .mistakes
+        .ui
         .tagged_listening_causes
         .insert(m.id, MistakeErrorTag::LISTENING_TOO_FAST.to_owned());
     state.apply_mistake_write_failed(
@@ -308,6 +317,7 @@ fn tag_listening_mistake_failure_rolls_back_and_respects_newer_tags() {
     assert_eq!(
         state
             .mistakes
+            .items
             .iter()
             .find(|x| x.id == m.id)
             .and_then(|x| x.error_tag.as_deref()),
@@ -315,7 +325,8 @@ fn tag_listening_mistake_failure_rolls_back_and_respects_newer_tags() {
     );
     assert_eq!(
         state
-            .mistakes_ui
+            .mistakes
+            .ui
             .tagged_listening_causes
             .get(&m.id)
             .map(String::as_str),
@@ -355,7 +366,8 @@ fn remediation_write_failure_rolls_back_fake_auto_resolve_preview() {
     state.start_offline_mistake_remediation(None, None);
     let (before_index, before_passed, before_answered) = {
         let sess = state
-            .mistakes_ui
+            .mistakes
+            .ui
             .remediation
             .as_ref()
             .expect("remediation session built");
@@ -365,12 +377,13 @@ fn remediation_write_failure_rolls_back_fake_auto_resolve_preview() {
         );
         (sess.index, sess.passed_count, sess.answered_count)
     };
-    assert!(state.mistakes_ui.remediation_last_feedback.is_none());
+    assert!(state.mistakes.ui.remediation_last_feedback.is_none());
 
     let submit_once = |state: &mut AppState| {
         let (kind, target, correct_idx) = {
             let item = state
-                .mistakes_ui
+                .mistakes
+                .ui
                 .remediation
                 .as_ref()
                 .and_then(|s| s.current())
@@ -380,7 +393,7 @@ fn remediation_write_failure_rolls_back_fake_auto_resolve_preview() {
         if kind == RemediationDrillKind::Choice {
             state.submit_remediation_choice(correct_idx);
         } else {
-            state.mistakes_ui.remediation_input_edit = rune::TextEdit::new(target);
+            state.mistakes.ui.remediation_input_edit = rune::TextEdit::new(target);
             state.submit_remediation_typing();
         }
     };
@@ -391,7 +404,8 @@ fn remediation_write_failure_rolls_back_fake_auto_resolve_preview() {
     // Optimistic preview is visible immediately (including auto_resolved), session advanced count.
     {
         let fb = state
-            .mistakes_ui
+            .mistakes
+            .ui
             .remediation_last_feedback
             .as_ref()
             .expect("optimistic preview set synchronously");
@@ -401,7 +415,8 @@ fn remediation_write_failure_rolls_back_fake_auto_resolve_preview() {
     }
     assert_eq!(
         state
-            .mistakes_ui
+            .mistakes
+            .ui
             .remediation
             .as_ref()
             .unwrap()
@@ -414,16 +429,16 @@ fn remediation_write_failure_rolls_back_fake_auto_resolve_preview() {
     });
 
     assert!(
-        state.mistakes_ui.remediation_last_feedback.is_none(),
+        state.mistakes.ui.remediation_last_feedback.is_none(),
         "failed remediation write must roll back fake auto-resolve feedback"
     );
     {
-        let sess = state.mistakes_ui.remediation.as_ref().unwrap();
+        let sess = state.mistakes.ui.remediation.as_ref().unwrap();
         assert_eq!(sess.index, before_index);
         assert_eq!(sess.passed_count, before_passed);
         assert_eq!(sess.answered_count, before_answered);
     }
-    let cached = state.mistakes.iter().find(|x| x.id == m.id).unwrap();
+    let cached = state.mistakes.items.iter().find(|x| x.id == m.id).unwrap();
     assert!(!cached.resolved);
     assert_eq!(cached.correct_streak, 2);
     assert!(
@@ -436,6 +451,7 @@ fn remediation_write_failure_rolls_back_fake_auto_resolve_preview() {
     submit_once(&mut state);
     common::wait_until(&mut state, "remediation persisted after retry", |s| {
         s.mistakes
+            .items
             .iter()
             .any(|x| x.id == m.id && x.resolved && x.correct_streak == 3)
             && has_message_containing(s, "自动标为已解决")
@@ -487,15 +503,15 @@ fn shadowing_insert_failure_does_not_publish_unsaved_attempt() {
     });
 
     assert!(
-        state.shadowing_attempts.is_empty(),
+        state.practice.shadowing_attempts.is_empty(),
         "ShadowingAttemptSaved must not be emitted when DB insert failed"
     );
-    assert!(state.shadowing.recent_attempts.is_empty());
+    assert!(state.practice.shadowing.recent_attempts.is_empty());
     assert!(
-        state.shadowing.user_analysis.is_none(),
+        state.practice.shadowing.user_analysis.is_none(),
         "ShadowingAnalysisReady must not be published for an attempt that failed to save"
     );
-    assert!(!state.shadowing.analysis_loading);
+    assert!(!state.practice.shadowing.analysis_loading);
     assert!(has_message_containing(&state, "跟读记录写入数据库失败"));
     {
         let st = state.storage.lock().unwrap();
@@ -531,8 +547,8 @@ fn shadowing_transcript_persists_to_sqlite_and_syncs_local_attempts() {
     }
     common::refresh_and_wait(&mut state);
 
-    state.shadowing.active_attempt_id = Some(attempt_id);
-    state.shadowing.target_text = "hello world".to_owned();
+    state.practice.shadowing.active_attempt_id = Some(attempt_id);
+    state.practice.shadowing.target_text = "hello world".to_owned();
 
     // Failure path: BEFORE UPDATE trigger causes the transcript write-back to fail loudly.
     let upd_triggers = create_fail_triggers(
@@ -565,7 +581,7 @@ fn shadowing_transcript_persists_to_sqlite_and_syncs_local_attempts() {
     // Success path: local state updates immediately and SQLite row is updated in background.
     state.apply_shadowing_transcript(attempt_id, "hello word".to_owned());
 
-    match &state.shadowing.asr_status {
+    match &state.practice.shadowing.asr_status {
         ShadowingAsrStatus::Ready {
             transcript, diff, ..
         } => {
@@ -576,11 +592,13 @@ fn shadowing_transcript_persists_to_sqlite_and_syncs_local_attempts() {
     }
     let expected_missing = compare_dictation("hello world", "hello word").missing_words;
     for a in state
+        .practice
         .shadowing_attempts
         .iter()
         .filter(|a| a.id == attempt_id)
         .chain(
             state
+                .practice
                 .shadowing
                 .recent_attempts
                 .iter()
@@ -590,9 +608,16 @@ fn shadowing_transcript_persists_to_sqlite_and_syncs_local_attempts() {
         assert_eq!(a.transcript.as_deref(), Some("hello word"));
         assert_eq!(a.missed_words, expected_missing);
     }
-    assert!(state.shadowing_attempts.iter().any(|a| a.id == attempt_id));
     assert!(
         state
+            .practice
+            .shadowing_attempts
+            .iter()
+            .any(|a| a.id == attempt_id)
+    );
+    assert!(
+        state
+            .practice
             .shadowing
             .recent_attempts
             .iter()
@@ -613,7 +638,7 @@ fn shadowing_transcript_persists_to_sqlite_and_syncs_local_attempts() {
 
     // Non-active attempt_id is ignored by the guard.
     state.apply_shadowing_transcript(Uuid::new_v4(), "different".to_owned());
-    match &state.shadowing.asr_status {
+    match &state.practice.shadowing.asr_status {
         ShadowingAsrStatus::Ready { transcript, .. } => {
             assert_eq!(transcript, "hello word");
         }
@@ -633,7 +658,7 @@ fn phoneme_write_failure_reports_error_and_recovers() {
         "mastery",
         &["INSERT", "UPDATE"],
     );
-    assert!(!state.phonetics.progress_by_id.contains_key("th"));
+    assert!(!state.practice.phonetics.progress_by_id.contains_key("th"));
 
     state.set_phoneme_mastery_status("th", PhonemeMasteryStatus::Mastered);
     common::wait_until(&mut state, "phoneme mastery failure reported", |s| {
@@ -646,7 +671,7 @@ fn phoneme_write_failure_reports_error_and_recovers() {
     });
 
     assert!(
-        !state.phonetics.progress_by_id.contains_key("th"),
+        !state.practice.phonetics.progress_by_id.contains_key("th"),
         "failed phoneme write must not emit fake PhoneticsProgressUpdated into progress_by_id"
     );
     {
@@ -657,7 +682,7 @@ fn phoneme_write_failure_reports_error_and_recovers() {
     drop_triggers(&db_path, &triggers);
     state.set_phoneme_mastery_status("th", PhonemeMasteryStatus::Mastered);
     common::wait_until(&mut state, "phoneme mastery saved after recovery", |s| {
-        s.phonetics.status_of("th") == PhonemeMasteryStatus::Mastered
+        s.practice.phonetics.status_of("th") == PhonemeMasteryStatus::Mastered
     });
     {
         let st = state.storage.lock().unwrap();
@@ -683,25 +708,26 @@ fn missed_words_batch_reports_real_outcome_and_releases_failed_keys() {
         "must not show premature success toast before DB write finishes"
     );
     for key in &keys_ok {
-        assert!(state.shadowing.saved_missed_words.contains(key));
+        assert!(state.practice.shadowing.saved_missed_words.contains(key));
     }
 
     common::wait_until(&mut state, "missed words saved batch", |s| {
         has_message_containing(s, "已将 2 个漏读/误读词加入错题本")
             && s.mistakes
+                .items
                 .iter()
                 .filter(|m| m.error_tag.as_deref() == Some(MistakeErrorTag::SPEAKING_MISSED_WORD))
                 .count()
                 >= 2
     });
     for key in &keys_ok {
-        assert!(state.shadowing.saved_missed_words.contains(key));
+        assert!(state.practice.shadowing.saved_missed_words.contains(key));
         assert!(
-            state.mistakes.iter().any(|m| {
+            state.mistakes.items.iter().any(|m| {
                 m.error_tag.as_deref() == Some(MistakeErrorTag::SPEAKING_MISSED_WORD)
                     && m.corrected.eq_ignore_ascii_case(key)
             }),
-            "expected saved mistake in refreshed state.mistakes for {key}"
+            "expected saved mistake in refreshed state.mistakes.items for {key}"
         );
     }
 
@@ -723,7 +749,7 @@ fn missed_words_batch_reports_real_outcome_and_releases_failed_keys() {
     });
     for key in &keys_all_fail {
         assert!(
-            !state.shadowing.saved_missed_words.contains(key),
+            !state.practice.shadowing.saved_missed_words.contains(key),
             "failed key {key} must be released from saved_missed_words to allow retry"
         );
     }
@@ -733,7 +759,7 @@ fn missed_words_batch_reports_real_outcome_and_releases_failed_keys() {
     common::wait_until(&mut state, "all failed words succeed on retry", |s| {
         has_message_containing(s, "已将 3 个漏读/误读词加入错题本")
             && keys_all_fail.iter().all(|key| {
-                s.mistakes.iter().any(|m| {
+                s.mistakes.items.iter().any(|m| {
                     m.error_tag.as_deref() == Some(MistakeErrorTag::SPEAKING_MISSED_WORD)
                         && m.corrected.eq_ignore_ascii_case(key)
                 })
@@ -764,7 +790,7 @@ fn missed_words_batch_reports_real_outcome_and_releases_failed_keys() {
             && [keys_partial[0].as_str(), keys_partial[2].as_str()]
                 .into_iter()
                 .all(|key| {
-                    s.mistakes.iter().any(|m| {
+                    s.mistakes.items.iter().any(|m| {
                         m.corrected.eq_ignore_ascii_case(key)
                             && m.error_tag.as_deref() == Some(MistakeErrorTag::SPEAKING_MISSED_WORD)
                     })
@@ -788,10 +814,16 @@ fn missed_words_batch_reports_real_outcome_and_releases_failed_keys() {
             "failed word {failed_word} must not be in SQLite"
         );
     }
-    assert!(!state.shadowing.saved_missed_words.contains(&failed_word));
+    assert!(
+        !state
+            .practice
+            .shadowing
+            .saved_missed_words
+            .contains(&failed_word)
+    );
     for key in [&keys_partial[0], &keys_partial[2]] {
         assert!(
-            state.shadowing.saved_missed_words.contains(key),
+            state.practice.shadowing.saved_missed_words.contains(key),
             "succeeded key {key} must stay in saved_missed_words for dedup"
         );
     }
@@ -800,10 +832,16 @@ fn missed_words_batch_reports_real_outcome_and_releases_failed_keys() {
     state.shadowing_save_missed_words_to_mistakes();
     common::wait_until(&mut state, "partial retry saves remaining word", |s| {
         has_message_containing(s, "已将 1 个漏读/误读词加入错题本")
-            && s.mistakes.iter().any(|m| {
+            && s.mistakes.items.iter().any(|m| {
                 m.corrected.eq_ignore_ascii_case(&failed_word)
                     && m.error_tag.as_deref() == Some(MistakeErrorTag::SPEAKING_MISSED_WORD)
             })
     });
-    assert!(state.shadowing.saved_missed_words.contains(&failed_word));
+    assert!(
+        state
+            .practice
+            .shadowing
+            .saved_missed_words
+            .contains(&failed_word)
+    );
 }

@@ -22,7 +22,7 @@ fn new_state(root: &Path) -> AppState {
     let paths = AppPaths::from_root(root.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut s = AppState::new_with_paths(paths, AiConfig::default(), host);
-    s.speaking_seed_attempted = true;
+    s.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut s);
     s
 }
@@ -137,6 +137,7 @@ fn el_is_disabled(el: &El) -> bool {
 
 fn warmup_queue_ids(state: &AppState) -> Vec<Uuid> {
     state
+        .curriculum
         .guided
         .as_ref()
         .map(|gs| gs.recall.queue.iter().map(|c| c.id).collect())
@@ -148,14 +149,19 @@ fn enter_guided_warmup(state: &mut AppState, cards: &[Card]) -> CurriculumUnit {
     state.plan.due_cards = cards.to_vec();
     state.plan.new_cards.clear();
     let unit = state
+        .curriculum
         .curriculum_units
         .iter()
         .find(|u| u.cefr == CefrLevel::A1)
-        .or_else(|| state.curriculum_units.first())
+        .or_else(|| state.curriculum.curriculum_units.first())
         .expect("seeded curriculum unit exists")
         .clone();
     state.start_guided_session(&unit.id);
-    let gs = state.guided.as_ref().expect("guided session started");
+    let gs = state
+        .curriculum
+        .guided
+        .as_ref()
+        .expect("guided session started");
     assert_eq!(state.route, NavRoute::GuidedSession);
     assert_eq!(gs.session.current_step(), Some(&GuidedStep::WarmupReview));
     assert_eq!(gs.recall.queue.len(), cards.len());
@@ -289,6 +295,7 @@ fn standalone_rating_second_step_failure_rolls_back_schedule_and_allows_retry() 
     assert_eq!(state.review.recall.queue.len(), 1);
     assert!(
         state
+            .curriculum
             .guided
             .as_ref()
             .is_none_or(|gs| gs.recall.pending_ratings.is_empty())
@@ -345,10 +352,10 @@ fn rating_buttons_disabled_binding_and_keyboard_shortcut_guard() {
     // Pending in-flight card: all four rating buttons must be disabled.
     {
         let ctx = english_app::review::RecallContext {
-            items: &state.items,
-            cards: &state.cards,
-            builtin_lexicon: &state.builtin_lexicon,
-            curriculum_units: &state.curriculum_units,
+            items: &state.lexicon.items,
+            cards: &state.lexicon.cards,
+            builtin_lexicon: &state.lexicon.builtin_lexicon,
+            curriculum_units: &state.curriculum.curriculum_units,
             current_unit_id: None,
             desired_retention: state.profile.effective_desired_retention(),
             now_ms: chrono::Utc::now().timestamp_millis(),
@@ -395,8 +402,14 @@ fn guided_warmup_failure_restores_queue_order_and_allows_retry() {
     enter_guided_warmup(&mut state, &[c1.clone(), c2.clone()]);
 
     let initial_ids = warmup_queue_ids(&state);
-    let initial_done = state.guided.as_ref().unwrap().recall.done;
-    let initial_step_idx = state.guided.as_ref().unwrap().session.current_step_idx;
+    let initial_done = state.curriculum.guided.as_ref().unwrap().recall.done;
+    let initial_step_idx = state
+        .curriculum
+        .guided
+        .as_ref()
+        .unwrap()
+        .session
+        .current_step_idx;
 
     exec_db_sql(
         &state,
@@ -414,6 +427,7 @@ fn guided_warmup_failure_restores_queue_order_and_allows_retry() {
     assert_eq!(optimistic_ids[0], c2.id);
     assert!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -425,7 +439,8 @@ fn guided_warmup_failure_restores_queue_order_and_allows_retry() {
         &mut state,
         "warmup rating failure rolls back and clears pending",
         |s| {
-            s.guided
+            s.curriculum
+                .guided
                 .as_ref()
                 .is_some_and(|gs| !gs.recall.is_card_rating_pending(c1.id))
                 && has_toast_containing(s, "热身评分保存失败，已恢复本题")
@@ -433,17 +448,33 @@ fn guided_warmup_failure_restores_queue_order_and_allows_retry() {
     );
 
     assert_eq!(warmup_queue_ids(&state), initial_ids);
-    assert_eq!(state.guided.as_ref().unwrap().recall.done, initial_done);
     assert_eq!(
-        state.guided.as_ref().unwrap().session.current_step_idx,
+        state.curriculum.guided.as_ref().unwrap().recall.done,
+        initial_done
+    );
+    assert_eq!(
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .session
+            .current_step_idx,
         initial_step_idx
     );
     assert_eq!(
-        state.guided.as_ref().unwrap().session.current_step(),
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .session
+            .current_step(),
         Some(&GuidedStep::WarmupReview)
     );
     assert!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -462,6 +493,7 @@ fn guided_warmup_failure_restores_queue_order_and_allows_retry() {
     state.guided_rate_warmup_card(Rating::Again);
     assert!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -469,7 +501,8 @@ fn guided_warmup_failure_restores_queue_order_and_allows_retry() {
             .is_card_rating_pending(c1.id)
     );
     common::wait_until(&mut state, "warmup retry succeeds", |s| {
-        s.guided
+        s.curriculum
+            .guided
             .as_ref()
             .is_some_and(|gs| !gs.recall.is_card_rating_pending(c1.id))
             && review_count_for(s, c1.id) == 1
@@ -492,12 +525,20 @@ fn guided_warmup_again_double_click_on_single_card_persists_once() {
     state.guided_rate_warmup_card(Rating::Again);
     state.guided_rate_warmup_card(Rating::Again);
     assert_eq!(
-        state.guided.as_ref().unwrap().recall.pending_ratings.len(),
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .recall
+            .pending_ratings
+            .len(),
         1
     );
 
     common::wait_until(&mut state, "warmup Again persists once", |s| {
-        s.guided
+        s.curriculum
+            .guided
             .as_ref()
             .is_some_and(|gs| !gs.recall.is_card_rating_pending(only.id))
             && review_count_for(s, only.id) == 1
@@ -530,7 +571,7 @@ fn guided_warmup_last_card_failure_restores_step_and_queue() {
     // Last non-Again card triggers advance_after -> guided_next_step() optimistically.
     state.guided_rate_warmup_card(Rating::Good);
     {
-        let gs = state.guided.as_ref().unwrap();
+        let gs = state.curriculum.guided.as_ref().unwrap();
         assert!(
             gs.recall.queue.is_empty(),
             "single card warmup queue empties optimistically"
@@ -546,7 +587,8 @@ fn guided_warmup_last_card_failure_restores_step_and_queue() {
         &mut state,
         "last warmup card failure rolls back step and queue",
         |s| {
-            s.guided
+            s.curriculum
+                .guided
                 .as_ref()
                 .is_some_and(|gs| !gs.recall.is_card_rating_pending(only.id))
                 && has_toast_containing(s, "热身评分保存失败，已恢复本题")
@@ -554,7 +596,7 @@ fn guided_warmup_last_card_failure_restores_step_and_queue() {
     );
 
     {
-        let gs = state.guided.as_ref().unwrap();
+        let gs = state.curriculum.guided.as_ref().unwrap();
         assert_eq!(warmup_queue_ids(&state), initial_ids);
         assert_eq!(gs.recall.done, 0);
         assert_eq!(gs.session.current_step_idx, 0);
@@ -574,7 +616,7 @@ fn guided_warmup_last_card_failure_restores_step_and_queue() {
 
     state.guided_rate_warmup_card(Rating::Good);
     common::wait_until(&mut state, "last warmup retry succeeds and advances", |s| {
-        s.guided.as_ref().is_some_and(|gs| {
+        s.curriculum.guided.as_ref().is_some_and(|gs| {
             !gs.recall.is_card_rating_pending(only.id)
                 && gs.session.current_step() == Some(&GuidedStep::UnitListenRead)
         }) && review_count_for(s, only.id) == 1
@@ -601,7 +643,7 @@ fn word_familiarity_write_failure_rolls_back_optimistic_update() {
     }
     common::refresh_and_wait(&mut state);
     assert_eq!(
-        state.word_states.get("familiarollback"),
+        state.wordbook.word_states.get("familiarollback"),
         Some(&initial_ws),
         "initial word state loaded into memory"
     );
@@ -621,7 +663,11 @@ fn word_familiarity_write_failure_rolls_back_optimistic_update() {
         false,
     );
     assert_eq!(
-        state.word_states.get("familiarollback").map(|s| s.state),
+        state
+            .wordbook
+            .word_states
+            .get("familiarollback")
+            .map(|s| s.state),
         Some(WordFamiliarity::Known),
         "familiarity changes optimistically in memory before async write"
     );
@@ -630,7 +676,7 @@ fn word_familiarity_write_failure_rolls_back_optimistic_update() {
         &mut state,
         "failed word state write restores previous snapshot",
         |s| {
-            s.word_states.get("familiarollback") == Some(&initial_ws)
+            s.wordbook.word_states.get("familiarollback") == Some(&initial_ws)
                 && has_toast_containing(s, "词态保存失败")
         },
     );
@@ -658,7 +704,8 @@ fn word_familiarity_write_failure_rolls_back_optimistic_update() {
         false,
     );
     common::wait_until(&mut state, "word state retry succeeds", |s| {
-        s.word_states
+        s.wordbook
+            .word_states
             .get("familiarollback")
             .is_some_and(|ws| ws.state == WordFamiliarity::Known)
             && s.storage
@@ -670,7 +717,7 @@ fn word_familiarity_write_failure_rolls_back_optimistic_update() {
     });
 
     // Case 2: previously absent lemma is removed from map on rollback.
-    state.word_states.remove("brandnewlemma");
+    state.wordbook.word_states.remove("brandnewlemma");
     exec_db_sql(
         &state,
         "CREATE TRIGGER v19_fail_ws_insert2 BEFORE INSERT ON user_word_states
@@ -682,9 +729,10 @@ fn word_familiarity_write_failure_rolls_back_optimistic_update() {
         WordFamiliarity::Learning,
         false,
     );
-    assert!(state.word_states.contains_key("brandnewlemma"));
+    assert!(state.wordbook.word_states.contains_key("brandnewlemma"));
     common::wait_until(&mut state, "absent lemma removed on write failure", |s| {
-        !s.word_states.contains_key("brandnewlemma") && has_toast_containing(s, "词态保存失败")
+        !s.wordbook.word_states.contains_key("brandnewlemma")
+            && has_toast_containing(s, "词态保存失败")
     });
     assert!(
         state
@@ -745,7 +793,7 @@ fn add_word_to_review_and_batch_enroll_are_atomic() {
     }
 
     // 2) Batch add: word 2 fails on card insert; word 1's writes must also roll back.
-    let mut batch_unit = state.curriculum_units[0].clone();
+    let mut batch_unit = state.curriculum.curriculum_units[0].clone();
     batch_unit.payload.key_vocab = vec![
         UnitKeyExpression {
             lemma: "batchatom1".to_owned(),

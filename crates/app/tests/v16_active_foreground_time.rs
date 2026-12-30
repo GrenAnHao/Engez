@@ -21,7 +21,7 @@ fn new_state(root: &std::path::Path) -> AppState {
     let paths = AppPaths::from_root(root.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut s = AppState::new_with_paths(paths, AiConfig::default(), host);
-    s.speaking_seed_attempted = true;
+    s.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut s);
     s
 }
@@ -294,7 +294,7 @@ fn home_daily_goal_card_displays_real_active_minutes_aux_counts_and_caption() {
             elapsed_ms: Some(15_000),
         })
         .collect();
-    state.speaking_sessions = vec![SpeakingSession {
+    state.practice.speaking_sessions = vec![SpeakingSession {
         id: Uuid::new_v4(),
         item_id: Uuid::new_v4(),
         audio_path: "spk.wav".to_owned(),
@@ -302,7 +302,7 @@ fn home_daily_goal_card_displays_real_active_minutes_aux_counts_and_caption() {
         feedback_json: None,
         created_at: now_ms,
     }];
-    state.shadowing_attempts = vec![ShadowingAttempt {
+    state.practice.shadowing_attempts = vec![ShadowingAttempt {
         id: Uuid::new_v4(),
         source_kind: ShadowingSourceKind::Unit,
         target_text: "Hello".to_owned(),

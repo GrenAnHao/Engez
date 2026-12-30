@@ -20,7 +20,7 @@ use crate::views::word_lookup::{cefr_tag_color, render_clickable_line};
 
 pub fn view(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let Some(gs) = s.guided.as_ref() else {
+    let Some(gs) = s.curriculum.guided.as_ref() else {
         return ResultView::new(ResultStatus::Info, "当前没有进行中的引导课")
             .extra(
                 Button::new("返回学习路线")
@@ -127,7 +127,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 .small(true)
                 .build(ui),
         )
-        .children(s.tts_state.notice.as_deref().map(|note| {
+        .children(s.settings.tts_state.notice.as_deref().map(|note| {
             Alert::new(note)
                 .key("guided-tts-notice")
                 .alert_type(AlertType::Warning)
@@ -176,7 +176,7 @@ fn render_listen_read(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
             gs.lookup_popover.as_ref(),
             "guided-reader",
             gs.show_translation,
-            s.tts_state.active_line_idx == Some(idx),
+            s.settings.tts_state.active_line_idx == Some(idx),
         )
     });
 
@@ -208,12 +208,15 @@ fn render_listen_read(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                                 .build(ui),
                         )
                         .child(
-                            text(format!("材料语速 {:.2}×", s.listening_material_rate))
-                                .font(theme.font_sm())
-                                .color(theme.color_text_secondary),
+                            text(format!(
+                                "材料语速 {:.2}×",
+                                s.practice.listening_material_rate
+                            ))
+                            .font(theme.font_sm())
+                            .color(theme.color_text_secondary),
                         )
                         .child(
-                            Slider::new("guided-rate-slider", s.listening_material_rate)
+                            Slider::new("guided-rate-slider", s.practice.listening_material_rate)
                                 .range(0.5, 1.5)
                                 .step(0.05)
                                 .width(120.0)
@@ -232,7 +235,7 @@ fn render_listen_read(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                         .child(
                             Switch::new("guided-trans-toggle", gs.show_translation)
                                 .on_change(|st: &mut AppState| {
-                                    if let Some(g) = st.guided.as_mut() {
+                                    if let Some(g) = st.curriculum.guided.as_mut() {
                                         g.show_translation = !g.show_translation;
                                     }
                                 })
@@ -566,6 +569,7 @@ fn render_drill(gs: &GuidedSessionState, ui: &UiCtx) -> El {
                     is_input_ok,
                     |st: &mut AppState| {
                         &mut st
+                            .curriculum
                             .guided
                             .as_mut()
                             .expect("guided active")
@@ -573,6 +577,7 @@ fn render_drill(gs: &GuidedSessionState, ui: &UiCtx) -> El {
                     },
                     move |st: &mut AppState, _| {
                         let ans = st
+                            .curriculum
                             .guided
                             .as_ref()
                             .map(|g| g.exercise_input_edit.text.clone())
@@ -588,6 +593,7 @@ fn render_drill(gs: &GuidedSessionState, ui: &UiCtx) -> El {
                             let id_c = ex.id.clone();
                             move |st: &mut AppState| {
                                 let ans = st
+                                    .curriculum
                                     .guided
                                     .as_ref()
                                     .map(|g| g.exercise_input_edit.text.clone())
@@ -814,7 +820,7 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                         .build(ui),
                 )
                 .child({
-                    let speaking_recording = s.speaking_is_recording
+                    let speaking_recording = s.practice.speaking_is_recording
                         && s.recording_owner == Some(crate::state::RecordingOwner::GuidedSpeaking);
                     let mut rec_btn = Button::new(if speaking_recording {
                         "停止录音"
@@ -848,7 +854,7 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                                 );
                             match play_res {
                                 Ok(()) => {
-                                    st.listening_is_playing = true;
+                                    st.practice.listening_is_playing = true;
                                 }
                                 Err(err) => {
                                     st.messages.error(format!("回放录音失败：{err}"));
@@ -859,10 +865,14 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                 })),
         )
         .children(
-            (s.speaking_is_recording
+            (s.practice.speaking_is_recording
                 && s.recording_owner == Some(crate::state::RecordingOwner::GuidedSpeaking))
             .then(|| {
-                render_recording_level_meter(ui, s.recording_level, s.speaking_recording_elapsed_ms)
+                render_recording_level_meter(
+                    ui,
+                    s.recording_level,
+                    s.practice.speaking_recording_elapsed_ms,
+                )
             }),
         )
         .children(match &gs.speaking_asr_status {
@@ -881,6 +891,7 @@ fn render_speaking(s: &AppState, gs: &GuidedSessionState, ui: &UiCtx) -> El {
                 .placeholder("录音后自动转写（如已配置 ASR），或直接输入你的英文回答...")
                 .on_edit(|st: &mut AppState| {
                     &mut st
+                        .curriculum
                         .guided
                         .as_mut()
                         .expect("guided active")

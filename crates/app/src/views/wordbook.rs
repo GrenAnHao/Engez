@@ -34,7 +34,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         .as_deref()
         .unwrap_or("a2-daily");
 
-    let wb_cols = s.wordbooks.iter().map(|wb| {
+    let wb_cols = s.wordbook.wordbooks.iter().map(|wb| {
         let selected = wb.id == active_wb_id;
         let wb_id = wb.id.clone();
         let is_exam = is_exam_wordbook_slug(&wb.slug);
@@ -130,6 +130,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         let active_scope = s.effective_exam_wordbook_scope(active_wb_id);
         let full_count = exam_full_word_count(active_wb_id).unwrap_or(0);
         let current_count = s
+            .wordbook
             .wordbooks
             .iter()
             .find(|w| w.id == active_wb_id || w.slug == active_wb_id)
@@ -144,7 +145,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         let mut core_btn = Button::new("核心 2,000")
             .key(format!("wb-scope-core-{active_wb_id}"))
             .size(ComponentSize::Small)
-            .disabled(s.wordbook_scope_applying)
+            .disabled(s.wordbook.wordbook_scope_applying)
             .on_press(move |st: &mut AppState| {
                 st.set_exam_wordbook_scope(slug_core.clone(), ExamWordbookScope::Core);
             });
@@ -155,7 +156,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         let mut full_btn = Button::new(format!("完整考纲（{} 词）", format_thousands(full_count)))
             .key(format!("wb-scope-full-{active_wb_id}"))
             .size(ComponentSize::Small)
-            .disabled(s.wordbook_scope_applying)
+            .disabled(s.wordbook.wordbook_scope_applying)
             .on_press(move |st: &mut AppState| {
                 st.set_exam_wordbook_scope(slug_full.clone(), ExamWordbookScope::Full);
             });
@@ -163,7 +164,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
             full_btn = full_btn.primary();
         }
 
-        let status_el = if s.wordbook_scope_applying {
+        let status_el = if s.wordbook.wordbook_scope_applying {
             el().key("wb-scope-applying")
                 .child(Text::new("应用中…").secondary().build(ui))
         } else {
@@ -215,7 +216,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         ui,
     );
 
-    let progress_bar = s.active_wordbook_progress.as_ref().map(|p| {
+    let progress_bar = s.wordbook.active_wordbook_progress.as_ref().map(|p| {
         let done = p.known + p.learning + p.ignored;
         let pct = if p.total == 0 {
             0.0
@@ -268,7 +269,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
         )
     });
 
-    let active_card = if let Some(word) = s.active_wordbook_batch.first() {
+    let active_card = if let Some(word) = s.wordbook.active_wordbook_batch.first() {
         let study = &s.wordbook_study;
         let is_revealed = study.revealed || study.mode == WordbookQuizMode::Browse;
         let speak_w = word.lemma.clone();

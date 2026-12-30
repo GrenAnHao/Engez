@@ -162,56 +162,56 @@ fn tts_cooldown_only_for_unrecoverable_errors_and_transient_failures_retry_immed
     // Transient timeout fallback: no cooldown, so the next click retries online TTS.
     send_ev(
         &mut state,
-        AppEvent::TtsFallbackLocal {
+        AppEvent::Settings(english_app::settings::SettingsEvent::TtsFallbackLocal {
             text: "hello".to_owned(),
             reason: "在线语音请求超时，已自动回退本地语音".to_owned(),
             line_idx: None,
-        },
+        }),
     );
     assert_eq!(
-        state.openai_tts_cooldown_until_ms, 0,
+        state.settings.openai_tts_cooldown_until_ms, 0,
         "timeout fallback must not set the long cooldown"
     );
     // 429 fallback: still no cooldown.
     send_ev(
         &mut state,
-        AppEvent::TtsFallbackLocal {
+        AppEvent::Settings(english_app::settings::SettingsEvent::TtsFallbackLocal {
             text: "hello".to_owned(),
             reason: "在线语音请求过于频繁（限流），已自动回退本地语音".to_owned(),
             line_idx: None,
-        },
+        }),
     );
-    assert_eq!(state.openai_tts_cooldown_until_ms, 0);
+    assert_eq!(state.settings.openai_tts_cooldown_until_ms, 0);
 
     // Unrecoverable 404 fallback: enters the 10-minute cooldown.
     let before = english_app::state::now_utc_ms();
     send_ev(
         &mut state,
-        AppEvent::TtsFallbackLocal {
+        AppEvent::Settings(english_app::settings::SettingsEvent::TtsFallbackLocal {
             text: "hello".to_owned(),
             reason: "当前 AI 接口不支持语音合成（404），已自动改用本地语音；如需在线语音请在「成长与设置」配置支持 TTS 的接口，或将语音模式切为本地".to_owned(),
             line_idx: None,
-        },
+        }),
     );
     assert!(
-        state.openai_tts_cooldown_until_ms >= before + 9 * 60 * 1000,
+        state.settings.openai_tts_cooldown_until_ms >= before + 9 * 60 * 1000,
         "404 must set the long cooldown, got {}",
-        state.openai_tts_cooldown_until_ms
+        state.settings.openai_tts_cooldown_until_ms
     );
 
     // Auth failure fallback also enters the long cooldown.
-    state.openai_tts_cooldown_until_ms = 0;
+    state.settings.openai_tts_cooldown_until_ms = 0;
     let before = english_app::state::now_utc_ms();
     send_ev(
         &mut state,
-        AppEvent::TtsFallbackLocal {
+        AppEvent::Settings(english_app::settings::SettingsEvent::TtsFallbackLocal {
             text: "hello".to_owned(),
             reason: "在线语音鉴权失败（请检查 API Key 与 TTS 权限），已自动回退本地语音".to_owned(),
             line_idx: None,
-        },
+        }),
     );
     assert!(
-        state.openai_tts_cooldown_until_ms >= before + 9 * 60 * 1000,
+        state.settings.openai_tts_cooldown_until_ms >= before + 9 * 60 * 1000,
         "auth failure must set the long cooldown"
     );
 }
@@ -332,12 +332,12 @@ fn refresh_bounds_in_memory_reviews_to_heatmap_window_while_preserving_all_time_
     );
     state.rate_current_card(Rating::Again);
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    while state.stats.reviews_today < 2 || state.mistakes.is_empty() {
+    while state.stats.reviews_today < 2 || state.mistakes.items.is_empty() {
         assert!(
             std::time::Instant::now() < deadline,
             "timed out waiting for merged Again rating + mistake refresh (today={}, mistakes={})",
             state.stats.reviews_today,
-            state.mistakes.len()
+            state.mistakes.items.len()
         );
         state.drain_events();
         std::thread::sleep(Duration::from_millis(10));
@@ -346,7 +346,7 @@ fn refresh_bounds_in_memory_reviews_to_heatmap_window_while_preserving_all_time_
         state.stats.reviews_by_card_type.get(&CardType::Word),
         Some(&3)
     );
-    assert_eq!(state.mistakes.len(), 1);
+    assert_eq!(state.mistakes.items.len(), 1);
 }
 
 #[test]
@@ -563,12 +563,12 @@ fn superseded_memory_only_recordings_are_reclaimed_while_persisted_stay() {
         st.insert_item(&item_a).unwrap();
         st.insert_item(&item_b).unwrap();
     }
-    state.items.push(item_a.clone());
-    state.items.push(item_b.clone());
+    state.lexicon.items.push(item_a.clone());
+    state.lexicon.items.push(item_b.clone());
 
     let unreferenced_speaking = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
     std::fs::write(&unreferenced_speaking, b"RIFF-unpersisted").unwrap();
-    state.speaking_last_audio_path = Some(unreferenced_speaking.clone());
+    state.practice.speaking_last_audio_path = Some(unreferenced_speaking.clone());
     state.select_speaking_prompt_item(item_a.id);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while unreferenced_speaking.exists() {
@@ -593,7 +593,7 @@ fn superseded_memory_only_recordings_are_reclaimed_while_persisted_stay() {
         })
         .unwrap();
     }
-    state.speaking_last_audio_path = Some(persisted_speaking.clone());
+    state.practice.speaking_last_audio_path = Some(persisted_speaking.clone());
     state.select_speaking_prompt_item(item_b.id);
     std::thread::sleep(Duration::from_millis(150));
     assert!(
@@ -716,12 +716,13 @@ fn tts_cache_atomic_write_inflight_dedup_bad_cache_self_heal_and_budget_prune() 
     }
     assert!(
         state
+            .settings
             .tts_state
             .notice
             .as_deref()
             .is_some_and(|n| n.contains("损坏")),
         "expected self-heal notice, got {:?}",
-        state.tts_state.notice
+        state.settings.tts_state.notice
     );
 
     let user_audio = state.paths.audio_dir.join("user-clip.mp3");
@@ -837,17 +838,18 @@ fn tts_cache_atomic_write_inflight_dedup_bad_cache_self_heal_and_budget_prune() 
     );
 
     // ENOENT inside `cache/tts/` (e.g. concurrently cleared) must not trigger corrupt-cache notice.
-    state.tts_state.notice = None;
+    state.settings.tts_state.notice = None;
     let missing_cache = state.paths.tts_cache_dir.join("already-cleared.mp3");
     state.handle_audio_player_failure(missing_cache, "file not found".to_owned());
     assert!(
         state
+            .settings
             .tts_state
             .notice
             .as_deref()
             .is_none_or(|n| !n.contains("损坏")),
         "missing cache file must not misreport corrupt TTS cache, got {:?}",
-        state.tts_state.notice
+        state.settings.tts_state.notice
     );
 
     drop(rt);
@@ -937,14 +939,14 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
         st.insert_item(&item_a).unwrap();
         st.insert_item(&item_b).unwrap();
     }
-    state.items.push(item_a.clone());
-    state.items.push(item_b.clone());
+    state.lexicon.items.push(item_a.clone());
+    state.lexicon.items.push(item_b.clone());
 
     // 1. Blocking #1: A recording loaded into the audio player (replayed once) MUST still be
     //    unloaded (`current_path() == None`) and reclaimed when the user switches prompt.
     let replayed_wav = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
     std::fs::write(&replayed_wav, b"RIFF-replayed-wav").unwrap();
-    state.speaking_last_audio_path = Some(replayed_wav.clone());
+    state.practice.speaking_last_audio_path = Some(replayed_wav.clone());
     {
         let mut hybrid = state.hybrid_audio.lock().unwrap();
         hybrid.audio_mut().load_audio(&replayed_wav).unwrap();
@@ -1021,15 +1023,15 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
         state.drain_events();
         std::thread::sleep(Duration::from_millis(15));
     }
-    let unit_id = state.curriculum_units[0].id.clone();
+    let unit_id = state.curriculum.curriculum_units[0].id.clone();
     state.start_guided_session(&unit_id);
-    if let Some(gs) = state.guided.as_mut()
+    if let Some(gs) = state.curriculum.guided.as_mut()
         && gs.recall.queue.is_empty()
     {
         gs.recall.queue.push(review_card.clone());
         gs.recall.current = Some(review_card.clone());
     }
-    let warmup_card_id = state.guided.as_ref().unwrap().recall.queue[0].id;
+    let warmup_card_id = state.curriculum.guided.as_ref().unwrap().recall.queue[0].id;
     let aborted_warmup_wav = state
         .guided_warmup_start_recording_with_fake(FakeMicrophone::sine(440.0, 0.3))
         .unwrap();
@@ -1039,6 +1041,7 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     }
     assert_eq!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -1050,6 +1053,7 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     state.guided_next_step();
     assert!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -1080,12 +1084,14 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     state.review.recall.last_recording_path = Some(wav_2.clone());
     state
         .event_tx
-        .send(AppEvent::ReviewVoiceTranscribed {
-            card_id: review_card.id,
-            audio_path: wav_1.clone(),
-            transcript: "stale transcript".to_owned(),
-            asr_seq: stale_seq,
-        })
+        .send(AppEvent::Review(
+            english_app::review::ReviewEvent::ReviewVoiceTranscribed {
+                card_id: review_card.id,
+                audio_path: wav_1.clone(),
+                transcript: "stale transcript".to_owned(),
+                asr_seq: stale_seq,
+            },
+        ))
         .unwrap();
     state.drain_events();
     assert_eq!(
@@ -1111,21 +1117,44 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     let g_wav_2 = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
     std::fs::write(&g_wav_1, b"RIFF-guided-stale-1").unwrap();
     std::fs::write(&g_wav_2, b"RIFF-guided-active-2").unwrap();
-    let (stale_g_seq, _g_flag) = state.guided.as_mut().unwrap().recall.voice_slot.begin();
-    state.guided.as_mut().unwrap().recall.voice_slot.cancel();
-    state.guided.as_mut().unwrap().recall.voice_audio_path = Some(g_wav_2.clone());
+    let (stale_g_seq, _g_flag) = state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .recall
+        .voice_slot
+        .begin();
+    state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .recall
+        .voice_slot
+        .cancel();
+    state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .recall
+        .voice_audio_path = Some(g_wav_2.clone());
     state
         .event_tx
-        .send(AppEvent::WarmupVoiceTranscribed {
-            card_id: warmup_card_id,
-            audio_path: g_wav_1.clone(),
-            transcript: "stale warmup transcript".to_owned(),
-            asr_seq: stale_g_seq,
-        })
+        .send(AppEvent::Curriculum(
+            english_app::curriculum::CurriculumEvent::WarmupVoiceTranscribed {
+                card_id: warmup_card_id,
+                audio_path: g_wav_1.clone(),
+                transcript: "stale warmup transcript".to_owned(),
+                asr_seq: stale_g_seq,
+            },
+        ))
         .unwrap();
     state.drain_events();
     assert_eq!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -1154,7 +1183,7 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     //    to SQLite after the WAV is reclaimed.
     let cancelled_wav = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
     std::fs::write(&cancelled_wav, b"RIFF-cancelled-speaking").unwrap();
-    state.speaking_last_audio_path = Some(cancelled_wav.clone());
+    state.practice.speaking_last_audio_path = Some(cancelled_wav.clone());
     state.run_speaking_pipeline(
         Some(item_a.id),
         item_a.text.clone(),
@@ -1198,10 +1227,12 @@ fn recording_reclaim_unloads_replayed_audio_detaches_aborts_and_guards_asr_and_l
     // 5. Non-blocking #3: `AppEvent::SpeakingTargetReady` must also reclaim old unreferenced WAV.
     let target_old_wav = audio_dir.join(format!("{}.wav", Uuid::new_v4()));
     std::fs::write(&target_old_wav, b"RIFF-target-old").unwrap();
-    state.speaking_last_audio_path = Some(target_old_wav.clone());
+    state.practice.speaking_last_audio_path = Some(target_old_wav.clone());
     state
         .event_tx
-        .send(AppEvent::SpeakingTargetReady(item_a))
+        .send(AppEvent::Practice(
+            english_app::practice::PracticeEvent::SpeakingTargetReady(Box::new(item_a)),
+        ))
         .unwrap();
     state.drain_events();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

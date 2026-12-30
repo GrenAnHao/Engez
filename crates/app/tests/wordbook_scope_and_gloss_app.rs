@@ -39,7 +39,7 @@ fn new_state_with_preset_config(root: &Path) -> AppState {
     }
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     state
 }
 
@@ -64,7 +64,8 @@ fn app_scope_switch_roundtrip_preserves_word_states_and_config_sections() {
     state.select_wordbook("cet4-core".to_owned());
     common::wait_until(&mut state, "cet4-core selected", |s| {
         s.profile.active_wordbook_id.as_deref() == Some("cet4-core")
-            && s.active_wordbook_progress
+            && s.wordbook
+                .active_wordbook_progress
                 .as_ref()
                 .is_some_and(|p| p.total == EXAM_WORDBOOK_CORE_CAP)
     });
@@ -86,10 +87,10 @@ fn app_scope_switch_roundtrip_preserves_word_states_and_config_sections() {
 
     // Switch cet4-core -> Full.
     state.set_exam_wordbook_scope("cet4-core".to_owned(), ExamWordbookScope::Full);
-    assert!(state.wordbook_scope_applying);
+    assert!(state.wordbook.wordbook_scope_applying);
     common::wait_until(&mut state, "cet4-core full applied", |s| {
-        !s.wordbook_scope_applying
-            && s.wordbooks.iter().any(|w| {
+        !s.wordbook.wordbook_scope_applying
+            && s.wordbook.wordbooks.iter().any(|w| {
                 w.slug == "cet4-core" && w.word_count as usize == EXAM_WORDBOOK_CET4_FULL_COUNT
             })
     });
@@ -99,7 +100,12 @@ fn app_scope_switch_roundtrip_preserves_word_states_and_config_sections() {
         ExamWordbookScope::Full
     );
     assert_eq!(
-        state.active_wordbook_progress.as_ref().unwrap().total,
+        state
+            .wordbook
+            .active_wordbook_progress
+            .as_ref()
+            .unwrap()
+            .total,
         EXAM_WORDBOOK_CET4_FULL_COUNT
     );
     assert_eq!(
@@ -109,8 +115,9 @@ fn app_scope_switch_roundtrip_preserves_word_states_and_config_sections() {
     assert_eq!(state.profile.daily_new_words, daily_new_before);
     assert!(state.last_error.is_none());
     assert!(
-        !state.active_wordbook_batch.is_empty()
+        !state.wordbook.active_wordbook_batch.is_empty()
             && state
+                .wordbook
                 .active_wordbook_batch
                 .iter()
                 .all(|w| entry_has_tag(w, "cet4"))
@@ -132,13 +139,19 @@ fn app_scope_switch_roundtrip_preserves_word_states_and_config_sections() {
     // Switch cet4-core back to Core -> 2,000, word state preserved.
     state.set_exam_wordbook_scope("cet4-core".to_owned(), ExamWordbookScope::Core);
     common::wait_until(&mut state, "cet4-core core applied", |s| {
-        !s.wordbook_scope_applying
-            && s.wordbooks
+        !s.wordbook.wordbook_scope_applying
+            && s.wordbook
+                .wordbooks
                 .iter()
                 .any(|w| w.slug == "cet4-core" && w.word_count as usize == EXAM_WORDBOOK_CORE_CAP)
     });
     assert_eq!(
-        state.active_wordbook_progress.as_ref().unwrap().total,
+        state
+            .wordbook
+            .active_wordbook_progress
+            .as_ref()
+            .unwrap()
+            .total,
         EXAM_WORDBOOK_CORE_CAP
     );
     let ws = state
@@ -164,8 +177,8 @@ fn app_scope_switch_persists_across_restart_and_applies_before_first_batch() {
         });
         state.set_exam_wordbook_scope("cet6-core".to_owned(), ExamWordbookScope::Full);
         common::wait_until(&mut state, "cet6-core full persisted", |s| {
-            !s.wordbook_scope_applying
-                && s.wordbooks.iter().any(|w| {
+            !s.wordbook.wordbook_scope_applying
+                && s.wordbook.wordbooks.iter().any(|w| {
                     w.slug == "cet6-core" && w.word_count as usize == EXAM_WORDBOOK_CET6_FULL_COUNT
                 })
         });
@@ -184,11 +197,13 @@ fn app_scope_switch_persists_across_restart_and_applies_before_first_batch() {
     common::refresh_and_wait(&mut restarted);
 
     let cet6 = restarted
+        .wordbook
         .wordbooks
         .iter()
         .find(|w| w.slug == "cet6-core")
         .unwrap();
     let cet4 = restarted
+        .wordbook
         .wordbooks
         .iter()
         .find(|w| w.slug == "cet4-core")
@@ -196,7 +211,12 @@ fn app_scope_switch_persists_across_restart_and_applies_before_first_batch() {
     assert_eq!(cet6.word_count as usize, EXAM_WORDBOOK_CET6_FULL_COUNT);
     assert_eq!(cet4.word_count as usize, EXAM_WORDBOOK_CORE_CAP);
     assert_eq!(
-        restarted.active_wordbook_progress.as_ref().unwrap().total,
+        restarted
+            .wordbook
+            .active_wordbook_progress
+            .as_ref()
+            .unwrap()
+            .total,
         EXAM_WORDBOOK_CET6_FULL_COUNT
     );
 }
@@ -219,7 +239,7 @@ fn app_rapid_scope_toggles_converge_to_last_request() {
     state.set_exam_wordbook_scope("cet4-core".to_owned(), ExamWordbookScope::Full);
 
     common::wait_until(&mut state, "rapid toggles converged", |s| {
-        !s.wordbook_scope_applying
+        !s.wordbook.wordbook_scope_applying
     });
 
     assert_eq!(
@@ -238,6 +258,7 @@ fn app_rapid_scope_toggles_converge_to_last_request() {
     );
     assert_eq!(
         state
+            .wordbook
             .wordbooks
             .iter()
             .find(|w| w.slug == "cet4-core")
@@ -255,7 +276,8 @@ fn app_corrupt_config_aborts_scope_switch_without_db_change_or_config_overwrite(
     state.select_wordbook("cet4-core".to_owned());
     common::wait_until(&mut state, "cet4-core baseline", |s| {
         s.profile.active_wordbook_id.as_deref() == Some("cet4-core")
-            && s.wordbooks
+            && s.wordbook
+                .wordbooks
                 .iter()
                 .any(|w| w.slug == "cet4-core" && w.word_count as usize == EXAM_WORDBOOK_CORE_CAP)
     });
@@ -266,7 +288,7 @@ fn app_corrupt_config_aborts_scope_switch_without_db_change_or_config_overwrite(
 
     state.set_exam_wordbook_scope("cet4-core".to_owned(), ExamWordbookScope::Full);
     common::wait_until(&mut state, "corrupt config failure handled", |s| {
-        !s.wordbook_scope_applying
+        !s.wordbook.wordbook_scope_applying
     });
 
     // Must preserve corrupt bytes verbatim, leave DB at baseline Core, roll back scope, and set retryable error.
@@ -297,8 +319,8 @@ fn scope_preference_never_appears_in_sqlite_or_backups_and_backup_import_keeps_l
     common::refresh_and_wait(&mut state_a);
     state_a.set_exam_wordbook_scope("cet4-core".to_owned(), ExamWordbookScope::Full);
     common::wait_until(&mut state_a, "machine A cet4 full", |s| {
-        !s.wordbook_scope_applying
-            && s.wordbooks.iter().any(|w| {
+        !s.wordbook.wordbook_scope_applying
+            && s.wordbook.wordbooks.iter().any(|w| {
                 w.slug == "cet4-core" && w.word_count as usize == EXAM_WORDBOOK_CET4_FULL_COUNT
             })
     });
@@ -420,8 +442,8 @@ fn wordbook_scope_bar_renders_for_exam_books_only_and_buttons_dispatch_without_s
 
     // Wait for async background switch to complete cleanly.
     common::wait_until(&mut rt.state, "UI click full switch complete", |s| {
-        !s.wordbook_scope_applying
-            && s.wordbooks.iter().any(|w| {
+        !s.wordbook.wordbook_scope_applying
+            && s.wordbook.wordbooks.iter().any(|w| {
                 w.slug == "cet4-core" && w.word_count as usize == EXAM_WORDBOOK_CET4_FULL_COUNT
             })
     });
@@ -474,7 +496,7 @@ fn extended_hit_examples_render_chinese_in_popover_wordbook_and_quick_lookup() {
     assert!(!peanut_zh.trim().is_empty() && !coat_zh.trim().is_empty());
 
     // 1. Reader lookup popover for extended-only peanut.
-    state.reader_lookup_popover = Some(WordLookupState {
+    state.lexicon.reader_lookup_popover = Some(WordLookupState {
         surface: "peanut".to_owned(),
         context: "I am allergic to peanuts.".to_owned(),
         line_idx: 0,
@@ -489,7 +511,7 @@ fn extended_hit_examples_render_chinese_in_popover_wordbook_and_quick_lookup() {
                 views::word_lookup::build_lookup_popover_body(
                     s,
                     &ui_of(s),
-                    s.reader_lookup_popover.as_ref().unwrap(),
+                    s.lexicon.reader_lookup_popover.as_ref().unwrap(),
                 ),
             ))
         },
@@ -512,7 +534,7 @@ fn extended_hit_examples_render_chinese_in_popover_wordbook_and_quick_lookup() {
 
     // 2. Wordbook active word card (revealed) for extended-only peanut.
     let mut state = rt_pop.state;
-    state.active_wordbook_batch = vec![peanut.clone()];
+    state.wordbook.active_wordbook_batch = vec![peanut.clone()];
     state.wordbook_study.active_lemma = Some("peanut".to_owned());
     state.wordbook_study.revealed = true;
     let mut rt_wb = rune::Runtime::new(
@@ -537,9 +559,9 @@ fn extended_hit_examples_render_chinese_in_popover_wordbook_and_quick_lookup() {
 
     // 3. Quick dict drawer (mounted inside root_view OverlayHost) for extended-only coat.
     let mut state = rt_wb.state;
-    state.quick_dict.open = true;
-    state.quick_dict.loading = false;
-    state.quick_dict.result = Some(QuickDictResult {
+    state.lexicon.quick_dict.open = true;
+    state.lexicon.quick_dict.loading = false;
+    state.lexicon.quick_dict.result = Some(QuickDictResult {
         query: "coat".to_owned(),
         entry: Some(coat),
         matched_via_lemma: None,
@@ -590,7 +612,7 @@ fn uncovered_or_blank_examples_never_render_empty_chinese_lines() {
     };
 
     // 1. Popover must NOT render pop-ex-zh-zqxwtest.
-    state.reader_lookup_popover = Some(WordLookupState {
+    state.lexicon.reader_lookup_popover = Some(WordLookupState {
         surface: "zqxwtest".to_owned(),
         context: unmapped_sentence.to_owned(),
         line_idx: 0,
@@ -605,7 +627,7 @@ fn uncovered_or_blank_examples_never_render_empty_chinese_lines() {
                 views::word_lookup::build_lookup_popover_body(
                     s,
                     &ui_of(s),
-                    s.reader_lookup_popover.as_ref().unwrap(),
+                    s.lexicon.reader_lookup_popover.as_ref().unwrap(),
                 ),
             ))
         },
@@ -623,7 +645,7 @@ fn uncovered_or_blank_examples_never_render_empty_chinese_lines() {
         example_zh: None,
         ..blank_entry.clone()
     };
-    state.active_wordbook_batch = vec![none_entry];
+    state.wordbook.active_wordbook_batch = vec![none_entry];
     state.wordbook_study.active_lemma = Some("zqxwtest".to_owned());
     state.wordbook_study.revealed = true;
     let mut rt_wb = rune::Runtime::new(
@@ -639,9 +661,9 @@ fn uncovered_or_blank_examples_never_render_empty_chinese_lines() {
 
     // 3. Quick dict drawer (mounted inside root_view OverlayHost) renders English example without whitespace-only Chinese text node.
     let mut state = rt_wb.state;
-    state.quick_dict.open = true;
-    state.quick_dict.loading = false;
-    state.quick_dict.result = Some(QuickDictResult {
+    state.lexicon.quick_dict.open = true;
+    state.lexicon.quick_dict.loading = false;
+    state.lexicon.quick_dict.result = Some(QuickDictResult {
         query: "zqxwtest".to_owned(),
         entry: Some(blank_entry),
         matched_via_lemma: None,
@@ -682,7 +704,7 @@ fn app_cross_wordbook_consecutive_switches_and_subsequent_error_rollback_stay_co
     state.set_exam_wordbook_scope("cet6-core".to_owned(), ExamWordbookScope::Full);
 
     common::wait_until(&mut state, "both exam wordbooks switched to full", |s| {
-        !s.wordbook_scope_applying
+        !s.wordbook.wordbook_scope_applying
     });
 
     assert_eq!(
@@ -718,7 +740,7 @@ fn app_cross_wordbook_consecutive_switches_and_subsequent_error_rollback_stay_co
     std::fs::write(&state.paths.config_path, corrupt_bytes).unwrap();
     state.set_exam_wordbook_scope("cet6-core".to_owned(), ExamWordbookScope::Core);
     common::wait_until(&mut state, "cet6 failed switch rolled back", |s| {
-        !s.wordbook_scope_applying
+        !s.wordbook.wordbook_scope_applying
     });
 
     assert_eq!(
@@ -763,15 +785,21 @@ fn app_selecting_exam_wordbook_mid_scope_switch_refreshes_new_total() {
         &mut state,
         "mid-flight selected cet4-core shows full total",
         |s| {
-            !s.wordbook_scope_applying
+            !s.wordbook.wordbook_scope_applying
                 && s.profile.active_wordbook_id.as_deref() == Some("cet4-core")
-                && s.active_wordbook_progress
+                && s.wordbook
+                    .active_wordbook_progress
                     .as_ref()
                     .is_some_and(|p| p.total == EXAM_WORDBOOK_CET4_FULL_COUNT)
         },
     );
     assert_eq!(
-        state.active_wordbook_progress.as_ref().unwrap().total,
+        state
+            .wordbook
+            .active_wordbook_progress
+            .as_ref()
+            .unwrap()
+            .total,
         EXAM_WORDBOOK_CET4_FULL_COUNT
     );
 }

@@ -533,7 +533,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                 ),
             )
             .child(
-                Button::new(if s.speaking_is_recording {
+                Button::new(if s.practice.speaking_is_recording {
                     "停止录音"
                 } else {
                     "录音"
@@ -555,7 +555,7 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                             && hybrid.audio_mut().load_audio(&p).is_ok()
                         {
                             hybrid.audio_mut().play();
-                            st.listening_is_playing = true;
+                            st.practice.listening_is_playing = true;
                         }
                     })
                     .build(ui)
@@ -590,11 +590,11 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
                         .child(turns_view)
                         .children(feedback_panel)
                         .children(offline_shadow_box)
-                        .children(s.speaking_is_recording.then(|| {
+                        .children(s.practice.speaking_is_recording.then(|| {
                             render_recording_level_meter(
                                 ui,
                                 s.recording_level,
-                                s.speaking_recording_elapsed_ms,
+                                s.practice.speaking_recording_elapsed_ms,
                             )
                         }))
                         .child(input_bar),

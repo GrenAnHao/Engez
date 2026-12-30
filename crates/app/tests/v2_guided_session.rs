@@ -26,7 +26,7 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
 
     common::refresh_and_wait(&mut state);
 
@@ -41,7 +41,7 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
     state.start_guided_session(&first_a1.id);
     assert_eq!(state.route, NavRoute::GuidedSession);
     {
-        let gs = state.guided.as_ref().unwrap();
+        let gs = state.curriculum.guided.as_ref().unwrap();
         assert!(!gs.session.steps.contains(&GuidedStep::WarmupReview));
         assert_eq!(gs.session.current_step(), Some(&GuidedStep::UnitListenRead));
     }
@@ -57,6 +57,7 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
 
     // Step through the full A1 session and submit exercise answers.
     while let Some(step) = state
+        .curriculum
         .guided
         .as_ref()
         .and_then(|g| g.session.current_step())
@@ -67,6 +68,7 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
         }
         if step == GuidedStep::UnitDrill {
             let exs = state
+                .curriculum
                 .guided
                 .as_ref()
                 .unwrap()
@@ -93,6 +95,7 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
         "A1 unit Completed persisted in memory and SQLite",
         |s| {
             let mem_ok = s
+                .curriculum
                 .unit_progress
                 .get(&first_a1_id)
                 .is_some_and(|p| p.stage == UnitStage::Completed && p.best_score == Some(100));
@@ -111,7 +114,7 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
             mem_ok && db_ok
         },
     );
-    let prog = state.unit_progress.get(&first_a1.id).unwrap();
+    let prog = state.curriculum.unit_progress.get(&first_a1.id).unwrap();
     assert_eq!(prog.stage, UnitStage::Completed);
     assert_eq!(prog.best_score, Some(100));
 
@@ -166,7 +169,13 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
     assert_eq!(b1_unit.cefr, CefrLevel::B1);
     state.start_guided_session(&b1_unit.id);
     assert_eq!(
-        state.guided.as_ref().unwrap().session.current_step(),
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .session
+            .current_step(),
         Some(&GuidedStep::WarmupReview)
     );
     state.guided_rate_warmup_card(Rating::Good);
@@ -181,7 +190,13 @@ fn guided_session_completes_day1_a1_and_b1_with_warmup_and_unlocks_next() {
                 .is_empty()
     });
     assert_eq!(
-        state.guided.as_ref().unwrap().session.current_step(),
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .session
+            .current_step(),
         Some(&GuidedStep::UnitListenRead)
     );
 }
@@ -195,7 +210,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
 
     let now_ms = Utc::now().timestamp_millis();
     let word_item_id = Uuid::new_v4();
@@ -315,10 +330,19 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     let unit = state.recommended_unit().unwrap().clone();
     state.start_guided_session(&unit.id);
     assert_eq!(
-        state.guided.as_ref().unwrap().session.current_step(),
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .session
+            .current_step(),
         Some(&GuidedStep::WarmupReview)
     );
-    assert_eq!(state.guided.as_ref().unwrap().recall.queue.len(), 3);
+    assert_eq!(
+        state.curriculum.guided.as_ref().unwrap().recall.queue.len(),
+        3
+    );
 
     let theme = state.theme();
     let ui = UiCtx::new(
@@ -330,7 +354,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
 
     // 1. Auto mode selects Choice for card 0 (Word).
     {
-        let gs = state.guided.as_ref().unwrap();
+        let gs = state.curriculum.guided.as_ref().unwrap();
         let ch = gs.recall.challenge.as_ref().unwrap();
         assert_eq!(ch.drill_kind, WarmupDrillKind::Choice);
         let choice = ch.choice.as_ref().unwrap();
@@ -344,6 +368,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     // Wrong choice -> retry -> right choice.
     let (wrong_idx, correct_idx) = {
         let ch = state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -359,7 +384,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     };
     state.guided_warmup_choose_option(wrong_idx);
     assert!(matches!(
-        state.guided.as_ref().unwrap().recall.attempt,
+        state.curriculum.guided.as_ref().unwrap().recall.attempt,
         Some(WarmupEvalOutcome::Incorrect { .. })
     ));
     let _ = build_shell(&state, &ui);
@@ -367,7 +392,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     state.guided_warmup_retry_current();
     state.guided_warmup_choose_option(correct_idx);
     assert!(matches!(
-        state.guided.as_ref().unwrap().recall.attempt,
+        state.curriculum.guided.as_ref().unwrap().recall.attempt,
         Some(WarmupEvalOutcome::Correct { .. })
     ));
     let _ = build_shell(&state, &ui);
@@ -376,6 +401,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     state.guided_set_warmup_mode(WarmupModePreference::Typing);
     assert_eq!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -389,28 +415,34 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     let _ = build_shell(&state, &ui);
 
     state.guided_warmup_request_hint();
-    assert_eq!(state.guided.as_ref().unwrap().recall.hint_level, 1);
+    assert_eq!(
+        state.curriculum.guided.as_ref().unwrap().recall.hint_level,
+        1
+    );
     assert_eq!(
         build_typing_hint("yesterday", 1),
         "y________（共 9 个字母）"
     );
     state.guided_warmup_request_hint();
-    assert_eq!(state.guided.as_ref().unwrap().recall.hint_level, 2);
+    assert_eq!(
+        state.curriculum.guided.as_ref().unwrap().recall.hint_level,
+        2
+    );
     assert_eq!(build_typing_hint("yesterday", 2), "yest____y");
 
-    state.guided.as_mut().unwrap().recall.input_edit = rune::TextEdit::new("yesteray");
+    state.curriculum.guided.as_mut().unwrap().recall.input_edit = rune::TextEdit::new("yesteray");
     state.guided_warmup_submit_typing();
     assert!(matches!(
-        state.guided.as_ref().unwrap().recall.attempt,
+        state.curriculum.guided.as_ref().unwrap().recall.attempt,
         Some(WarmupEvalOutcome::Incorrect { diff: Some(_), .. })
     ));
     let _ = build_shell(&state, &ui);
 
     state.guided_warmup_retry_current();
-    state.guided.as_mut().unwrap().recall.input_edit = rune::TextEdit::new("Yesterday");
+    state.curriculum.guided.as_mut().unwrap().recall.input_edit = rune::TextEdit::new("Yesterday");
     state.guided_warmup_submit_typing();
     assert!(matches!(
-        state.guided.as_ref().unwrap().recall.attempt,
+        state.curriculum.guided.as_ref().unwrap().recall.attempt,
         Some(WarmupEvalOutcome::Correct { .. })
     ));
     let _ = build_shell(&state, &ui);
@@ -419,6 +451,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     state.guided_set_warmup_mode(WarmupModePreference::Voice);
     assert_eq!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -442,7 +475,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     let stopped = state.guided_warmup_stop_recording().unwrap();
     assert_eq!(stopped, rec_path);
     assert!(matches!(
-        state.guided.as_ref().unwrap().recall.attempt,
+        state.curriculum.guided.as_ref().unwrap().recall.attempt,
         Some(WarmupEvalOutcome::VoiceSelfCheck)
     ));
     let _ = build_shell(&state, &ui);
@@ -450,16 +483,16 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     // Simulate ASR transcript mismatch & match on the active card.
     state.apply_warmup_voice_transcript(word_card_id, rec_path.clone(), "tomorrow".to_owned());
     assert!(matches!(
-        state.guided.as_ref().unwrap().recall.attempt,
+        state.curriculum.guided.as_ref().unwrap().recall.attempt,
         Some(WarmupEvalOutcome::Incorrect { .. })
     ));
     assert!(matches!(
-        state.guided.as_ref().unwrap().recall.voice_status,
+        state.curriculum.guided.as_ref().unwrap().recall.voice_status,
         AsyncStatus::Ready(ref t) if t == "tomorrow"
     ));
     state.apply_warmup_voice_transcript(word_card_id, rec_path, "Uh, yesterday.".to_owned());
     assert!(matches!(
-        state.guided.as_ref().unwrap().recall.attempt,
+        state.curriculum.guided.as_ref().unwrap().recall.attempt,
         Some(WarmupEvalOutcome::Correct { .. })
     ));
     let _ = build_shell(&state, &ui);
@@ -485,6 +518,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     // Advance past Sentence card (card 1) to Listening card (card 2).
     assert_eq!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -500,6 +534,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     // 4. Listening card never leaks raw JSON in Choice or Typing mode.
     assert_eq!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -513,6 +548,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     state.guided_set_warmup_mode(WarmupModePreference::Choice);
     {
         let ch = state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -531,6 +567,7 @@ fn guided_warmup_supports_choice_typing_and_voice_modes_with_fsrs() {
     state.guided_set_warmup_mode(WarmupModePreference::Typing);
     {
         let ch = state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -550,7 +587,7 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
 
     let now_ms = Utc::now().timestamp_millis();
     {
@@ -567,6 +604,7 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
 
     // Start the first A1 unit ("a1-cafe-order"), which has MultipleChoice (0), Cloze (1), WordOrder (2).
     let cafe_unit = state
+        .curriculum
         .curriculum_units
         .iter()
         .find(|u| u.payload.exercises.iter().any(|e| e.id == "a1-c-3"))
@@ -575,7 +613,11 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
     state.start_guided_session(&cafe_unit.id);
 
     // Jump to UnitDrill.
-    while state.guided.as_ref().and_then(|g| g.session.current_step())
+    while state
+        .curriculum
+        .guided
+        .as_ref()
+        .and_then(|g| g.session.current_step())
         != Some(&GuidedStep::UnitDrill)
     {
         state.guided_next_step();
@@ -608,10 +650,16 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
 
     // Typo on duplicate "you" underlines ONLY the second "you" (bytes 15..18).
     let bad_attempt = "thank you, for you help";
-    state.guided.as_mut().unwrap().exercise_input_edit = rune::TextEdit::new(bad_attempt);
+    state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .exercise_input_edit = rune::TextEdit::new(bad_attempt);
     state.guided_check_exercise("a1-c-3", bad_attempt.to_owned());
     {
         let res = state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -630,6 +678,7 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
     state.guided_accept_exercise_override("a1-c-3");
     {
         let res = state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -645,6 +694,7 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
     state.guided_check_exercise("a1-c-3", "thank you, for your help".to_owned());
     assert!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -659,17 +709,30 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
     state.guided_drill_pick_word_tile(0, shuffled[0].clone());
     state.guided_drill_pick_word_tile(1, shuffled[1].clone());
     assert_eq!(
-        state.guided.as_ref().unwrap().exercise_input_edit.text,
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .exercise_input_edit
+            .text,
         format!("{} {}", shuffled[0], shuffled[1])
     );
     state.guided_drill_pop_word_tile();
     assert_eq!(
-        state.guided.as_ref().unwrap().exercise_input_edit.text,
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .exercise_input_edit
+            .text,
         shuffled[0]
     );
     state.guided_drill_clear_word_tiles();
     assert!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -691,6 +754,7 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
     state.guided_check_exercise("a1-c-2", "coffee".to_owned());
     assert!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -703,6 +767,7 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
     state.guided_check_exercise("a1-c-2", "Hi, a small hot coffee, please.".to_owned());
     {
         let res = state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -714,10 +779,16 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
     }
 
     let cloze_typo = "Hi, a small hot cofee, please.";
-    state.guided.as_mut().unwrap().exercise_input_edit = rune::TextEdit::new(cloze_typo);
+    state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .exercise_input_edit = rune::TextEdit::new(cloze_typo);
     state.guided_check_exercise("a1-c-2", cloze_typo.to_owned());
     {
         let res = state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -734,6 +805,7 @@ fn guided_drill_wavy_underlines_word_order_tiles_and_cloze_matching() {
     state.guided_drill_select_cloze_option("a1-c-2", "coffee".to_owned());
     assert!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -751,7 +823,7 @@ fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     let now_ms = Utc::now().timestamp_millis();
 
     let c1_item = Uuid::new_v4();
@@ -805,6 +877,7 @@ fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
 
     // 1. A2 unit filters out Dictation via active_drill_indices() and enriches 29k phonetic.
     let a2_unit = state
+        .curriculum
         .curriculum_units
         .iter()
         .find(|u| u.slug == "a2-morning-habit")
@@ -819,7 +892,7 @@ fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
         .count();
     state.start_guided_session(&a2_unit.id);
     {
-        let gs = state.guided.as_ref().unwrap();
+        let gs = state.curriculum.guided.as_ref().unwrap();
         let active = gs.active_drill_indices();
         assert_eq!(active.len(), expected_non_dictation);
         assert!(
@@ -842,7 +915,7 @@ fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
     // 2. Rating Again in warmup requeues c1 to the tail and does not increment recall.done.
     state.guided_rate_warmup_card(Rating::Again);
     {
-        let gs = state.guided.as_ref().unwrap();
+        let gs = state.curriculum.guided.as_ref().unwrap();
         assert_eq!(gs.recall.done, 0);
         assert_eq!(gs.recall.queue.len(), 2);
         assert_eq!(gs.recall.queue[0].id, c2_id);
@@ -852,24 +925,36 @@ fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
     state.guided_rate_warmup_card(Rating::Good);
     // Wait for c1's in-flight Again persistence to settle before rating c1 again.
     common::wait_until(&mut state, "c1 Again rating settles", |s| {
-        s.guided
+        s.curriculum
+            .guided
             .as_ref()
             .is_some_and(|gs| !gs.recall.is_card_rating_pending(c1_id))
     });
     state.guided_rate_warmup_card(Rating::Good);
     assert_eq!(
-        state.guided.as_ref().unwrap().session.current_step(),
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .session
+            .current_step(),
         Some(&GuidedStep::UnitListenRead)
     );
-    assert_eq!(state.guided.as_ref().unwrap().recall.done, 2);
+    assert_eq!(state.curriculum.guided.as_ref().unwrap().recall.done, 2);
 
     // 3. Answer ONLY the 2 filtered drills and verify final_score == 100.
-    while state.guided.as_ref().and_then(|g| g.session.current_step())
+    while state
+        .curriculum
+        .guided
+        .as_ref()
+        .and_then(|g| g.session.current_step())
         != Some(&GuidedStep::UnitDrill)
     {
         state.guided_next_step();
     }
     let active_exs: Vec<_> = state
+        .curriculum
         .guided
         .as_ref()
         .unwrap()
@@ -880,15 +965,35 @@ fn again_requeues_in_warmup_and_review_and_a2_drill_indices_score_properly() {
     for ex in active_exs {
         state.guided_check_exercise(&ex.id, ex.answer);
     }
-    while state.guided.as_ref().and_then(|g| g.session.current_step()) != Some(&GuidedStep::Summary)
+    while state
+        .curriculum
+        .guided
+        .as_ref()
+        .and_then(|g| g.session.current_step())
+        != Some(&GuidedStep::Summary)
     {
         state.guided_next_step();
     }
-    assert_eq!(state.guided.as_ref().unwrap().final_score, Some(100));
+    assert_eq!(
+        state.curriculum.guided.as_ref().unwrap().final_score,
+        Some(100)
+    );
 
     // 4. Standalone review queue Rating::Again requeues card to tail without bumping done count.
-    let r1 = state.cards.iter().find(|c| c.id == c1_id).unwrap().clone();
-    let r2 = state.cards.iter().find(|c| c.id == c2_id).unwrap().clone();
+    let r1 = state
+        .lexicon
+        .cards
+        .iter()
+        .find(|c| c.id == c1_id)
+        .unwrap()
+        .clone();
+    let r2 = state
+        .lexicon
+        .cards
+        .iter()
+        .find(|c| c.id == c2_id)
+        .unwrap()
+        .clone();
     state.set_standalone_review_queue(vec![r1, r2]);
     state.rate_current_card(Rating::Again);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -913,7 +1018,7 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     let now_ms = Utc::now().timestamp_millis();
 
     let item_id = Uuid::new_v4();
@@ -1049,21 +1154,27 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
 
     // 2. Guided Step 5 offline speaking keyword check + <60% mastery gate.
     let cafe = state
+        .curriculum
         .curriculum_units
         .iter()
         .find(|u| u.slug == "a1-first-cafe")
         .unwrap()
         .clone();
     state.start_guided_session(&cafe.id);
-    while state.guided.as_ref().and_then(|g| g.session.current_step())
+    while state
+        .curriculum
+        .guided
+        .as_ref()
+        .and_then(|g| g.session.current_step())
         != Some(&GuidedStep::UnitSpeaking)
     {
         state.guided_next_step();
     }
-    state.guided.as_mut().unwrap().speaking_user_edit =
+    state.curriculum.guided.as_mut().unwrap().speaking_user_edit =
         rune::TextEdit::new("Hello, a small tea please, can I pay by card?");
     state.guided_speaking_check_text();
     let chk = state
+        .curriculum
         .guided
         .as_ref()
         .unwrap()
@@ -1079,6 +1190,7 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
     let cafe_id = cafe.id.clone();
     common::wait_until(&mut state, "cafe unit mastery gate persisted", |s| {
         let mem_ok = s
+            .curriculum
             .unit_progress
             .get(&cafe_id)
             .is_some_and(|p| p.stage == UnitStage::InProgress && p.best_score == Some(0));
@@ -1094,8 +1206,11 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
             });
         mem_ok && db_ok
     });
-    assert_eq!(state.guided.as_ref().unwrap().final_score, Some(0));
-    let prog = state.unit_progress.get(&cafe.id).unwrap();
+    assert_eq!(
+        state.curriculum.guided.as_ref().unwrap().final_score,
+        Some(0)
+    );
+    let prog = state.curriculum.unit_progress.get(&cafe.id).unwrap();
     assert_eq!(prog.stage, UnitStage::InProgress);
     assert_eq!(prog.best_score, Some(0));
     assert!(prog.completed_at.is_none());
@@ -1104,7 +1219,13 @@ fn standalone_review_active_recall_shortcuts_speaking_check_and_mastery_gate() {
     // Return to drill via mastery gate action.
     state.guided_return_to_drill();
     assert_eq!(
-        state.guided.as_ref().unwrap().session.current_step(),
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .session
+            .current_step(),
         Some(&GuidedStep::UnitDrill)
     );
 }
@@ -1115,10 +1236,11 @@ fn batch_enroll_unit_key_vocab_deduplicates_and_renders_in_guided_and_reader() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let mut state =
         AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
 
     let unit = state
+        .curriculum
         .curriculum_units
         .iter()
         .find(|u| u.slug == "a1-first-cafe")
@@ -1130,9 +1252,9 @@ fn batch_enroll_unit_key_vocab_deduplicates_and_renders_in_guided_and_reader() {
     // First batch enroll creates all key_vocab cards.
     state.add_unit_key_vocab_to_review(&unit);
     common::wait_until(&mut state, "key vocab cards enrolled", |s| {
-        s.cards.len() == expected_count
+        s.lexicon.cards.len() == expected_count
     });
-    assert_eq!(state.cards.len(), expected_count);
+    assert_eq!(state.lexicon.cards.len(), expected_count);
 
     // Second batch enroll creates 0 duplicate cards.
     let expected_toast = format!("{expected_count} 个核心词组均已在复习队列中");
@@ -1142,7 +1264,7 @@ fn batch_enroll_unit_key_vocab_deduplicates_and_renders_in_guided_and_reader() {
             m.key.as_deref() == Some("unit-vocab-batch") && m.content.contains(&expected_toast)
         })
     });
-    assert_eq!(state.cards.len(), expected_count);
+    assert_eq!(state.lexicon.cards.len(), expected_count);
 
     // Render smoke test for Guided Step 3 & Graded Reader batch buttons.
     let theme = state.theme();
@@ -1153,14 +1275,18 @@ fn batch_enroll_unit_key_vocab_deduplicates_and_renders_in_guided_and_reader() {
         Rc::clone(&state.host),
     );
     state.start_guided_session(&unit.id);
-    while state.guided.as_ref().and_then(|g| g.session.current_step())
+    while state
+        .curriculum
+        .guided
+        .as_ref()
+        .and_then(|g| g.session.current_step())
         != Some(&GuidedStep::UnitVocab)
     {
         state.guided_next_step();
     }
     let _ = build_shell(&state, &ui);
 
-    state.graded_reader_unit_id = Some(unit.id);
+    state.practice.graded_reader_unit_id = Some(unit.id);
     state.open_practice(english_app::PracticeTab::GradedReader);
     let _ = build_shell(&state, &ui);
 }

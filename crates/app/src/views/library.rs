@@ -42,13 +42,22 @@ pub fn view(s: &AppState, ui: &UiCtx) -> El {
 
 fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let needle = s.word_state_search_edit.text.trim().to_ascii_lowercase();
+    let needle = s
+        .wordbook
+        .word_state_search_edit
+        .text
+        .trim()
+        .to_ascii_lowercase();
 
     let mut chips = row().gap(8.0).center_y();
     chips = chips.child(
-        CheckableTag::new("ws-filter-all", "全部", s.word_state_filter.is_none())
-            .on_change(|st: &mut AppState| st.word_state_filter = None)
-            .build(ui),
+        CheckableTag::new(
+            "ws-filter-all",
+            "全部",
+            s.wordbook.word_state_filter.is_none(),
+        )
+        .on_change(|st: &mut AppState| st.wordbook.word_state_filter = None)
+        .build(ui),
     );
     for state in [
         WordFamiliarity::New,
@@ -60,23 +69,23 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
             CheckableTag::new(
                 format!("ws-filter-{}", state.as_str()),
                 state.label_zh(),
-                s.word_state_filter == Some(state),
+                s.wordbook.word_state_filter == Some(state),
             )
-            .on_change(move |st: &mut AppState| st.word_state_filter = Some(state))
+            .on_change(move |st: &mut AppState| st.wordbook.word_state_filter = Some(state))
             .build(ui),
         );
     }
 
     let mut rows_data: Vec<_> = s
-        .word_states
+        .word_states()
         .values()
-        .filter(|ws| s.word_state_filter.is_none_or(|f| ws.state == f))
+        .filter(|ws| s.wordbook.word_state_filter.is_none_or(|f| ws.state == f))
         .filter(|ws| needle.is_empty() || ws.lemma.contains(&needle))
         .collect();
     rows_data.sort_by_key(|ws| std::cmp::Reverse(ws.updated_at));
 
     let total_matched = rows_data.len();
-    let visible_limit = s.word_state_visible_limit.max(60);
+    let visible_limit = s.wordbook.word_state_visible_limit.max(60);
     let shown_count = total_matched.min(visible_limit);
 
     let list_body = if rows_data.is_empty() {
@@ -229,8 +238,11 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
                 Button::new(format!("加载更多（+60，剩余 {remaining} 词）"))
                     .key("ws-load-more")
                     .on_press(|st: &mut AppState| {
-                        st.word_state_visible_limit =
-                            st.word_state_visible_limit.max(60).saturating_add(60);
+                        st.wordbook.word_state_visible_limit = st
+                            .wordbook
+                            .word_state_visible_limit
+                            .max(60)
+                            .saturating_add(60);
                     })
                     .build(ui),
             );
@@ -240,7 +252,7 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
                         .key("ws-show-all")
                         .text_btn()
                         .on_press(move |st: &mut AppState| {
-                            st.word_state_visible_limit = total_matched;
+                            st.wordbook.word_state_visible_limit = total_matched;
                         })
                         .build(ui),
                 );
@@ -256,17 +268,17 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
             .title(if total_matched > shown_count {
                 format!(
                     "词态追踪（共 {} 词，已显示 {shown_count} / {total_matched}）",
-                    s.word_states.len()
+                    s.word_states().len()
                 )
             } else {
-                format!("词态追踪（共 {} 词）", s.word_states.len())
+                format!("词态追踪（共 {} 词）", s.word_states().len())
             })
             .extra(
-                Input::new("ws-search-input", &s.word_state_search_edit)
+                Input::new("ws-search-input", &s.wordbook.word_state_search_edit)
                     .prefix_icon(&icons::SEARCH)
                     .placeholder("搜索单词...")
                     .width(200.0)
-                    .on_edit(|st: &mut AppState| &mut st.word_state_search_edit)
+                    .on_edit(|st: &mut AppState| &mut st.wordbook.word_state_search_edit)
                     .build(ui),
             )
             .child(col().w_full().gap(14.0).child(chips).child(list_body)),
@@ -285,22 +297,27 @@ fn render_word_states(s: &AppState, ui: &UiCtx) -> El {
 
 fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let insights =
-        compute_mistake_insights_with_boundary(&s.mistakes, now_utc_ms(), s.current_day_boundary());
+    let insights = compute_mistake_insights_with_boundary(
+        &s.mistakes.items,
+        now_utc_ms(),
+        s.current_day_boundary(),
+    );
     let unresolved_count = insights.unresolved_count;
-    let needle = s.mistakes_ui.search_edit.text.trim().to_ascii_lowercase();
+    let needle = s.mistakes.ui.search_edit.text.trim().to_ascii_lowercase();
 
     let visible: Vec<_> = s
         .mistakes
+        .items
         .iter()
-        .filter(|m| s.show_resolved_mistakes || !m.resolved)
+        .filter(|m| s.mistakes.show_resolved || !m.resolved)
         .filter(|m| {
-            s.mistakes_ui
+            s.mistakes
+                .ui
                 .source_filter
                 .is_none_or(|f| m.source == Some(f))
         })
         .filter(|m| {
-            s.mistakes_ui.error_tag_filter.as_deref().is_none_or(|t| {
+            s.mistakes.ui.error_tag_filter.as_deref().is_none_or(|t| {
                 m.error_tag.as_deref() == Some(t)
                     || m.error_type.as_deref() == Some(t)
                     || m.source.map(MistakeSource::as_str) == Some(t)
@@ -318,9 +335,9 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
         .center_y()
         .child(Text::new("显示已解决").secondary().build(ui))
         .child(
-            Switch::new("mistakes-show-resolved", s.show_resolved_mistakes)
+            Switch::new("mistakes-show-resolved", s.mistakes.show_resolved)
                 .on_change(|st: &mut AppState| {
-                    st.show_resolved_mistakes = !st.show_resolved_mistakes;
+                    st.mistakes.show_resolved = !st.mistakes.show_resolved;
                 })
                 .build(ui),
         )
@@ -330,8 +347,8 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
                 .primary()
                 .disabled(unresolved_count == 0)
                 .on_press(|st: &mut AppState| {
-                    let src = st.mistakes_ui.source_filter;
-                    let tag = st.mistakes_ui.error_tag_filter.clone();
+                    let src = st.mistakes.ui.source_filter;
+                    let tag = st.mistakes.ui.error_tag_filter.clone();
                     st.start_offline_mistake_remediation(src, tag);
                 })
                 .build(ui),
@@ -347,7 +364,7 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
     let insights_strip = (!insights.top_weekly_tags.is_empty()).then(|| {
         let mut chips = row().gap(8.0).center_y();
         for item in &insights.top_weekly_tags {
-            let active = s.mistakes_ui.error_tag_filter.as_deref() == Some(item.tag.as_str());
+            let active = s.mistakes.ui.error_tag_filter.as_deref() == Some(item.tag.as_str());
             let tag_key = item.tag.clone();
             chips = chips.child(
                 CheckableTag::new(
@@ -356,10 +373,10 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
                     active,
                 )
                 .on_change(move |st: &mut AppState| {
-                    if st.mistakes_ui.error_tag_filter.as_deref() == Some(tag_key.as_str()) {
-                        st.mistakes_ui.error_tag_filter = None;
+                    if st.mistakes.ui.error_tag_filter.as_deref() == Some(tag_key.as_str()) {
+                        st.mistakes.ui.error_tag_filter = None;
                     } else {
-                        st.mistakes_ui.error_tag_filter = Some(tag_key.clone());
+                        st.mistakes.ui.error_tag_filter = Some(tag_key.clone());
                     }
                 })
                 .build(ui),
@@ -391,7 +408,8 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
         source_opts.push(SelectOption::new(src.as_str(), src.label_zh()));
     }
     let source_val = s
-        .mistakes_ui
+        .mistakes
+        .ui
         .source_filter
         .map(MistakeSource::as_str)
         .unwrap_or("all");
@@ -400,7 +418,7 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
     for (k, lbl) in ALL_ERROR_TAGS {
         tag_opts.push(SelectOption::new(k, lbl));
     }
-    let tag_val = s.mistakes_ui.error_tag_filter.as_deref().unwrap_or("all");
+    let tag_val = s.mistakes.ui.error_tag_filter.as_deref().unwrap_or("all");
 
     let filter_bar = Flex::new()
         .wrap(true)
@@ -411,7 +429,7 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
                 .value(Some(source_val))
                 .width(140.0)
                 .on_choose::<AppState>(|st, v, _| {
-                    st.mistakes_ui.source_filter = if v == "all" {
+                    st.mistakes.ui.source_filter = if v == "all" {
                         None
                     } else {
                         v.parse::<MistakeSource>().ok()
@@ -424,22 +442,22 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
                 .value(Some(tag_val))
                 .width(160.0)
                 .on_choose::<AppState>(|st, v, _| {
-                    st.mistakes_ui.error_tag_filter =
+                    st.mistakes.ui.error_tag_filter =
                         if v == "all" { None } else { Some(v.to_owned()) };
                 })
                 .build(ui),
         )
         .child(
-            Input::new("mistakes-search-input", &s.mistakes_ui.search_edit)
+            Input::new("mistakes-search-input", &s.mistakes.ui.search_edit)
                 .prefix_icon(&icons::SEARCH)
                 .placeholder("搜索原错或正确答案...")
                 .width(220.0)
-                .on_edit(|st: &mut AppState| &mut st.mistakes_ui.search_edit)
+                .on_edit(|st: &mut AppState| &mut st.mistakes.ui.search_edit)
                 .build(ui),
         )
         .children(
-            (s.mistakes_ui.source_filter.is_some()
-                || s.mistakes_ui.error_tag_filter.is_some()
+            (s.mistakes.ui.source_filter.is_some()
+                || s.mistakes.ui.error_tag_filter.is_some()
                 || !needle.is_empty())
             .then(|| {
                 Button::new("清空筛选")
@@ -447,9 +465,9 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
                     .size(ComponentSize::Small)
                     .text_btn()
                     .on_press(|st: &mut AppState| {
-                        st.mistakes_ui.source_filter = None;
-                        st.mistakes_ui.error_tag_filter = None;
-                        st.mistakes_ui.search_edit = rune::TextEdit::default();
+                        st.mistakes.ui.source_filter = None;
+                        st.mistakes.ui.error_tag_filter = None;
+                        st.mistakes.ui.search_edit = rune::TextEdit::default();
                     })
                     .build(ui)
             }),
@@ -457,13 +475,15 @@ fn render_mistakes(s: &AppState, ui: &UiCtx) -> El {
         .build(ui);
 
     let remediation_card = s
-        .mistakes_ui
+        .mistakes
+        .ui
         .remediation
         .as_ref()
         .map(|sess| render_remediation_card(s, sess, ui));
 
     let remediation_active = s
-        .mistakes_ui
+        .mistakes
+        .ui
         .remediation
         .as_ref()
         .is_some_and(|r| !r.is_finished());
@@ -714,7 +734,7 @@ fn render_remediation_card(
     };
 
     let play_target = item.target_text.clone();
-    let feedback = s.mistakes_ui.remediation_last_feedback.as_ref();
+    let feedback = s.mistakes.ui.remediation_last_feedback.as_ref();
 
     let drill_body = match item.drill_kind {
         RemediationDrillKind::MinimalPairLink => {
@@ -741,7 +761,7 @@ fn render_remediation_card(
                 .w_full()
                 .gap(8.0)
                 .children(item.options.iter().enumerate().map(|(oi, opt)| {
-                    let is_picked = s.mistakes_ui.remediation_selected_choice == Some(oi);
+                    let is_picked = s.mistakes.ui.remediation_selected_choice == Some(oi);
                     let is_corr = oi == item.correct_idx;
                     let border = if feedback.is_some() && is_corr {
                         theme.success.base
@@ -771,7 +791,7 @@ fn render_remediation_card(
                 .child(wavy_error_input(
                     ui,
                     "rem-typing-input",
-                    &s.mistakes_ui.remediation_input_edit,
+                    &s.mistakes.ui.remediation_input_edit,
                     if item.drill_kind == RemediationDrillKind::Dictation {
                         "听音后输入完整句子，回车提交..."
                     } else {
@@ -779,7 +799,7 @@ fn render_remediation_card(
                     },
                     ranges,
                     feedback.is_some_and(|fb| fb.passed),
-                    |st: &mut AppState| &mut st.mistakes_ui.remediation_input_edit,
+                    |st: &mut AppState| &mut st.mistakes.ui.remediation_input_edit,
                     |st: &mut AppState, _| st.submit_remediation_typing(),
                 ))
                 .child(
@@ -905,6 +925,7 @@ fn render_remediation_card(
 fn lookup_brief_meaning(s: &AppState, lemma: &str) -> Option<String> {
     let key = lemma.trim().to_ascii_lowercase();
     if let Some(entry) = s
+        .lexicon
         .builtin_lexicon
         .iter()
         .find(|e| e.lemma.eq_ignore_ascii_case(&key))

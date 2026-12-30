@@ -23,7 +23,7 @@ Status: implemented
    - **覆盖范围**：`send_chat_with_retry`（对话/连接测试/查词/角色扮演/微课等所有 `chat_json` 调用，429/5xx 在读响应体后转为带截断脱敏 body 的 `HttpStatus` 并重试）、`synthesize_speech_openai`（TTS 429/5xx/超时/网络重试，401/403/404 不重试）、`transcribe_remote_whisper`（仅在剩余 whisper 预算大于「退避 + 300ms」时重试，绝不在预算耗尽后继续重试；退避睡眠可被取消标志打断）。
    - **`JsonParse` 一次额外重试**：`chat_json` 在 `chat_json_once` 返回 `JsonParse`（含截断/非标准 JSON、空 content、无 choices、`translation` 为空等）时等待一次退避后再整轮尝试一次，仍失败则原样返回不可重试的 `JsonParse`；每次尝试内部的 429/5xx/transport 重试仍生效。HTTP 400/422 的 `response_format` 兼容回退逻辑不变（先带 `json_object`，识别到不支持再去掉重试一次）。
    - 错误脱敏/截断路径不变：`truncate_body` 仍先脱敏再截断，`AiError::Network` 仍用 `without_url()` 去 query；`truncate_body` 改为 `pub(crate)` 供 `download.rs` 复用。
-3. **TTS 冷却只针对不可恢复错误（`state.rs` + `state_v2.rs`）**：
+3. **TTS 冷却只针对不可恢复错误（`settings/mod.rs` + `settings/tts.rs`）**：
    - `friendly_tts_fallback_reason` 返回的冷却改为：404 / 401 / 403 → `10 * 60 * 1000` ms；429、超时、5xx、网络等瞬时失败 → `0`；原因文案与「不含原始 JSON `{`」保证不变。
    - `AppEvent::TtsFallbackLocal` 处理器：仅当 `reason` 含 `（404）` 或 `鉴权失败` 时设 `openai_tts_cooldown_until_ms = now + 10min`，其余（含 `缓存写入失败` 与所有瞬时原因）一律清为 `0`，下一次点击立即重新尝试在线 TTS。`AiConfigSaved` 清冷却逻辑保留。
 4. **下载改「停滞超时 + Range 续传 + 自动重试」（`crates/ai/src/download.rs`）**：

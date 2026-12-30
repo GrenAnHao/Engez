@@ -20,7 +20,7 @@ impl AppState {
             self.toggle_quick_dict(tx);
             return true;
         }
-        if self.quick_dict.open {
+        if self.lexicon.quick_dict.open {
             if ev.key == Key::Escape
                 && !ev.mods.ctrl
                 && !ev.mods.cmd
@@ -41,10 +41,10 @@ impl AppState {
                 self.handle_recall_shortcut(RecallHost::StandaloneReview, &ev.key)
             }
             NavRoute::GuidedSession => {
-                let on_warmup = self
-                    .guided
-                    .as_ref()
-                    .is_some_and(|g| g.session.current_step() == Some(&GuidedStep::WarmupReview));
+                let on_warmup =
+                    self.curriculum.guided.as_ref().is_some_and(|g| {
+                        g.session.current_step() == Some(&GuidedStep::WarmupReview)
+                    });
                 if on_warmup {
                     self.handle_recall_shortcut(RecallHost::GuidedWarmup, &ev.key)
                 } else {
@@ -56,7 +56,7 @@ impl AppState {
             NavRoute::Practice(PracticeTab::Phonetics) => self.handle_phonetics_shortcut(&ev.key),
             NavRoute::Library
                 if self.library_tab == LibraryTab::Mistakes
-                    && self.mistakes_ui.remediation.is_some() =>
+                    && self.mistakes.ui.remediation.is_some() =>
             {
                 self.handle_mistake_remediation_shortcut(&ev.key)
             }
@@ -66,7 +66,7 @@ impl AppState {
 
     fn handle_recall_shortcut(&mut self, host: RecallHost, key: &Key) -> bool {
         let session = match host {
-            RecallHost::GuidedWarmup => match self.guided.as_ref() {
+            RecallHost::GuidedWarmup => match self.curriculum.guided.as_ref() {
                 Some(gs) => &gs.recall,
                 None => return false,
             },
@@ -160,7 +160,7 @@ impl AppState {
     }
 
     fn handle_wordbook_shortcut(&mut self, key: &Key) -> bool {
-        let Some(word) = self.active_wordbook_batch.first().cloned() else {
+        let Some(word) = self.wordbook.active_wordbook_batch.first().cloned() else {
             return false;
         };
         match key {
@@ -231,17 +231,18 @@ impl AppState {
 
     fn handle_listening_shortcut(&mut self, key: &Key) -> bool {
         let Some(unit) = self
+            .practice
             .graded_listening
             .unit_id
             .as_deref()
-            .and_then(|id| self.curriculum_units.iter().find(|u| u.id == id))
+            .and_then(|id| self.curriculum.curriculum_units.iter().find(|u| u.id == id))
             .or_else(|| self.recommended_unit())
-            .or_else(|| self.curriculum_units.first())
+            .or_else(|| self.curriculum.curriculum_units.first())
             .cloned()
         else {
             return false;
         };
-        let active_idx = self.graded_listening.active_line_idx.unwrap_or(0);
+        let active_idx = self.practice.graded_listening.active_line_idx.unwrap_or(0);
         let Some(line) = unit.payload.lines.get(active_idx) else {
             return false;
         };
@@ -252,19 +253,25 @@ impl AppState {
                 self.speak_english_line(&txt, active_idx);
                 true
             }
-            Key::Text(t) if self.graded_listening.drill_mode == ListeningDrillKind::Choice => {
+            Key::Text(t)
+                if self.practice.graded_listening.drill_mode == ListeningDrillKind::Choice =>
+            {
                 let Some(idx) = parse_choice_key(t) else {
                     return false;
                 };
-                let opts =
-                    graded_listening_choice_options(&unit, active_idx, &self.curriculum_units);
+                let opts = graded_listening_choice_options(
+                    &unit,
+                    active_idx,
+                    &self.curriculum.curriculum_units,
+                );
                 let Some(picked) = opts.get(idx).cloned() else {
                     return false;
                 };
                 let is_right = picked == line.translation;
-                self.graded_listening.choice_selected = Some(picked);
+                self.practice.graded_listening.choice_selected = Some(picked);
                 if is_right {
-                    self.graded_listening
+                    self.practice
+                        .graded_listening
                         .line_status
                         .insert(active_idx, SegmentPracticeStatus::Passed);
                     self.messages.success("选对了！");
@@ -279,9 +286,9 @@ impl AppState {
 
     fn handle_phonetics_shortcut(&mut self, key: &Key) -> bool {
         use crate::state_phonetics::PhoneticsSubTab;
-        match self.phonetics.sub_tab {
+        match self.practice.phonetics.sub_tab {
             PhoneticsSubTab::MinimalPairs => {
-                let Some(sess) = self.phonetics.session.as_ref() else {
+                let Some(sess) = self.practice.phonetics.session.as_ref() else {
                     return false;
                 };
                 if sess.is_finished() {
@@ -313,7 +320,7 @@ impl AppState {
                 }
             }
             PhoneticsSubTab::Diagnostic => {
-                let Some(engine) = self.phonetics.diagnostic_engine.as_ref() else {
+                let Some(engine) = self.practice.phonetics.diagnostic_engine.as_ref() else {
                     return false;
                 };
                 if engine.is_finished() {
@@ -341,7 +348,9 @@ impl AppState {
                     true
                 }
                 Key::Text(t) if t.eq_ignore_ascii_case("r") => {
-                    if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
+                    if self.practice.shadowing.phase
+                        == crate::state_shadowing::ShadowingPhase::Recording
+                    {
                         if let Err(e) = self.shadowing_stop_recording() {
                             self.messages.warning(e);
                         }
@@ -362,7 +371,8 @@ impl AppState {
 
     fn handle_mistake_remediation_shortcut(&mut self, key: &Key) -> bool {
         let Some(current) = self
-            .mistakes_ui
+            .mistakes
+            .ui
             .remediation
             .as_ref()
             .and_then(|s| s.current())
@@ -370,7 +380,7 @@ impl AppState {
         else {
             return false;
         };
-        let has_feedback = self.mistakes_ui.remediation_last_feedback.is_some();
+        let has_feedback = self.mistakes.ui.remediation_last_feedback.is_some();
         match key {
             Key::Text(t) if !has_feedback && current.drill_kind == RemediationDrillKind::Choice => {
                 let Some(idx) = parse_choice_key(t) else {

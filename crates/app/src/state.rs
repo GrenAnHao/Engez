@@ -8,36 +8,30 @@ use std::time::Duration;
 use antd_rune::desktop::DesktopLocale;
 use antd_rune::prelude::*;
 use chrono::Utc;
-use english_ai::{
-    AiClient, AiConfig, AiConfigSources, SentenceAnalysis, SpeakingFeedback, WordExplanation,
-};
-use english_audio::{
-    HybridAudioPlayer, LocalTtsService, LocalTtsServiceConfig, SpeakOrigin, TtsEngine,
-};
+use english_ai::{AiClient, AiConfig, AiConfigSources};
+use english_audio::{HybridAudioPlayer, LocalTtsService, LocalTtsServiceConfig, TtsEngine};
 use english_core::{
-    Card, CardType, CefrLevel, CurriculumUnit, DailyPlan, DailyPlanInput, DictationDiff,
-    ExamWordbookScopes, Item, ItemKind, LearnerProfile, LexiconEntry, ListeningCardFront, Material,
-    MaterialSourceType, Mistake, MistakeSource, PlacementQuestion, Review, Segment,
-    SpeakingSession, StudyStats, UnitProgress, UserWordState, WordFamiliarity, Wordbook,
-    build_daily_plan, compare_dictation, compute_study_stats_with_boundary,
-    exam_wordbook_scopes_from_raw_strings, infer_card_type, parse_subtitles,
+    CardType, DailyPlan, DailyPlanInput, DictationDiff, Item, ItemKind, LearnerProfile,
+    ListeningCardFront, Review, Segment, StageProfile, StudyStats, UnitProgress, UserWordState,
+    WordFamiliarity, build_daily_plan, compare_dictation, compute_study_stats_with_boundary,
+    estimate_vocab_from_counts, exam_wordbook_scopes_from_raw_strings,
 };
-use english_storage::{Storage, WordbookProgress, seeds};
-use rune::{FakeMicrophone, TextEdit, Tx, Waker};
+use english_storage::{Storage, seeds};
+use rune::{Tx, Waker};
 use uuid::Uuid;
 
-use crate::backup::{BackupDomainState, BackupEvent};
-use crate::events::{AppEvent, AppSnapshot, AsyncStatus, ErrorScope, RecoveredStartup};
+use crate::backup::BackupDomainState;
+use crate::curriculum::{CurriculumDomainState, OnboardingState};
+use crate::events::{AppEvent, AppSnapshot, CardsAndStatsSnapshot, ErrorScope, RecoveredStartup};
+pub use crate::lexicon::{AiExplainResult, LexiconDomainState, LexiconEvent, PendingAiRetry};
+use crate::mistakes::MistakesDomainState;
 use crate::paths::{AppPaths, wav_duration_ms};
+pub use crate::practice::PendingSpeakingRetry;
+use crate::practice::PracticeDomainState;
 use crate::review::ReviewDomainState;
-use crate::roleplay::{RoleplayEvent, RoleplayState};
-use crate::state_mistakes::MistakesUiState;
-use crate::state_phonetics::PhoneticsState;
-use crate::state_shadowing::ShadowingState;
-use crate::state_v2::{
-    GradedListeningState, GuidedSessionState, OnboardingState, SettingsDraft, TtsRuntimeState,
-    WordLookupState,
-};
+use crate::roleplay::RoleplayState;
+use crate::settings::{SettingsDomainState, SettingsDraft, SettingsEvent};
+use crate::wordbook::WordbookDomainState;
 use crate::wordbook_study::WordbookStudyState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,39 +134,11 @@ impl NavRoute {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum AiExplainResult {
-    Word {
-        word: String,
-        context: String,
-        data: WordExplanation,
-    },
-    Sentence {
-        sentence: String,
-        data: SentenceAnalysis,
-    },
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SegmentPracticeStatus {
     Unpracticed,
     Passed,
     Failed(DictationDiff),
-}
-
-#[derive(Debug, Clone)]
-pub struct PendingAiRetry {
-    pub is_word: bool,
-    pub text: String,
-    pub context: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct PendingSpeakingRetry {
-    pub item_id: Option<Uuid>,
-    pub target_text: String,
-    pub audio_path: PathBuf,
-    pub existing_transcript: Option<String>,
 }
 
 /// Per-flow transcription slot combining monotonic request sequence and shared cancel flag.
@@ -205,32 +171,30 @@ impl TranscribeSlot {
     }
 }
 
-/// Tracks in-flight online TTS synthesis requests keyed by target cache path, storing the latest
-/// `(line_idx, play_gen)` requested while synthesis is running.
-pub(crate) type TtsInflightMap = HashMap<PathBuf, (Option<usize>, u64)>;
-
-/// Context of the currently playing cached neural TTS clip so asynchronous `PlayerState::Failed`
-/// errors can immediately self-heal (delete the corrupt cache file and fall back to local TTS).
-#[derive(Debug, Clone)]
-pub(crate) struct ActiveTtsPlayback {
-    pub cache_path: PathBuf,
-    pub text: String,
-    pub line_idx: Option<usize>,
-    pub rate: f64,
-}
-
 pub struct AppState {
-    // Core §8 fields (audio upgraded to HybridAudioPlayer for v2 offline+cached TTS)
+    // Core infrastructure & shared services
     pub storage: Arc<Mutex<Storage>>,
     pub logger: crate::logging::AppLogger,
     pub ai: Arc<AiClient>,
     pub hybrid_audio: Arc<Mutex<HybridAudioPlayer>>,
-    pub local_tts: LocalTtsService,
-    pub(crate) local_tts_intent_seq: u64,
-    pub(crate) local_tts_last_applied_seq: u64,
-    pub(crate) local_tts_notice_watermark_seq: u64,
-    pub plan: DailyPlan,
+
+    // 9 Domain sub-states (sole owners of their domain fields & invariants)
     pub review: ReviewDomainState,
+    pub curriculum: CurriculumDomainState,
+    pub mistakes: MistakesDomainState,
+    pub wordbook: WordbookDomainState,
+    pub lexicon: LexiconDomainState,
+    pub roleplay: RoleplayState,
+    pub practice: PracticeDomainState,
+    pub backup: BackupDomainState,
+    pub settings: SettingsDomainState,
+
+    // Cross-domain dashboard/schedule aggregates & study-time runtime
+    pub plan: DailyPlan,
+    pub reviews: Vec<Review>,
+    pub stats: StudyStats,
+    pub wordbook_study: WordbookStudyState,
+    pub active_study: crate::state_study_time::ActiveStudyRuntime,
 
     // Async / host / UI infrastructure
     pub runtime: Arc<tokio::runtime::Runtime>,
@@ -246,20 +210,11 @@ pub struct AppState {
     pub notifications: NotificationState,
     pub seeded_once: Arc<AtomicBool>,
 
-    // AI config & sources (never stored in SQLite)
-    pub ai_config: AiConfig,
-    pub ai_config_sources: AiConfigSources,
-
     // Navigation & shell state
     pub route: NavRoute,
     pub library_tab: LibraryTab,
     pub growth_tab: GrowthTab,
     pub my_materials_tab: MyMaterialsTab,
-    pub ai_draft_open: bool,
-    pub reader_import_open: bool,
-    pub listening_import_open: bool,
-    pub speaking_source_open: bool,
-    pub speaking_seed_attempted: bool,
     pub last_error: Option<(ErrorScope, String, bool)>,
     pub loading_hint: Option<String>,
     // Startup initialization failure guard (BUG-7): when `Some`, the shell stays on the
@@ -270,7 +225,7 @@ pub struct AppState {
     startup_init_seq: u64,
     runtime_ready: bool,
 
-    // v2 profile & onboarding
+    // Profile, onboarding & three-channel snapshot watermarks
     pub profile: LearnerProfile,
     pub onboarding_completed: bool,
     pub v1_upgrade_banner: bool,
@@ -281,178 +236,15 @@ pub struct AppState {
     next_cards_refresh_id: u64,
     last_applied_cards_refresh_id: u64,
     next_mistakes_refresh_id: u64,
-    last_applied_mistakes_refresh_id: u64,
+    pub(crate) last_applied_mistakes_refresh_id: u64,
     pub profile_updated_seq_ms: i64,
     pub onboarding: OnboardingState,
 
-    // v2 bundled read-only seeds & cached snapshots
-    pub placement_bank: Vec<PlacementQuestion>,
-    pub builtin_lexicon: Vec<LexiconEntry>,
-    pub wordbooks: Vec<Wordbook>,
-    pub exam_wordbook_scopes: ExamWordbookScopes,
-    pub(crate) applied_exam_wordbook_scopes: ExamWordbookScopes,
-    pub wordbook_scope_applying: bool,
-    pub(crate) wordbook_scope_latest_seq: u64,
-    pub(crate) wordbook_scope_applied_seq: u64,
-    pub(crate) wordbook_scope_latest_seq_by_slug: Arc<Mutex<HashMap<String, u64>>>,
-    pub(crate) wordbook_scope_worker_tx:
-        Option<tokio::sync::mpsc::UnboundedSender<crate::state_wordbook::ExamWordbookScopeTask>>,
-    pub active_wordbook_progress: Option<WordbookProgress>,
-    pub active_wordbook_batch: Vec<LexiconEntry>,
-    pub curriculum_units: Vec<CurriculumUnit>,
-    pub unit_progress: HashMap<String, UnitProgress>,
-    pub word_states: HashMap<String, UserWordState>,
-    pub resolved_lemmas: HashMap<String, String>,
-    pub ecdict_attached: bool,
-    pub ecdict_entry_count: Option<usize>,
-    pub ecdict_cancel_flag: Option<Arc<AtomicBool>>,
-    pub asr_installing: bool,
-    pub asr_install_pct: f32,
-    pub asr_install_stage: Option<String>,
-    pub asr_install_notice: Option<(bool, String)>,
-    pub asr_cancel_flag: Option<Arc<AtomicBool>>,
-    pub selected_whisper_model_tier: english_storage::WhisperModelTier,
-    pub homebrew_whisper_detecting: bool,
-    pub homebrew_whisper_notice: Option<(bool, String)>,
-    pub homebrew_whisper_cancel_flag: Option<Arc<AtomicBool>>,
-    pub lexicon_count: usize,
-    pub asr_speaking: TranscribeSlot,
-    pub asr_guided: TranscribeSlot,
-    pub asr_shadowing: TranscribeSlot,
-    pub tts_cache_clearing: bool,
-
-    // v2 Learn roadmap & AI custom lesson generator
-    pub roadmap_cefr_filter: Option<CefrLevel>,
-    pub custom_unit_prompt_edit: TextEdit,
-    pub custom_unit_status: AsyncStatus<CurriculumUnit>,
-
-    // v2 Guided 15-min session
-    pub guided: Option<GuidedSessionState>,
-
-    // v2 Graded Reader (LingQ clickable tokens)
-    pub graded_reader_unit_id: Option<String>,
-    pub graded_reader_show_translation: bool,
-    pub reader_lookup_popover: Option<WordLookupState>,
-    pub lookup_return_to: Option<(String, String)>,
-    pub openai_tts_cooldown_until_ms: i64,
-
-    // v2 Graded Listening & Roleplay
-    pub graded_listening: GradedListeningState,
-    pub roleplay: RoleplayState,
-
-    // v2 Library & Mistakes filters
-    pub word_state_filter: Option<WordFamiliarity>,
-    pub word_state_search_edit: TextEdit,
-    pub word_state_visible_limit: usize,
-    pub show_resolved_mistakes: bool,
-
-    // v2 Settings draft & TTS runtime
-    pub settings_draft: SettingsDraft,
-    pub tts_state: TtsRuntimeState,
-
-    // v3 Phonetics & minimal pairs
-    pub phonetics: PhoneticsState,
-
-    // v4 Mistakes UI & shadowing workbench
-    pub mistakes_ui: MistakesUiState,
-    pub shadowing: ShadowingState,
-    pub shadowing_attempts: Vec<english_core::ShadowingAttempt>,
-    pub quick_dict: crate::state_quick_dict::QuickDictState,
-
-    // Cached v1 snapshots (populated asynchronously via spawn_blocking)
-    pub materials: Vec<Material>,
-    pub items: Vec<Item>,
-    pub cards: Vec<Card>,
-    pub card_counts_by_item: HashMap<Uuid, usize>,
-    pub reviews: Vec<Review>,
-    pub mistakes: Vec<Mistake>,
-    pub speaking_sessions: Vec<SpeakingSession>,
-    pub segments_by_material: HashMap<Uuid, Vec<Segment>>,
-    pub(crate) ordered_segments_cache: Arc<[(Uuid, Vec<Segment>)]>,
-    pub stats: StudyStats,
-
-    // Reader / Materials state
-    pub material_title_edit: TextEdit,
-    pub material_paste_edit: TextEdit,
-    pub active_material_id: Option<Uuid>,
-    pub selected_text: String,
-    pub selected_context: String,
-    pub selection_popover_open: bool,
-
-    // AI explanation & editable card draft (edit-before-save; never auto-writes)
-    pub ai_status: AsyncStatus<AiExplainResult>,
-    pub pending_ai_retry: Option<PendingAiRetry>,
-    pub draft_front_edit: TextEdit,
-    pub draft_back_edit: TextEdit,
-    pub draft_translation_edit: TextEdit,
-    pub draft_note_edit: TextEdit,
-    pub draft_card_type: CardType,
-    pub draft_source_material_id: Option<Uuid>,
-
-    // Shared recall/request guards & device state
+    // Shared recall epoch & cross-domain recording coordination
     pub(crate) next_recall_session_epoch: u64,
-    pub lexicon_lookup_guard: crate::LatestRequestGuard,
-    pub tts_play_guard: crate::LatestRequestGuard,
-    pub tts_fallback_allowed: bool,
-    pub(crate) tts_inflight: Arc<Mutex<TtsInflightMap>>,
-    pub(crate) active_tts_playback: Option<ActiveTtsPlayback>,
-    pub(crate) tts_bad_cache_pending_delete: HashSet<PathBuf>,
-    pub ai_draft_guard: crate::LatestRequestGuard,
-    pub wordbook_batch_guard: crate::LatestRequestGuard,
-    pub wordbook_latest_req_id: Option<String>,
-    pub wordbook_apply_watermark: u64,
-    pub wordbook_pending_known: HashSet<String>,
-    pub wordbook_study: WordbookStudyState,
     pub recording_level: f32,
     pub recorder_starting: bool,
-    pub audio_input_devices: Vec<english_audio::AudioInputDevice>,
-    pub selected_input_device_id: Option<String>,
-
-    // Vocabulary Library state
-    pub vocab_kind_filter: Option<ItemKind>,
-    pub vocab_tag_edit: TextEdit,
-    pub selected_vocab_item_id: Option<Uuid>,
-    pub vocab_translation_edit: TextEdit,
-    pub vocab_note_edit: TextEdit,
-    pub vocab_manual_card_type: CardType,
-
-    // Listening state
-    pub listening_material_id: Option<Uuid>,
-    pub listening_segments: Vec<Segment>,
-    pub listening_active_segment_id: Option<Uuid>,
-    pub listening_dictating_segment_id: Option<Uuid>,
-    pub listening_dictation_edit: TextEdit,
-    pub listening_dictation_last_attempt: HashMap<Uuid, String>,
-    pub listening_segment_status: HashMap<Uuid, SegmentPracticeStatus>,
-    pub listening_loop: bool,
-    pub listening_material_rate: f32,
-    pub listening_position_ms: u64,
-    pub listening_duration_ms: u64,
-    pub listening_is_playing: bool,
-    pub listening_import_title_edit: TextEdit,
-    pub listening_import_audio_path: Option<PathBuf>,
-    pub listening_import_sub_path: Option<PathBuf>,
-
-    // Speaking shadowing & mistake feedback state
-    pub speaking_selected_item_id: Option<Uuid>,
-    pub speaking_selected_segment_id: Option<Uuid>,
-    pub speaking_target_text: String,
-    pub speaking_custom_prompt_edit: TextEdit,
-    pub speaking_is_recording: bool,
-    pub speaking_recording_elapsed_ms: u64,
-    pub speaking_last_audio_path: Option<PathBuf>,
-    pub speaking_transcript: Option<String>,
-    pub speaking_status: AsyncStatus<SpeakingFeedback>,
-    pub speaking_create_card_with_mistakes: bool,
-    pub pending_speaking_retry: Option<PendingSpeakingRetry>,
-
     pub recording_owner: Option<RecordingOwner>,
-
-    // Domain-owned JSON/ZIP backup, restore confirmation & deletion state
-    pub backup: BackupDomainState,
-
-    // Foreground active study time runtime
-    pub active_study: crate::state_study_time::ActiveStudyRuntime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,17 +292,18 @@ impl AppState {
     }
 
     pub fn set_tts_engine(&mut self, tts: TtsEngine) {
-        self.tts_state.local_tts_available = None;
-        self.tts_state.local_tts_voices.clear();
-        self.tts_state.local_tts_voices_ready = false;
-        self.tts_state.local_tts_is_active = false;
-        self.tts_state.active_line_idx = None;
-        self.tts_state.active_word = None;
-        self.tts_state.active_sentence = None;
-        let client = self.local_tts.client();
+        self.settings.tts_state.local_tts_available = None;
+        self.settings.tts_state.local_tts_voices.clear();
+        self.settings.tts_state.local_tts_voices_ready = false;
+        self.settings.tts_state.local_tts_is_active = false;
+        self.settings.tts_state.active_line_idx = None;
+        self.settings.tts_state.active_word = None;
+        self.settings.tts_state.active_sentence = None;
+        let client = self.settings.local_tts.client();
         let seq = client.replace_engine(tts);
-        self.local_tts_intent_seq = self.local_tts_intent_seq.max(seq);
-        self.local_tts_notice_watermark_seq = self.local_tts_notice_watermark_seq.max(seq);
+        self.settings.local_tts_intent_seq = self.settings.local_tts_intent_seq.max(seq);
+        self.settings.local_tts_notice_watermark_seq =
+            self.settings.local_tts_notice_watermark_seq.max(seq);
         client.refresh_voices(true);
     }
 
@@ -609,7 +402,7 @@ impl AppState {
             LocalTtsServiceConfig::default(),
             Box::new(TtsEngine::new),
             Arc::new(move |ev| {
-                let _ = tx_for_tts.send(AppEvent::LocalTts(ev));
+                let _ = tx_for_tts.send(AppEvent::Settings(SettingsEvent::LocalTts(ev)));
             }),
         );
         if fatal_startup_error.is_none() {
@@ -619,15 +412,20 @@ impl AppState {
         let initial_whisper_tier = english_storage::WhisperModelTier::infer_from_model_path(
             ai_config.whisper_cpp_model.as_deref(),
         );
+        let wordbook = WordbookDomainState::new(initial_exam_scopes);
+        let settings = SettingsDomainState::new(
+            ai_config,
+            ai_config_sources,
+            settings_draft,
+            initial_whisper_tier,
+            selected_input_device_id,
+            local_tts,
+        );
         Self {
             storage: Arc::new(Mutex::new(storage)),
             logger: logger_handle,
             ai: Arc::new(ai),
             hybrid_audio: Arc::new(Mutex::new(hybrid_audio)),
-            local_tts,
-            local_tts_intent_seq: 0,
-            local_tts_last_applied_seq: 0,
-            local_tts_notice_watermark_seq: 0,
             plan: DailyPlan {
                 due_cards: Vec::new(),
                 new_cards: Vec::new(),
@@ -635,6 +433,10 @@ impl AppState {
                 speaking_prompts: Vec::new(),
             },
             review: ReviewDomainState::default(),
+            wordbook,
+            settings,
+            curriculum: CurriculumDomainState::default(),
+            lexicon: LexiconDomainState::new(builtin_lexicon, placement_bank),
             runtime: Arc::new(runtime),
             paths,
             event_tx,
@@ -652,17 +454,10 @@ impl AppState {
             messages: MessageState::default().with_max_count(3),
             notifications: NotificationState::default(),
             seeded_once: Arc::new(AtomicBool::new(false)),
-            ai_config,
-            ai_config_sources,
             route: NavRoute::Learn,
             library_tab: LibraryTab::WordStates,
             growth_tab: GrowthTab::Overview,
             my_materials_tab: MyMaterialsTab::Reader,
-            ai_draft_open: false,
-            reader_import_open: false,
-            listening_import_open: false,
-            speaking_source_open: false,
-            speaking_seed_attempted: false,
             last_error: None,
             loading_hint: None,
             fatal_startup_error,
@@ -683,70 +478,10 @@ impl AppState {
             last_applied_mistakes_refresh_id: 0,
             profile_updated_seq_ms: 0,
             onboarding: OnboardingState::default(),
-            placement_bank,
-            builtin_lexicon,
-            wordbooks: Vec::new(),
-            exam_wordbook_scopes: initial_exam_scopes.clone(),
-            applied_exam_wordbook_scopes: initial_exam_scopes,
-            wordbook_scope_applying: false,
-            wordbook_scope_latest_seq: 0,
-            wordbook_scope_applied_seq: 0,
-            wordbook_scope_latest_seq_by_slug: Arc::new(Mutex::new(HashMap::new())),
-            wordbook_scope_worker_tx: None,
-            active_wordbook_progress: None,
-            active_wordbook_batch: Vec::new(),
-            curriculum_units: Vec::new(),
-            unit_progress: HashMap::new(),
-            word_states: HashMap::new(),
-            resolved_lemmas: HashMap::new(),
-            ecdict_attached: false,
-            ecdict_entry_count: None,
-            ecdict_cancel_flag: None,
-            asr_installing: false,
-            asr_install_pct: 0.0,
-            asr_install_stage: None,
-            asr_install_notice: None,
-            asr_cancel_flag: None,
-            selected_whisper_model_tier: initial_whisper_tier,
-            homebrew_whisper_detecting: false,
-            homebrew_whisper_notice: None,
-            homebrew_whisper_cancel_flag: None,
-            lexicon_count: 0,
-            asr_speaking: TranscribeSlot::default(),
-            asr_guided: TranscribeSlot::default(),
-            asr_shadowing: TranscribeSlot::default(),
-            tts_cache_clearing: false,
-            roadmap_cefr_filter: None,
-            custom_unit_prompt_edit: TextEdit::default(),
-            custom_unit_status: AsyncStatus::Idle,
-            guided: None,
-            graded_reader_unit_id: None,
-            graded_reader_show_translation: true,
-            reader_lookup_popover: None,
-            lookup_return_to: None,
-            openai_tts_cooldown_until_ms: 0,
-            graded_listening: GradedListeningState::default(),
             roleplay: RoleplayState::with_scenarios(roleplay_scenarios),
-            word_state_filter: None,
-            word_state_search_edit: TextEdit::default(),
-            word_state_visible_limit: 60,
-            show_resolved_mistakes: false,
-            settings_draft,
-            tts_state: TtsRuntimeState::default(),
-            phonetics: PhoneticsState::default(),
-            mistakes_ui: MistakesUiState::default(),
-            shadowing: ShadowingState::default(),
-            shadowing_attempts: Vec::new(),
-            quick_dict: crate::state_quick_dict::QuickDictState::default(),
-            materials: Vec::new(),
-            items: Vec::new(),
-            cards: Vec::new(),
-            card_counts_by_item: HashMap::new(),
+            mistakes: MistakesDomainState::default(),
+            practice: PracticeDomainState::default(),
             reviews: Vec::new(),
-            mistakes: Vec::new(),
-            speaking_sessions: Vec::new(),
-            segments_by_material: HashMap::new(),
-            ordered_segments_cache: Arc::from([]),
             stats: compute_study_stats_with_boundary(
                 now_ms,
                 &[],
@@ -756,70 +491,11 @@ impl AppState {
                 &HashMap::new(),
                 english_core::DayBoundary::UTC,
             ),
-            material_title_edit: TextEdit::default(),
-            material_paste_edit: TextEdit::default(),
-            active_material_id: None,
-            selected_text: String::new(),
-            selected_context: String::new(),
-            selection_popover_open: false,
-            ai_status: AsyncStatus::Idle,
-            pending_ai_retry: None,
-            draft_front_edit: TextEdit::default(),
-            draft_back_edit: TextEdit::default(),
-            draft_translation_edit: TextEdit::default(),
-            draft_note_edit: TextEdit::default(),
-            draft_card_type: CardType::Word,
-            draft_source_material_id: None,
             next_recall_session_epoch: 0,
-            lexicon_lookup_guard: crate::LatestRequestGuard::new(),
-            tts_play_guard: crate::LatestRequestGuard::new(),
-            tts_fallback_allowed: true,
-            tts_inflight: Arc::new(Mutex::new(HashMap::new())),
-            active_tts_playback: None,
-            tts_bad_cache_pending_delete: HashSet::new(),
-            ai_draft_guard: crate::LatestRequestGuard::new(),
-            wordbook_batch_guard: crate::LatestRequestGuard::new(),
-            wordbook_latest_req_id: None,
-            wordbook_apply_watermark: 0,
-            wordbook_pending_known: HashSet::new(),
-            vocab_kind_filter: None,
-            vocab_tag_edit: TextEdit::default(),
-            selected_vocab_item_id: None,
-            vocab_translation_edit: TextEdit::default(),
-            vocab_note_edit: TextEdit::default(),
-            vocab_manual_card_type: CardType::Word,
-            listening_material_id: None,
-            listening_segments: Vec::new(),
-            listening_active_segment_id: None,
-            listening_dictating_segment_id: None,
-            listening_dictation_edit: TextEdit::default(),
-            listening_dictation_last_attempt: HashMap::new(),
-            listening_segment_status: HashMap::new(),
-            listening_loop: false,
-            listening_material_rate: 1.0,
-            listening_position_ms: 0,
-            listening_duration_ms: 0,
-            listening_is_playing: false,
-            listening_import_title_edit: TextEdit::default(),
-            listening_import_audio_path: None,
-            listening_import_sub_path: None,
-            speaking_selected_item_id: None,
-            speaking_selected_segment_id: None,
-            speaking_target_text: String::new(),
-            speaking_custom_prompt_edit: TextEdit::default(),
-            speaking_is_recording: false,
-            speaking_recording_elapsed_ms: 0,
-            speaking_last_audio_path: None,
-            speaking_transcript: None,
-            speaking_status: AsyncStatus::Idle,
-            speaking_create_card_with_mistakes: false,
-            pending_speaking_retry: None,
             recording_owner: None,
             wordbook_study: WordbookStudyState::default(),
             recording_level: 0.0,
             recorder_starting: false,
-            audio_input_devices: Vec::new(),
-            selected_input_device_id,
             backup: BackupDomainState::default(),
             active_study,
         }
@@ -846,7 +522,7 @@ impl AppState {
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             hybrid.audio_mut().set_waker(waker.clone());
         }
-        self.local_tts.set_waker(waker);
+        self.settings.local_tts.set_waker(waker);
         if self.fatal_startup_error.is_some() {
             return;
         }
@@ -854,8 +530,8 @@ impl AppState {
     }
 
     fn start_normal_background_tasks(&mut self) {
-        if !self.tts_state.local_tts_voices_ready {
-            self.local_tts.client().refresh_voices(false);
+        if !self.settings.tts_state.local_tts_voices_ready {
+            self.settings.local_tts.client().refresh_voices(false);
         }
         self.refresh_all();
         self.refresh_audio_input_devices();
@@ -907,8 +583,8 @@ impl AppState {
         self.startup_init_seq = self.startup_init_seq.saturating_add(1);
         let seq = self.startup_init_seq;
         let need_runtime = !self.runtime_ready;
-        let fallback_ai_config = self.ai_config.clone();
-        let fallback_ai_sources = self.ai_config_sources.clone();
+        let fallback_ai_config = self.settings.ai_config.clone();
+        let fallback_ai_sources = self.settings.ai_config_sources.clone();
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
 
@@ -1048,7 +724,9 @@ impl AppState {
             if let Ok(devices) =
                 tokio::task::spawn_blocking(english_audio::list_input_devices).await
             {
-                let _ = tx.send(AppEvent::AudioInputDevicesLoaded(devices));
+                let _ = tx.send(AppEvent::Settings(SettingsEvent::AudioInputDevicesLoaded(
+                    devices,
+                )));
                 if let Some(w) = waker {
                     w();
                 }
@@ -1060,12 +738,13 @@ impl AppState {
         let normalized = device_id
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        self.selected_input_device_id = normalized.clone();
+        self.settings.selected_input_device_id = normalized.clone();
         if let Ok(mut hybrid) = self.hybrid_audio.lock() {
             hybrid.audio_mut().set_input_device(normalized.clone());
         }
         let label = match normalized.as_deref() {
             Some(id) => self
+                .settings
                 .audio_input_devices
                 .iter()
                 .find(|d| d.id() == id)
@@ -1088,7 +767,9 @@ impl AppState {
                 Ok(result) => result,
                 Err(e) => Err(e.to_string()),
             };
-            let _ = tx.send(AppEvent::AudioInputDeviceSaveResult(payload));
+            let _ = tx.send(AppEvent::Settings(
+                SettingsEvent::AudioInputDeviceSaveResult(payload),
+            ));
             if let Some(w) = waker {
                 w();
             }
@@ -1096,15 +777,20 @@ impl AppState {
     }
 
     pub fn effective_input_device(&self) -> Option<&english_audio::AudioInputDevice> {
-        if let Some(sel) = self.selected_input_device_id.as_deref()
-            && let Some(found) = self.audio_input_devices.iter().find(|d| d.id() == sel)
+        if let Some(sel) = self.settings.selected_input_device_id.as_deref()
+            && let Some(found) = self
+                .settings
+                .audio_input_devices
+                .iter()
+                .find(|d| d.id() == sel)
         {
             return Some(found);
         }
-        self.audio_input_devices
+        self.settings
+            .audio_input_devices
             .iter()
             .find(|d| d.is_default())
-            .or_else(|| self.audio_input_devices.first())
+            .or_else(|| self.settings.audio_input_devices.first())
     }
 
     pub fn suggested_physical_input_device(&self) -> Option<&english_audio::AudioInputDevice> {
@@ -1112,7 +798,8 @@ impl AppState {
         if !english_audio::is_likely_virtual_microphone(eff.name()) {
             return None;
         }
-        self.audio_input_devices
+        self.settings
+            .audio_input_devices
             .iter()
             .find(|d| !english_audio::is_likely_virtual_microphone(d.name()))
     }
@@ -1145,7 +832,7 @@ impl AppState {
             recorder_interrupted = hybrid.audio_mut().take_recorder_interrupted();
             recorder_auto_stopped = hybrid.audio_mut().take_recorder_auto_stopped();
             max_recording_duration = hybrid.audio().max_recording_duration();
-            let tts_active = self.tts_state.local_tts_is_active;
+            let tts_active = self.settings.tts_state.local_tts_is_active;
             let file_line = hybrid.cached_active_line_idx();
             let audio = hybrid.audio();
             let pos = audio.position_ms();
@@ -1157,12 +844,14 @@ impl AppState {
             let level = audio.recording_level();
             if !tts_active {
                 if playing {
-                    if file_line.is_some() && self.tts_state.active_line_idx != file_line {
-                        self.tts_state.active_line_idx = file_line;
+                    if file_line.is_some() && self.settings.tts_state.active_line_idx != file_line {
+                        self.settings.tts_state.active_line_idx = file_line;
                         dirty = true;
                     }
-                } else if self.listening_is_playing && self.tts_state.active_line_idx.is_some() {
-                    self.tts_state.active_line_idx = None;
+                } else if self.practice.listening_is_playing
+                    && self.settings.tts_state.active_line_idx.is_some()
+                {
+                    self.settings.tts_state.active_line_idx = None;
                     dirty = true;
                 }
             }
@@ -1179,25 +868,25 @@ impl AppState {
                 self.recording_level = 0.0;
                 dirty = true;
             }
-            if pos != self.listening_position_ms
-                || dur != self.listening_duration_ms
-                || playing != self.listening_is_playing
+            if pos != self.practice.listening_position_ms
+                || dur != self.practice.listening_duration_ms
+                || playing != self.practice.listening_is_playing
             {
-                self.listening_position_ms = pos;
-                self.listening_duration_ms = dur;
-                self.listening_is_playing = playing;
+                self.practice.listening_position_ms = pos;
+                self.practice.listening_duration_ms = dur;
+                self.practice.listening_is_playing = playing;
                 dirty = true;
             }
             match self.recording_owner {
                 Some(RecordingOwner::Shadowing) => {
-                    if self.speaking_is_recording {
-                        self.speaking_is_recording = false;
-                        self.speaking_recording_elapsed_ms = 0;
+                    if self.practice.speaking_is_recording {
+                        self.practice.speaking_is_recording = false;
+                        self.practice.speaking_recording_elapsed_ms = 0;
                         dirty = true;
                     }
                 }
                 Some(RecordingOwner::Recall(crate::review::RecallHost::GuidedWarmup)) => {
-                    if let Some(gs) = self.guided.as_mut()
+                    if let Some(gs) = self.curriculum.guided.as_mut()
                         && (recording != gs.recall.is_recording
                             || elapsed != gs.recall.recording_elapsed_ms)
                     {
@@ -1223,19 +912,21 @@ impl AppState {
                     | RecordingOwner::Roleplay
                     | RecordingOwner::GuidedSpeaking,
                 ) => {
-                    if recording != self.speaking_is_recording
-                        || elapsed != self.speaking_recording_elapsed_ms
+                    if recording != self.practice.speaking_is_recording
+                        || elapsed != self.practice.speaking_recording_elapsed_ms
                     {
-                        self.speaking_is_recording = recording;
-                        self.speaking_recording_elapsed_ms = elapsed;
+                        self.practice.speaking_is_recording = recording;
+                        self.practice.speaking_recording_elapsed_ms = elapsed;
                         dirty = true;
                     }
                 }
                 None => {
                     if !recording {
-                        if self.speaking_is_recording || self.speaking_recording_elapsed_ms != 0 {
-                            self.speaking_is_recording = false;
-                            self.speaking_recording_elapsed_ms = 0;
+                        if self.practice.speaking_is_recording
+                            || self.practice.speaking_recording_elapsed_ms != 0
+                        {
+                            self.practice.speaking_is_recording = false;
+                            self.practice.speaking_recording_elapsed_ms = 0;
                             dirty = true;
                         }
                         if self.review.recall.is_recording
@@ -1245,7 +936,7 @@ impl AppState {
                             self.review.recall.recording_elapsed_ms = 0;
                             dirty = true;
                         }
-                        if let Some(gs) = self.guided.as_mut()
+                        if let Some(gs) = self.curriculum.guided.as_mut()
                             && (gs.recall.is_recording || gs.recall.recording_elapsed_ms != 0)
                         {
                             gs.recall.is_recording = false;
@@ -1266,12 +957,12 @@ impl AppState {
         }
         if let Some(err_msg) = recorder_failure {
             let prev_owner = self.recording_owner.take();
-            if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
-                self.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
-                self.shadowing.recording_elapsed_ms = 0;
+            if self.practice.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
+                self.practice.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
+                self.practice.shadowing.recording_elapsed_ms = 0;
             }
-            self.speaking_is_recording = false;
-            self.speaking_recording_elapsed_ms = 0;
+            self.practice.speaking_is_recording = false;
+            self.practice.speaking_recording_elapsed_ms = 0;
             self.review.recall.is_recording = false;
             self.review.recall.recording_elapsed_ms = 0;
             let mut failed_recall_paths = Vec::new();
@@ -1290,8 +981,12 @@ impl AppState {
                 && let Some(p) = self.review.recall.last_recording_path.take()
             {
                 failed_recall_paths.push(p);
+            } else if prev_owner == Some(RecordingOwner::SpeakingPractice)
+                && let Some(p) = self.practice.speaking_last_audio_path.take()
+            {
+                failed_recall_paths.push(p);
             }
-            if let Some(gs) = self.guided.as_mut() {
+            if let Some(gs) = self.curriculum.guided.as_mut() {
                 gs.recall.is_recording = false;
                 gs.recall.recording_elapsed_ms = 0;
                 if prev_owner
@@ -1311,19 +1006,19 @@ impl AppState {
             dirty = true;
         } else if let Some((reason, saved_res)) = recorder_interrupted {
             let prev_owner = self.recording_owner.take();
-            self.speaking_is_recording = false;
-            self.speaking_recording_elapsed_ms = 0;
+            self.practice.speaking_is_recording = false;
+            self.practice.speaking_recording_elapsed_ms = 0;
             self.review.recall.is_recording = false;
             self.review.recall.recording_elapsed_ms = 0;
-            if let Some(gs) = self.guided.as_mut() {
+            if let Some(gs) = self.curriculum.guided.as_mut() {
                 gs.recall.is_recording = false;
                 gs.recall.recording_elapsed_ms = 0;
             }
             self.recording_level = 0.0;
             self.recorder_starting = false;
-            if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
-                self.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
-                self.shadowing.recording_elapsed_ms = 0;
+            if self.practice.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
+                self.practice.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
+                self.practice.shadowing.recording_elapsed_ms = 0;
                 match saved_res {
                     Ok(saved_path) => {
                         self.finalize_shadowing_recording(saved_path);
@@ -1341,7 +1036,7 @@ impl AppState {
                         self.detach_and_reclaim_abandoned_recording(abandoned_path);
                     }
                     Err(_) => {
-                        let abandoned_path = match prev_owner {
+                        let abandoned = match prev_owner {
                             Some(RecordingOwner::Recall(
                                 crate::review::RecallHost::StandaloneReview,
                             )) => self.review.recall.voice_audio_path.take(),
@@ -1351,13 +1046,17 @@ impl AppState {
                             Some(RecordingOwner::Recall(
                                 crate::review::RecallHost::GuidedWarmup,
                             )) => self
+                                .curriculum
                                 .guided
                                 .as_mut()
                                 .and_then(|gs| gs.recall.voice_audio_path.take()),
+                            Some(RecordingOwner::SpeakingPractice) => {
+                                self.practice.speaking_last_audio_path.take()
+                            }
                             _ => None,
                         };
-                        if let Some(abandoned_path) = abandoned_path {
-                            self.detach_and_reclaim_abandoned_recording(abandoned_path);
+                        if let Some(path) = abandoned {
+                            self.detach_and_reclaim_abandoned_recording(path);
                         }
                     }
                 }
@@ -1371,13 +1070,13 @@ impl AppState {
             if self.tick_shadowing_at(now_utc_ms(), playing, recording, tts_active) {
                 dirty = true;
             }
-            if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording
-                && elapsed != self.shadowing.recording_elapsed_ms
+            if self.practice.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording
+                && elapsed != self.practice.shadowing.recording_elapsed_ms
             {
-                self.shadowing.recording_elapsed_ms = elapsed;
+                self.practice.shadowing.recording_elapsed_ms = elapsed;
                 dirty = true;
             }
-            if self.shadowing.phase != crate::state_shadowing::ShadowingPhase::Idle {
+            if self.practice.shadowing.phase != crate::state_shadowing::ShadowingPhase::Idle {
                 tx.wake_after(Duration::from_millis(50));
             }
         }
@@ -1424,21 +1123,27 @@ impl AppState {
         self.next_mistakes_refresh_id
     }
 
-    fn allocate_full_refresh_id(&mut self) -> u64 {
+    pub(crate) fn allocate_full_refresh_id(&mut self) -> u64 {
         self.next_full_refresh_id = self.next_full_refresh_id.saturating_add(1);
         self.next_full_refresh_id
     }
 
-    /// Invariant: standalone review queue never contains cards missing from `self.cards`, and
+    pub(crate) fn invalidate_inflight_full_refreshes(&mut self) {
+        self.last_applied_full_refresh_id = self
+            .last_applied_full_refresh_id
+            .max(self.next_full_refresh_id.saturating_add(1));
+    }
+
+    /// Invariant: standalone review queue never contains cards missing from `self.lexicon.cards`, and
     /// `current` stays consistent after pruning stale entries.
     pub(crate) fn prune_review_queue_to_existing_cards(&mut self) {
         let now_ms = now_utc_ms();
         let effects = {
             let ctx = crate::review::RecallContext {
-                items: &self.items,
-                cards: &self.cards,
-                builtin_lexicon: &self.builtin_lexicon,
-                curriculum_units: &self.curriculum_units,
+                items: &self.lexicon.items,
+                cards: &self.lexicon.cards,
+                builtin_lexicon: &self.lexicon.builtin_lexicon,
+                curriculum_units: &self.curriculum.curriculum_units,
                 current_unit_id: None,
                 desired_retention: self.profile.effective_desired_retention(),
                 now_ms,
@@ -1460,1408 +1165,227 @@ impl AppState {
 
     fn apply_event(&mut self, ev: AppEvent) {
         match ev {
-            AppEvent::SnapshotLoaded(snap) => {
-                if snap.refresh_id < self.last_applied_full_refresh_id {
-                    // Out-of-order stale snapshot: do not overwrite state, but count delivery for
-                    // callers awaiting completion counts (`snapshot_seq`).
-                    self.snapshot_seq = self.snapshot_seq.saturating_add(1);
-                    return;
-                }
-                self.last_applied_full_refresh_id = snap.refresh_id;
-                self.loading_hint = None;
-                self.materials = snap.materials;
-                self.items = snap.items;
-                self.cards = snap.cards;
-                self.card_counts_by_item = snap.card_counts_by_item;
-                self.reviews = snap.reviews;
-                self.mistakes = snap.mistakes;
-                self.speaking_sessions = snap.speaking_sessions;
-                self.segments_by_material = snap.segments_by_material;
-                self.rebuild_ordered_segments_cache();
-                self.plan = snap.plan;
-                self.stats = snap.stats;
+            // 9 Domain sub-events
+            AppEvent::Review(e) => self.handle_review_event(e),
+            AppEvent::Curriculum(e) => self.handle_curriculum_event(e),
+            AppEvent::Mistakes(e) => self.handle_mistake_event(e),
+            AppEvent::Wordbook(e) => self.handle_wordbook_event(e),
+            AppEvent::Lexicon(e) => self.handle_lexicon_event(e),
+            AppEvent::Roleplay(e) => self.handle_roleplay_event(e),
+            AppEvent::Practice(e) => self.handle_practice_event(e),
+            AppEvent::Backup(e) => self.handle_backup_event(e),
+            AppEvent::Settings(e) => self.handle_settings_event(e),
 
-                // v2 snapshot fields
-                self.wordbooks = snap.wordbooks;
-                self.active_wordbook_progress = snap.active_wordbook_progress;
-                self.active_wordbook_batch = snap.active_wordbook_batch;
-                self.curriculum_units = snap.curriculum_units;
-                self.unit_progress = snap.unit_progress;
-                self.word_states = snap.word_states;
-                self.roleplay.dialogue_sessions = snap.dialogue_sessions;
-                self.ecdict_attached = snap.ecdict_attached;
-                self.ecdict_entry_count = snap.ecdict_entry_count;
-                self.lexicon_count = snap.lexicon_count;
-                self.phonetics.progress_by_id = snap.phoneme_progress;
-                self.phonetics.confusions = snap.phoneme_confusions;
-                self.phonetics.diagnostics = snap.phonetics_diagnostics;
-                self.shadowing_attempts = snap.shadowing_attempts.clone();
-                self.shadowing.recent_attempts =
-                    snap.shadowing_attempts.into_iter().take(12).collect();
-                self.active_study.merge_snapshot_days(
-                    snap.study_active_days
-                        .into_iter()
-                        .map(|day| (day.study_day, day.active_ms)),
-                );
-                if let Some(note) = snap.ecdict_notice {
-                    self.settings_draft.ecdict_notice = Some((false, note));
-                }
-
-                if let Some(prof) = snap.profile {
-                    // A background snapshot may have read learner_profile before newer async profile
-                    // saves committed. Never roll back in-memory profile with an older snapshot row.
-                    if prof.updated_at >= self.profile_updated_seq_ms
-                        && prof.updated_at >= self.profile.updated_at
-                    {
-                        self.profile_updated_seq_ms =
-                            self.profile_updated_seq_ms.max(prof.updated_at);
-                        self.onboarding_completed = prof.onboarding_completed;
-                        let stage = english_core::StageProfile::for_level(prof.cefr_level);
-                        let level_changed = prof.cefr_level != self.profile.cefr_level;
-                        let voice_changed = prof.local_tts_voice != self.profile.local_tts_voice;
-                        if self.roadmap_cefr_filter.is_none() {
-                            self.roadmap_cefr_filter = Some(prof.cefr_level);
-                        }
-                        let tts_rate = prof.tts_rate.clamp(0.5, 1.5);
-                        let material_rate = prof.listening_material_rate.clamp(0.5, 1.5);
-                        let tts_rate_changed = (self.profile.tts_rate - tts_rate).abs() > 1e-4;
-                        if !self.initial_route_resolved || level_changed {
-                            self.graded_reader_show_translation = stage.show_translation_default;
-                            self.graded_listening.drill_mode = stage.listening_drill;
-                            self.listening_material_rate = material_rate as f32;
-                            if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-                                hybrid.audio_mut().set_rate(material_rate);
-                            }
-                        }
-                        if !self.initial_route_resolved || tts_rate_changed {
-                            self.local_tts.client().set_rate(tts_rate);
-                        }
-                        if !self.initial_route_resolved || voice_changed {
-                            self.local_tts
-                                .client()
-                                .set_voice(prof.local_tts_voice.clone());
-                        }
-                        self.profile = prof;
-                    }
-                } else {
-                    self.onboarding_completed = false;
-                }
-
-                if !self.initial_route_resolved {
-                    self.initial_route_resolved = true;
-                    if !self.onboarding_completed && self.route == NavRoute::Learn {
-                        self.route = NavRoute::Onboarding;
-                        self.v1_upgrade_banner = snap.has_v1_history;
-                    }
-                }
-
-                if self.graded_reader_unit_id.is_none() {
-                    self.graded_reader_unit_id = self.recommended_unit().map(|u| u.id.clone());
-                }
-                if self.graded_listening.unit_id.is_none() {
-                    self.graded_listening.unit_id = self.recommended_unit().map(|u| u.id.clone());
-                }
-                self.roleplay
-                    .ensure_default_scenario(self.profile.cefr_level);
-
-                if self.active_material_id.is_none() {
-                    self.active_material_id = self
-                        .materials
-                        .iter()
-                        .find(|m| m.raw_text.is_some())
-                        .or_else(|| self.materials.first())
-                        .map(|m| m.id);
-                }
-                if let Some(lid) = self.listening_material_id
-                    && let Some(segs) = self.segments_by_material.get(&lid)
-                {
-                    self.listening_segments = segs.clone();
-                }
-                if self.speaking_selected_item_id.is_none()
-                    && self.speaking_target_text.is_empty()
-                    && let Some(first_prompt) = self
-                        .items
-                        .iter()
-                        .find(|i| i.kind == ItemKind::SpeakingPrompt)
-                {
-                    self.speaking_selected_item_id = Some(first_prompt.id);
-                    self.speaking_selected_segment_id = first_prompt.source_segment_id;
-                    self.speaking_target_text = first_prompt.text.clone();
-                }
-                if !self.speaking_seed_attempted
-                    && !self
-                        .items
-                        .iter()
-                        .any(|i| i.kind == ItemKind::SpeakingPrompt)
-                {
-                    self.speaking_seed_attempted = true;
-                    self.seed_speaking_prompts();
-                }
-                self.sync_wordbook_quiz_for_current();
-                self.sync_review_queue_after_cards_snapshot();
-                self.prune_guided_recall_to_existing_cards();
-                self.snapshot_seq = self.snapshot_seq.saturating_add(1);
-            }
+            // Shell & runtime lifecycle events
+            AppEvent::SnapshotLoaded(snap) => self.apply_shell_snapshot_loaded(*snap),
             AppEvent::CardsAndStatsRefreshed(snap) => {
-                if snap.refresh_id < self.last_applied_cards_refresh_id {
-                    return;
-                }
-                self.last_applied_cards_refresh_id = snap.refresh_id;
-                self.items = snap.items;
-                self.cards = snap.cards;
-                self.card_counts_by_item = snap.card_counts_by_item;
-                self.reviews = snap.reviews;
-                self.speaking_sessions = snap.speaking_sessions;
-                self.plan = snap.plan;
-                // `unresolved_mistakes_by_error_type` is owned by the mistakes pipeline
-                // (`MistakesRefreshed` / `SnapshotLoaded`); `refresh_cards_and_stats` does not
-                // query mistakes so we preserve the already-applied mistake counts here.
-                let unresolved_mistakes_by_error_type =
-                    std::mem::take(&mut self.stats.unresolved_mistakes_by_error_type);
-                self.stats = snap.stats;
-                self.stats.unresolved_mistakes_by_error_type = unresolved_mistakes_by_error_type;
-                if self.speaking_selected_item_id.is_none()
-                    && self.speaking_target_text.is_empty()
-                    && let Some(first_prompt) = self
-                        .items
-                        .iter()
-                        .find(|i| i.kind == ItemKind::SpeakingPrompt)
-                {
-                    self.speaking_selected_item_id = Some(first_prompt.id);
-                    self.speaking_selected_segment_id = first_prompt.source_segment_id;
-                    self.speaking_target_text = first_prompt.text.clone();
-                }
-                self.sync_review_queue_after_cards_snapshot();
-                self.prune_guided_recall_to_existing_cards();
+                self.apply_shell_cards_and_stats_refreshed(*snap);
             }
-            AppEvent::MistakesRefreshed(snap) => {
-                if snap.refresh_id < self.last_applied_mistakes_refresh_id {
-                    return;
-                }
-                self.last_applied_mistakes_refresh_id = snap.refresh_id;
-                self.mistakes = snap.mistakes;
-                self.stats.unresolved_mistakes_by_error_type =
-                    snap.unresolved_mistakes_by_error_type;
-            }
-            AppEvent::MaterialCreated(mat) => {
-                self.loading_hint = None;
-                self.active_material_id = Some(mat.id);
-                self.reader_import_open = false;
-                self.materials.insert(0, mat.clone());
-                self.rebuild_ordered_segments_cache();
-                self.material_title_edit = TextEdit::default();
-                self.material_paste_edit = TextEdit::default();
-                self.messages.success(format!("已创建材料：{}", mat.title));
-                self.refresh_all();
-            }
-            AppEvent::SegmentsLoaded {
-                material_id,
-                segments,
-            } => {
-                self.segments_by_material
-                    .insert(material_id, segments.clone());
-                self.rebuild_ordered_segments_cache();
-                if self.listening_material_id == Some(material_id) {
-                    self.listening_segments = segments;
-                }
-            }
-            AppEvent::AiWordExplained {
-                word,
-                context,
-                result,
-                request_seq,
-            } => {
-                if !self.ai_draft_guard.is_current(request_seq) {
-                    return;
-                }
-                let meanings = result.meanings.join("；");
-                let note = format!(
-                    "{}{}",
-                    result
-                        .phonetic
-                        .as_deref()
-                        .map(|p| format!("{p}\n"))
-                        .unwrap_or_default(),
-                    if result.collocations.is_empty() {
-                        String::new()
-                    } else {
-                        format!("搭配：{}", result.collocations.join(", "))
-                    }
-                );
-                self.draft_front_edit = TextEdit::new(&word);
-                self.draft_back_edit = TextEdit::new(&meanings);
-                self.draft_translation_edit = TextEdit::new(&meanings);
-                self.draft_note_edit = TextEdit::new(note.trim());
-                self.draft_card_type = CardType::Word;
-                self.ai_status = AsyncStatus::Ready(AiExplainResult::Word {
-                    word,
-                    context,
-                    data: result,
-                });
-                self.ai_draft_open = true;
-            }
-            AppEvent::AiSentenceSplit {
-                sentence,
-                result,
-                request_seq,
-            } => {
-                if !self.ai_draft_guard.is_current(request_seq) {
-                    return;
-                }
-                let trans = result.translation.clone();
-                let clause_summary = result
-                    .clauses
-                    .iter()
-                    .map(|c| format!("[{}] {}", c.role, c.text))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                self.draft_front_edit = TextEdit::new(&trans);
-                self.draft_back_edit = TextEdit::new(&sentence);
-                self.draft_translation_edit = TextEdit::new(&trans);
-                self.draft_note_edit = TextEdit::new(&clause_summary);
-                self.draft_card_type = CardType::Sentence;
-                self.ai_status = AsyncStatus::Ready(AiExplainResult::Sentence {
-                    sentence,
-                    data: result,
-                });
-                self.ai_draft_open = true;
-            }
-            AppEvent::AiDraftRequestFailed {
-                request_seq,
-                message,
-                retryable,
-            } => {
-                if self.ai_draft_guard.is_current(request_seq) {
-                    self.ai_status = AsyncStatus::Error {
-                        message: message.clone(),
-                        retryable,
-                    };
-                    self.logger.error(&format!("AI 解读/拆句失败: {message}"));
-                    self.last_error = Some((ErrorScope::Ai, message.clone(), retryable));
-                    self.messages.error(message);
-                }
-            }
-            AppEvent::ItemSaved { item: _, message } => {
-                self.messages.success(message);
-                self.refresh_cards_and_stats();
-            }
-            AppEvent::CardSaved { item: _, card } => {
-                self.ai_draft_guard.invalidate();
-                self.ai_draft_open = false;
-                self.messages
-                    .success(format!("已保存词句并生成 {} 卡片", card.card_type));
-                self.refresh_cards_and_stats();
-            }
-            AppEvent::CardRated {
-                card_id,
-                next_due_ms,
-                requeue_card,
-                from_review_queue,
-                captured_mistake,
-            } => {
-                self.apply_legacy_card_rated(
-                    card_id,
-                    next_due_ms,
-                    requeue_card,
-                    from_review_queue,
-                    captured_mistake,
-                );
-            }
-            AppEvent::CardRatingFailed { card_id, message } => {
-                self.apply_legacy_card_rating_failed(card_id, message);
-            }
-            AppEvent::RatingSettled {
-                host,
-                card_id,
-                session_epoch,
-                attempt_id,
-                applied_optimistically: _,
-                captured_mistake,
-                result,
-            } => {
-                self.apply_recall_rating_settled(
-                    host,
-                    card_id,
-                    session_epoch,
-                    attempt_id,
-                    captured_mistake,
-                    result,
-                );
-            }
-            AppEvent::RecallVoiceTranscribed {
-                host,
-                session_epoch,
-                seq,
-                card_id,
-                audio_path,
-                transcript,
-            } => {
-                self.apply_recall_voice_transcribed(
-                    host,
-                    session_epoch,
-                    seq,
-                    card_id,
-                    audio_path,
-                    transcript,
-                );
-            }
-            AppEvent::RecallAsrCancelled {
-                host,
-                session_epoch,
-                seq,
-            } => {
-                self.apply_recall_asr_cancelled(host, session_epoch, seq);
-            }
-            AppEvent::RecallVoiceTranscribeFailed {
-                host,
-                session_epoch,
-                seq,
-                card_id,
-                message,
-                retryable,
-            } => {
-                self.apply_recall_voice_failed(
-                    host,
-                    session_epoch,
-                    seq,
-                    card_id,
-                    message,
-                    retryable,
-                );
-            }
-            AppEvent::VocabUpdated {
-                item_id,
-                translation,
-                note,
-            } => {
-                if let Some(it) = self.items.iter_mut().find(|i| i.id == item_id) {
-                    it.translation = translation;
-                    it.note = note;
-                }
-                self.messages.success("已更新词句详情");
-            }
-            AppEvent::ListeningImported {
-                material,
-                segments,
-                copied_audio: _,
-            } => {
-                self.loading_hint = None;
-                self.listening_import_open = false;
-                self.listening_material_id = Some(material.id);
-                self.listening_segments = segments.clone();
-                self.segments_by_material.insert(material.id, segments);
-                self.rebuild_ordered_segments_cache();
-                self.listening_import_title_edit = TextEdit::default();
-                self.listening_import_audio_path = None;
-                self.listening_import_sub_path = None;
-                self.listening_active_segment_id = None;
-                self.listening_dictating_segment_id = None;
-                self.listening_duration_ms = material.duration_ms.unwrap_or(0).max(0) as u64;
-                self.messages
-                    .success(format!("已导入听力材料：{}", material.title));
-                self.refresh_all();
-            }
-            AppEvent::DictationCardCreated {
-                segment_id,
-                card: _,
-                diff,
-            } => {
-                self.listening_segment_status
-                    .insert(segment_id, SegmentPracticeStatus::Failed(diff));
-                self.messages
-                    .warning("听写有误，已自动生成 listening 复习卡片");
-                self.refresh_cards_and_stats();
-            }
-            AppEvent::SpeakingPromptsSeeded(count) => {
-                if count > 0 {
-                    self.messages
-                        .success(format!("已加载 {count} 条示例口语话题"));
-                } else {
-                    self.messages.info("示例口语话题已存在");
-                }
-                self.refresh_cards_and_stats();
-            }
-            AppEvent::SpeakingTargetReady(item) => {
-                self.speaking_selected_item_id = Some(item.id);
-                self.speaking_selected_segment_id = item.source_segment_id;
-                self.speaking_target_text = item.text;
-                self.speaking_source_open = false;
-                self.speaking_custom_prompt_edit = TextEdit::default();
-                self.speaking_transcript = None;
-                self.speaking_status = AsyncStatus::Idle;
-                let old_retry = self.pending_speaking_retry.take().map(|r| r.audio_path);
-                let old_audio = self.speaking_last_audio_path.take();
-                self.asr_speaking.cancel();
-                self.reclaim_unreferenced_owned_recordings(old_audio.into_iter().chain(old_retry));
-                self.messages.success("已设置口语目标句");
-                self.refresh_cards_and_stats();
-            }
-            AppEvent::SpeakingTranscribed {
-                audio_path: _,
-                transcript,
-                asr_seq,
-            } => {
-                if !self.asr_speaking.is_active(asr_seq) {
-                    return;
-                }
-                self.speaking_transcript = Some(transcript.clone());
-                if let Some(pending) = &mut self.pending_speaking_retry {
-                    pending.existing_transcript = Some(transcript);
-                }
-                self.speaking_status = AsyncStatus::Loading("正在分析口语表达与语法...".to_owned());
-            }
-            AppEvent::SpeakingFeedbackReady {
-                session,
-                feedback,
-                asr_seq,
-            } => {
-                if self.asr_speaking.is_active(asr_seq) {
-                    self.speaking_selected_item_id = Some(session.item_id);
-                    self.speaking_status = AsyncStatus::Ready(feedback);
-                    self.messages.success("口语转写与纠错分析完成");
-                }
-                self.refresh_cards_and_stats();
-            }
-            AppEvent::MistakesSaved {
-                mistake_count,
-                card_created,
-            } => {
-                let msg = if card_created {
-                    format!("已保存 {mistake_count} 条错误记录并生成 speaking 卡片")
-                } else {
-                    format!("已保存 {mistake_count} 条错误记录到错误本")
-                };
-                self.messages.success(msg);
-                if card_created {
-                    // Saving mistakes with a generated speaking card also inserted new Item/Card
-                    // rows; refresh cards+stats and mistakes from one consistent snapshot pair.
-                    self.refresh_cards_and_stats_with_mistakes();
-                } else {
-                    self.refresh_mistakes();
-                }
-            }
-            AppEvent::MistakeResolved(_) => {
-                self.messages.success("已标记错误为已解决");
-                self.refresh_mistakes();
-            }
-            AppEvent::DataExported(path) => {
-                self.handle_backup_event(BackupEvent::DataExported(path));
-            }
-            AppEvent::BackupImported(report) => {
-                self.handle_backup_event(BackupEvent::BackupImported(report));
-            }
-            AppEvent::ZipBackupExported {
-                path,
-                audio_files,
-                external_audio_files,
-                skipped_external_audio_files,
-                include_external_audio,
-            } => {
-                self.handle_backup_event(BackupEvent::ZipBackupExported {
-                    path,
-                    audio_files,
-                    external_audio_files,
-                    skipped_external_audio_files,
-                    include_external_audio,
-                });
-            }
-            AppEvent::ZipBackupImported {
-                report,
-                extracted_audio,
-                skipped_audio,
-                extracted_external_audio,
-                skipped_external_audio,
-            } => {
-                self.handle_backup_event(BackupEvent::ZipBackupImported {
-                    report,
-                    extracted_audio,
-                    skipped_audio,
-                    extracted_external_audio,
-                    skipped_external_audio,
-                });
-            }
-            AppEvent::BackupTransferProgress { is_import, message } => {
-                self.handle_backup_event(BackupEvent::TransferProgress { is_import, message });
-            }
-            AppEvent::BackupTransferCancelled { is_import } => {
-                self.handle_backup_event(BackupEvent::TransferCancelled { is_import });
-            }
-            AppEvent::ProfileSaved {
-                profile,
-                toast,
-                refresh,
-            } => {
-                // Never overwrite profile fields with a stale save completion (save_learner_profile_opts
-                // already mirrored the newest dispatched profile with monotonic `updated_at`).
-                if profile.updated_at >= self.profile.updated_at {
-                    self.profile_updated_seq_ms =
-                        self.profile_updated_seq_ms.max(profile.updated_at);
-                    self.onboarding_completed = profile.onboarding_completed;
-                    self.v1_upgrade_banner = false;
-                    self.roadmap_cefr_filter = Some(profile.cefr_level);
-                    self.profile = profile;
-                }
-                // Keyed toast updates in place (never stacks), and each refresh still runs; snapshot
-                // delivery is guarded by its own monotonic refresh_id.
-                if let Some(msg) = toast {
-                    self.toast_keyed("profile-saved", NoticeKind::Success, msg);
-                }
-                if refresh {
-                    self.refresh_all();
-                }
-            }
-            AppEvent::WordbookBatchLoaded {
-                wordbook_id,
-                progress,
-                batch,
-                request_seq,
-            } => {
-                if (self.wordbook_latest_req_id.is_none()
-                    || self.wordbook_latest_req_id.as_deref() == Some(wordbook_id.as_str()))
-                    && request_seq >= self.wordbook_apply_watermark
-                {
-                    self.wordbook_apply_watermark = request_seq;
-                    let filtered = batch
-                        .into_iter()
-                        .filter(|e| !self.wordbook_pending_known.contains(&e.lemma))
-                        .collect();
-                    self.active_wordbook_progress = Some(progress);
-                    self.active_wordbook_batch = filtered;
-                    self.sync_wordbook_quiz_for_current();
-                }
-            }
-            AppEvent::WordStateUpdated(state) => {
-                let lemma_key = state.lemma.clone();
-                self.word_states.insert(lemma_key.clone(), state);
-                self.wordbook_pending_known.remove(&lemma_key);
-                if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
-                    let limit = self.profile.daily_new_words.max(1) as usize;
-                    self.load_wordbook_batch(wb_id, limit);
-                }
-            }
-            AppEvent::WordStateWriteFailed {
-                lemma,
-                previous,
-                message,
-            } => {
-                match previous {
-                    Some(ws) => {
-                        self.word_states.insert(lemma.clone(), ws);
-                    }
-                    None => {
-                        self.word_states.remove(&lemma);
-                    }
-                }
-                self.wordbook_pending_known.remove(&lemma);
-                self.logger
-                    .error(&format!("词态写库失败已回滚 (lemma={lemma}): {message}"));
-                self.messages.error(message);
-                if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
-                    let limit = self.profile.daily_new_words.max(1) as usize;
-                    self.load_wordbook_batch(wb_id, limit);
-                }
-            }
-            AppEvent::WordAddedToReview {
-                lemma,
-                created_new,
-                word_state,
-            } => {
-                self.word_states
-                    .insert(word_state.lemma.clone(), word_state);
-                if created_new {
-                    self.toast_keyed(
-                        "word-review",
-                        NoticeKind::Success,
-                        format!("已将 \"{lemma}\" 加入 FSRS 复习队列"),
-                    );
-                } else {
-                    self.toast_keyed(
-                        "word-review",
-                        NoticeKind::Info,
-                        format!("\"{lemma}\" 已在复习队列中，未重复创建"),
-                    );
-                }
-                self.refresh_cards_and_stats();
-                if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
-                    let limit = self.profile.daily_new_words.max(1) as usize;
-                    self.load_wordbook_batch(wb_id, limit);
-                }
-            }
-            AppEvent::UnitKeyVocabEnrolled {
-                unit_title,
-                created_count,
-                existing_count,
-                word_states,
-            } => {
-                for ws in word_states {
-                    if let Some(ref mut gs) = self.guided {
-                        gs.vocab_marked.insert(ws.lemma.clone(), ws.state);
-                    }
-                    self.word_states.insert(ws.lemma.clone(), ws);
-                }
-                if let Some(ref mut gs) = self.guided {
-                    gs.words_added_count += created_count;
-                }
-                let msg = if created_count > 0 && existing_count > 0 {
-                    format!(
-                        "「{unit_title}」已新增 {created_count} 张核心词组卡片（{existing_count} 张已在队列中）"
-                    )
-                } else if created_count > 0 {
-                    format!("「{unit_title}」已将 {created_count} 个核心词组全部加入 FSRS 复习")
-                } else {
-                    format!("「{unit_title}」的 {existing_count} 个核心词组均已在复习队列中")
-                };
-                self.toast_keyed(
-                    "unit-vocab-batch",
-                    if created_count > 0 {
-                        NoticeKind::Success
-                    } else {
-                        NoticeKind::Info
-                    },
-                    msg,
-                );
-                self.refresh_cards_and_stats();
-                if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
-                    let limit = self.profile.daily_new_words.max(1) as usize;
-                    self.load_wordbook_batch(wb_id, limit);
-                }
-            }
-            AppEvent::LexiconLookupReady {
-                surface,
-                context,
-                line_idx,
-                tok_idx,
-                entry,
-                state,
-                request_seq,
-            } => {
-                let surface_key = surface.trim().to_ascii_lowercase();
-                if !surface_key.is_empty() {
-                    let resolved_key = entry
-                        .as_ref()
-                        .map(|e| e.lemma.clone())
-                        .unwrap_or_else(|| surface_key.clone());
-                    self.resolved_lemmas.insert(surface_key, resolved_key);
-                }
-                if !self.lexicon_lookup_guard.is_current(request_seq) {
-                    return;
-                }
-                let lookup = WordLookupState {
-                    surface,
-                    context,
-                    line_idx,
-                    tok_idx,
-                    entry,
-                    state,
-                };
-                if self.route == NavRoute::GuidedSession {
-                    if let Some(gs) = self.guided.as_mut() {
-                        gs.lookup_popover = Some(lookup);
-                    }
-                } else {
-                    self.reader_lookup_popover = Some(lookup);
-                }
-            }
-            AppEvent::UnitProgressSaved(p) => {
-                self.merge_unit_progress(p);
-            }
-            AppEvent::CustomUnitGenerated(unit) => {
-                self.custom_unit_status = AsyncStatus::Ready(unit.clone());
-                self.custom_unit_prompt_edit = TextEdit::default();
-                let title = unit.title.clone();
-                self.roadmap_cefr_filter = Some(unit.cefr);
-                self.curriculum_units.push(unit);
-                self.messages.success(format!("已生成 AI 定制课：{title}"));
-            }
-            AppEvent::Roleplay(ev) => self.handle_roleplay_event(ev),
-            AppEvent::Backup(ev) => self.handle_backup_event(ev),
-            AppEvent::RoleplaySessionStarted {
-                session,
-                turns,
-                request_seq,
-            } => self.handle_roleplay_event(RoleplayEvent::SessionStarted {
-                session,
-                turns,
-                request_seq,
-            }),
-            AppEvent::RoleplayReplyReady {
-                session_id,
-                user_turn,
-                assistant_turn,
-                reply,
-                request_seq,
-            } => self.handle_roleplay_event(RoleplayEvent::ReplyReady {
-                session_id,
-                user_turn: Box::new(user_turn),
-                assistant_turn: Box::new(assistant_turn),
-                reply: Box::new(reply),
-                request_seq,
-            }),
-            AppEvent::RoleplayTranscribed { transcript, seq } => {
-                self.handle_roleplay_event(RoleplayEvent::Transcribed { transcript, seq });
-            }
-            AppEvent::RoleplayIssueSaveFailed { key, message } => {
-                self.handle_roleplay_event(RoleplayEvent::IssueSaveFailed { key, message });
-            }
-            AppEvent::EcdictDownloadProgress {
-                downloaded_bytes,
-                total_bytes,
-                stage,
-            } => {
-                self.settings_draft.ecdict_downloading = true;
-                self.settings_draft.ecdict_download_stage = Some(stage);
-                if let Some(total) = total_bytes
-                    && total > 0
-                {
-                    let pct = ((downloaded_bytes as f64 / total as f64) * 90.0).clamp(0.0, 90.0);
-                    self.settings_draft.ecdict_download_pct = pct as f32;
-                }
-            }
-            AppEvent::EcdictStatusChanged {
-                attached,
-                path,
-                entry_count,
-                message,
-            } => {
-                if message.contains("失败") {
-                    self.logger.warn(&format!(
-                        "ECDICT status (failure) attached={attached}: {message}"
-                    ));
-                } else {
-                    self.logger.info(&format!(
-                        "ECDICT status attached={attached} entries={entry_count:?}: {message}"
-                    ));
-                }
-                self.ecdict_cancel_flag = None;
-                self.settings_draft.ecdict_downloading = false;
-                self.settings_draft.ecdict_download_stage = None;
-                self.settings_draft.ecdict_download_pct = if attached { 100.0 } else { 0.0 };
-                self.ecdict_attached = attached;
-                self.ecdict_entry_count = entry_count;
-                self.resolved_lemmas.clear();
-                self.profile.external_ecdict_path = path;
-                self.settings_draft.ecdict_notice = Some((attached, message.clone()));
-                if attached {
-                    self.toast_keyed("ecdict-status", NoticeKind::Success, message);
-                } else {
-                    self.toast_keyed("ecdict-status", NoticeKind::Info, message);
-                }
-            }
-            AppEvent::AiConfigSaved { config, sources } => {
-                self.openai_tts_cooldown_until_ms = 0;
-                self.tts_state.notice = None;
-                let seq = self.local_tts.client().allocate_seq();
-                self.local_tts_notice_watermark_seq = self.local_tts_notice_watermark_seq.max(seq);
-                self.settings_draft.whisper_timeout_secs_edit =
-                    TextEdit::new(config.whisper_timeout_secs.to_string());
-                self.settings_draft
-                    .mark_ai_config_saved_sync(&config, &sources);
-                self.ai_config_sources = sources;
-                if let Ok(client) = AiClient::from_config(config.clone()) {
-                    self.ai = Arc::new(client);
-                }
-                self.ai_config = config;
-                self.toast_keyed(
-                    "ai-config-saved",
-                    NoticeKind::Success,
-                    "已保存 AI 配置至 config.toml",
-                );
-            }
-            AppEvent::AiConnectionTested(res) => {
-                self.settings_draft.test_status = AsyncStatus::Ready(res.clone());
-                self.messages
-                    .success(format!("连接成功：{}（{} ms）", res.model, res.latency_ms));
-            }
-            AppEvent::TtsAudioCached {
-                path,
-                text,
-                line_idx,
-                play_gen,
-            } => {
-                self.tts_bad_cache_pending_delete.remove(&path);
-                if play_gen != self.tts_play_guard.current() {
-                    return;
-                }
-                self.tts_state.notice = None;
-                self.stop_local_tts();
-                let rate = self.profile.tts_rate.clamp(0.5, 1.5);
-                let play_res = self
-                    .hybrid_audio
-                    .lock()
-                    .map_err(|e| e.to_string())
-                    .and_then(|mut hybrid| {
-                        hybrid.set_rate(rate);
-                        hybrid
-                            .play_cached_file_with_line(&path, line_idx)
-                            .map_err(|e| e.to_string())
-                    });
-                match play_res {
-                    Ok(_) => {
-                        self.active_tts_playback = Some(ActiveTtsPlayback {
-                            cache_path: path,
-                            text,
-                            line_idx,
-                            rate,
-                        });
-                        self.listening_is_playing = true;
-                        self.tts_state.active_line_idx = line_idx;
-                    }
-                    Err(err_msg) => {
-                        self.active_tts_playback = Some(ActiveTtsPlayback {
-                            cache_path: path.clone(),
-                            text,
-                            line_idx,
-                            rate,
-                        });
-                        self.handle_audio_player_failure(path, err_msg);
-                    }
-                }
-            }
-            AppEvent::TtsBadCacheCleaned(path) => {
-                self.tts_bad_cache_pending_delete.remove(&path);
-            }
-            AppEvent::ShadowingRecordingCleanup {
-                attempt_id,
-                audio_path,
-            } => {
-                if self.shadowing.active_attempt_id == Some(attempt_id) {
-                    self.shadowing.analysis_loading = false;
-                    if self.shadowing.last_user_audio_path.as_ref() == Some(&audio_path) {
-                        self.shadowing.last_user_audio_path = None;
-                    }
-                    self.asr_shadowing.cancel();
-                }
-                self.reclaim_unreferenced_owned_recordings([audio_path]);
-            }
-            AppEvent::TtsFallbackLocal {
-                text,
-                reason,
-                line_idx,
-            } => {
-                self.logger
-                    .warn(&format!("TTS fallback to local: {reason}"));
-                // Only unrecoverable endpoint/auth errors enter the long cooldown. Transient
-                // failures (429/5xx/timeout/network) were already retried automatically inside
-                // `AiClient`; keep them out of the cooldown so the next click can try again.
-                self.openai_tts_cooldown_until_ms =
-                    if reason.contains("（404）") || reason.contains("鉴权失败") {
-                        now_utc_ms() + 10 * 60 * 1000
-                    } else {
-                        0
-                    };
-                if self.tts_fallback_allowed {
-                    let rate = self.profile.tts_rate.clamp(0.5, 1.5);
-                    self.tts_state.notice = Some(reason.clone());
-                    self.toast_keyed("tts-fallback", NoticeKind::Warning, reason.clone());
-                    let _ = self.speak_local_with_origin(
-                        &text,
-                        rate,
-                        line_idx,
-                        SpeakOrigin::OnlineFallback {
-                            online_reason: reason,
-                        },
-                    );
-                } else {
-                    self.tts_state.notice = Some(reason);
-                }
-            }
-            AppEvent::LocalTts(ev) => {
-                self.apply_local_tts_worker_event(ev);
-            }
-            AppEvent::MistakeQueueReady { cards } => {
-                self.set_standalone_review_queue(cards);
-                self.navigate(NavRoute::ReviewQueue);
-                self.messages.success("已加载未解决错题专项复习队列");
-            }
-            AppEvent::WarmupVoiceTranscribed {
-                card_id,
-                audio_path,
-                transcript,
-                asr_seq,
-            } => {
-                let active = self
-                    .guided
-                    .as_ref()
-                    .is_some_and(|gs| gs.recall.voice_slot.is_active(asr_seq));
-                if !active {
-                    self.reclaim_unreferenced_owned_recordings([audio_path]);
-                    return;
-                }
-                self.apply_warmup_voice_transcript(card_id, audio_path, transcript);
-            }
-            AppEvent::ReviewVoiceTranscribed {
-                card_id,
-                audio_path,
-                transcript,
-                asr_seq,
-            } => {
-                if !self.review.recall.voice_slot.is_active(asr_seq) {
-                    self.reclaim_unreferenced_owned_recordings([audio_path]);
-                    return;
-                }
-                self.apply_review_voice_transcript(card_id, audio_path, transcript);
-            }
-            AppEvent::GuidedSpeakingTranscribed {
-                unit_id,
-                transcript,
-                asr_seq,
-            } => {
-                if !self.asr_guided.is_active(asr_seq) {
-                    return;
-                }
-                self.apply_guided_speaking_transcript(unit_id, transcript);
-            }
-            AppEvent::GuidedSpeakingFeedbackReady { unit_id, feedback } => {
-                self.apply_guided_speaking_feedback(unit_id, feedback);
-            }
-            AppEvent::PhoneticsAudioReady { ready, notice } => {
-                // `audio_extract_started` is the in-flight/done guard: keep true on success to
-                // avoid repeat extractions, reset to false on failure so entering the phonetics
-                // page or tapping a phoneme can retry `ensure_phonetics_audio_extracted`.
-                self.phonetics.audio_extract_started = ready;
-                self.phonetics.audio_ready = ready;
-                self.phonetics.audio_notice = notice;
-            }
-            AppEvent::PhoneticsProgressUpdated {
-                progress,
-                confusion,
-            } => {
-                for p in progress {
-                    self.phonetics
-                        .progress_by_id
-                        .insert(p.phoneme_id.clone(), p);
-                }
-                if let Some(conf) = confusion {
-                    if let Some(existing) = self
-                        .phonetics
-                        .confusions
-                        .iter_mut()
-                        .find(|c| c.pair_key == conf.pair_key)
-                    {
-                        *existing = conf;
-                    } else {
-                        self.phonetics.confusions.push(conf);
-                    }
-                    self.phonetics.confusions.sort_by(|a, b| {
-                        b.wrong
-                            .cmp(&a.wrong)
-                            .then_with(|| b.attempts.cmp(&a.attempts))
-                            .then_with(|| a.pair_key.cmp(&b.pair_key))
-                    });
-                }
-            }
-            AppEvent::PhoneticsDiagnosticSaved { record } => {
-                self.phonetics.diagnostics.insert(0, record);
-            }
-            AppEvent::MistakeCaptured {
-                mistake,
-                listening_line_idx,
-                listening_segment_id,
-            } => {
-                self.apply_mistake_captured(mistake, listening_line_idx, listening_segment_id);
-            }
-            AppEvent::MistakeUpdated { mistake, toast } => {
-                self.apply_mistake_updated(mistake, toast);
-            }
-            AppEvent::MistakePersistenceFailed { kind, message } => {
-                self.apply_mistake_write_failed(kind, message);
-            }
-            AppEvent::ShadowingAnalysisReady {
-                attempt_id,
-                ref_analysis,
-                user_analysis,
-                comparison,
-                ref_notice,
-            } => {
-                if self.shadowing.active_attempt_id == Some(attempt_id) {
-                    self.shadowing.analysis_loading = false;
-                    self.shadowing
-                        .set_analyses(ref_analysis, Some(user_analysis));
-                    self.shadowing.comparison = comparison;
-                    self.shadowing.ref_notice = ref_notice;
-                }
-            }
-            AppEvent::ShadowingTranscribed {
-                attempt_id,
-                transcript,
-            } => {
-                self.apply_shadowing_transcript(attempt_id, transcript);
-            }
-            AppEvent::ShadowingAttemptSaved(attempt) => {
-                self.shadowing_attempts.insert(0, attempt.clone());
-                self.shadowing.recent_attempts.insert(0, attempt);
-                self.shadowing.recent_attempts.truncate(12);
-            }
-            AppEvent::ShadowingMissedWordsCaptureFinished {
-                requested,
-                saved_count,
-                failed_keys,
-            } => {
-                self.apply_shadowing_missed_words_finished(requested, saved_count, failed_keys);
-            }
-            AppEvent::TtsCacheCleared(res) => {
-                self.on_tts_cache_cleared(res);
-            }
-            AppEvent::AsrCancelled { scope, seq } => {
-                self.apply_asr_cancelled(scope, seq);
-            }
-            AppEvent::ShadowingAsrSoftFallback {
-                attempt_id,
-                seq,
-                message,
-            } => {
-                self.apply_shadowing_asr_soft_fallback(attempt_id, seq, message);
-            }
-            AppEvent::ShadowingAsrFailed {
-                attempt_id,
-                seq,
-                message,
-            } => {
-                self.apply_shadowing_asr_failed(attempt_id, seq, message);
-            }
-            AppEvent::UserRecordsDeleted(summary) => {
-                self.handle_backup_event(BackupEvent::UserRecordsDeleted(summary));
-            }
-            AppEvent::UserRecordDeleteFailed {
-                scope,
-                message,
-                retryable,
-            } => {
-                self.handle_backup_event(BackupEvent::UserRecordDeleteFailed {
-                    scope,
-                    message,
-                    retryable,
-                });
-            }
-            AppEvent::QuickDictReady {
-                request_seq,
-                result,
-            } => {
-                self.apply_quick_dict_ready(request_seq, result);
-            }
-            AppEvent::QuickDictFailed {
-                request_seq,
-                message,
-            } => {
-                self.apply_quick_dict_failed(request_seq, message);
-            }
-            AppEvent::AudioInputDevicesLoaded(devices) => {
-                self.audio_input_devices = devices;
-                if let Some(sel) = self.selected_input_device_id.as_deref()
-                    && !self.audio_input_devices.is_empty()
-                {
-                    let present = self.audio_input_devices.iter().any(|d| d.id() == sel);
-                    if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-                        hybrid
-                            .audio_mut()
-                            .set_input_device(present.then(|| sel.to_owned()));
-                    }
-                }
-            }
-            AppEvent::AudioInputDeviceSaveResult(result) => match result {
-                Ok(label) => {
-                    self.toast_keyed("mic-selected", NoticeKind::Success, label);
-                }
-                Err(e) => {
-                    self.logger.error(&format!("保存麦克风配置失败: {e}"));
-                    self.messages
-                        .error(format!("麦克风已切换，但写入 config.toml 失败：{e}"));
-                }
-            },
-            AppEvent::AsrInstallProgress { percent, stage } => {
-                self.asr_installing = true;
-                self.asr_install_pct = percent.clamp(0.0, 99.0);
-                self.asr_install_stage = Some(stage);
-            }
-            AppEvent::AsrInstallFinished {
-                ok,
-                cancelled,
-                message,
-                bin_path,
-                model_path,
-            } => {
-                self.asr_installing = false;
-                self.asr_install_pct = if ok { 100.0 } else { 0.0 };
-                self.asr_install_stage = None;
-                self.asr_cancel_flag = None;
-                self.asr_install_notice = Some((ok, message.clone()));
-                if ok {
-                    if let Some(model) = model_path {
-                        let (cfg, sources) =
-                            AiConfig::load_with_sources(Some(&self.paths.config_path));
-                        if let Ok(client) = AiClient::from_config(cfg.clone()) {
-                            self.ai = Arc::new(client);
-                        }
-                        let bin_written = bin_path.is_some();
-                        if let Some(bin) = bin_path {
-                            self.settings_draft.whisper_cpp_bin_edit =
-                                TextEdit::new(bin.to_string_lossy().into_owned());
-                        }
-                        self.settings_draft.whisper_cpp_model_edit =
-                            TextEdit::new(model.to_string_lossy().into_owned());
-                        let (cur_bin, cur_model) = self.settings_draft.current_whisper_paths();
-                        if bin_written {
-                            self.settings_draft.whisper_paths_baseline.0 = cur_bin;
-                        }
-                        self.settings_draft.whisper_paths_baseline.1 = cur_model;
-                        self.settings_draft.whisper_paths_dirty =
-                            self.settings_draft.current_whisper_paths()
-                                != self.settings_draft.whisper_paths_baseline;
-                        self.selected_whisper_model_tier =
-                            english_storage::WhisperModelTier::infer_from_model_path(Some(&model));
-                        self.ai_config = cfg;
-                        self.ai_config_sources = sources;
-                    }
-                    self.logger
-                        .info(&format!("Offline ASR install succeeded: {message}"));
-                    self.messages.success(message.clone());
-                } else if cancelled {
-                    self.logger
-                        .info(&format!("Offline ASR install cancelled: {message}"));
-                    self.messages.warning(message.clone());
-                } else {
-                    self.logger
-                        .warn(&format!("Offline ASR install failed: {message}"));
-                    self.messages.error(message.clone());
-                }
-            }
-            AppEvent::HomebrewWhisperDetectFinished {
-                bin_path,
-                model_path,
-                message,
-            } => {
-                self.homebrew_whisper_detecting = false;
-                self.homebrew_whisper_cancel_flag = None;
-                let ok = bin_path.is_some();
-                self.homebrew_whisper_notice = Some((ok, message.clone()));
-                if let Some(bin) = bin_path {
-                    let (cfg, sources) = AiConfig::load_with_sources(Some(&self.paths.config_path));
-                    if let Ok(client) = AiClient::from_config(cfg.clone()) {
-                        self.ai = Arc::new(client);
-                    }
-                    self.settings_draft.whisper_cpp_bin_edit =
-                        TextEdit::new(bin.to_string_lossy().into_owned());
-                    let model_written = model_path.is_some();
-                    if let Some(model) = model_path {
-                        self.settings_draft.whisper_cpp_model_edit =
-                            TextEdit::new(model.to_string_lossy().into_owned());
-                        self.selected_whisper_model_tier =
-                            english_storage::WhisperModelTier::infer_from_model_path(Some(&model));
-                    }
-                    let (cur_bin, cur_model) = self.settings_draft.current_whisper_paths();
-                    self.settings_draft.whisper_paths_baseline.0 = cur_bin;
-                    if model_written {
-                        self.settings_draft.whisper_paths_baseline.1 = cur_model;
-                    }
-                    self.settings_draft.whisper_paths_dirty =
-                        self.settings_draft.current_whisper_paths()
-                            != self.settings_draft.whisper_paths_baseline;
-                    self.ai_config = cfg;
-                    self.ai_config_sources = sources;
-                    self.logger
-                        .info(&format!("Homebrew whisper-cli detected: {message}"));
-                    self.messages.success(message);
-                } else {
-                    self.logger
-                        .warn(&format!("Homebrew whisper-cli detection missed: {message}"));
-                    self.messages.warning(message);
-                }
-            }
-            AppEvent::WhisperTimeoutSuggestedApplied {
-                config,
-                sources,
-                applied,
-            } => {
-                self.settings_draft.whisper_timeout_secs_edit =
-                    TextEdit::new(config.whisper_timeout_secs.to_string());
-                self.ai_config_sources = sources;
-                if let Ok(client) = AiClient::from_config(config.clone()) {
-                    self.ai = Arc::new(client);
-                }
-                self.ai_config = config;
-                if applied {
-                    self.toast_keyed(
-                        "whisper-timeout-applied",
-                        NoticeKind::Success,
-                        format!(
-                            "已将本地转写超时调整为 {} 秒并写入 config.toml",
-                            crate::asr_manager::SMALL_TIER_RECOMMENDED_TIMEOUT_SECS
-                        ),
-                    );
-                } else {
-                    self.toast_keyed(
-                        "whisper-timeout-applied",
-                        NoticeKind::Info,
-                        "已保留配置文件中的自定义本地转写超时",
-                    );
-                }
-            }
+            AppEvent::AsrCancelled { scope, seq } => self.apply_asr_cancelled(scope, seq),
             AppEvent::StartupRecoveryFinished {
                 seq,
                 target_paths,
                 switched_user_dir,
                 result,
-            } => {
-                if seq != self.startup_init_seq || self.fatal_startup_error.is_none() {
-                    return;
-                }
-                self.startup_retrying = false;
-                match result {
-                    Ok(recovered) => {
-                        let recovered = *recovered;
-                        let user_dir_display = target_paths.user_dir.display().to_string();
-                        self.paths = target_paths;
-                        self.storage = recovered.storage;
-                        self.ai = recovered.ai;
-                        self.ai_config = recovered.ai_config;
-                        self.ai_config_sources = recovered.ai_config_sources;
-                        self.selected_whisper_model_tier =
-                            english_storage::WhisperModelTier::infer_from_model_path(
-                                self.ai_config.whisper_cpp_model.as_deref(),
-                            );
-                        self.settings_draft = SettingsDraft::from_config(&self.ai_config);
-                        self.settings_draft
-                            .apply_api_key_source(&self.ai_config_sources);
-                        if let Some(rt) = recovered.runtime {
-                            self.runtime = rt;
-                            self.runtime_ready = true;
-                        }
-                        self.seeded_once = Arc::new(AtomicBool::new(false));
-                        self.initial_route_resolved = false;
-                        self.fatal_startup_error = None;
-                        self.startup_recovery_notice = None;
-                        let rec_now = now_utc_ms();
-                        let rec_boundary = self.current_day_boundary();
-                        let rec_key = rec_boundary.date_key_from_ms(rec_now).unwrap_or_else(|| {
-                            rec_boundary
-                                .date_or_epoch_from_ms(rec_now)
-                                .format("%Y-%m-%d")
-                                .to_string()
-                        });
-                        self.active_study =
-                            crate::state_study_time::ActiveStudyRuntime::new(rec_now, rec_key, 0);
-                        self.logger.info(&format!(
-                            "startup recovery succeeded (user_dir={user_dir_display}, switched={switched_user_dir})"
-                        ));
-                        self.messages.success(if switched_user_dir {
-                            "已切换到新数据目录（本次会话生效），正在加载学习数据"
-                        } else {
-                            "本地数据库已恢复，正在加载学习数据"
-                        });
-                        self.start_normal_background_tasks();
-                    }
-                    Err(err_msg) => {
-                        self.paths = target_paths;
-                        self.logger
-                            .error(&format!("startup recovery failed: {err_msg}"));
-                        self.fatal_startup_error = Some(err_msg);
-                        self.startup_recovery_notice = Some((
-                            false,
-                            "重新初始化失败，请查看上方错误原因或选择其他数据目录。".to_owned(),
-                        ));
-                    }
-                }
-            }
+            } => self.apply_startup_recovery_finished(seq, target_paths, switched_user_dir, result),
             AppEvent::StartupActionNotice { ok, message } => {
                 self.startup_recovery_notice = Some((ok, message));
-            }
-            AppEvent::ExamWordbookScopeApplied {
-                req_seq,
-                slug,
-                result,
-            } => {
-                self.apply_exam_wordbook_scope_applied(req_seq, slug, result);
             }
             AppEvent::StudyActiveTimeFlushed {
                 flushed_deltas,
                 new_totals,
                 error,
-            } => {
-                self.apply_study_active_time_flushed(flushed_deltas, new_totals, error);
-            }
+            } => self.apply_study_active_time_flushed(flushed_deltas, new_totals, error),
             AppEvent::Error {
                 scope,
                 message,
                 retryable,
-            } => {
-                self.logger.error(&format!(
-                    "App error ({scope:?}, retryable={retryable}): {message}"
-                ));
-                self.loading_hint = None;
-                self.shadowing.analysis_loading = false;
-                if scope == ErrorScope::Guided
-                    && let Some(gs) = self.guided.as_mut()
-                {
-                    if gs.speaking_asr_status.is_loading() {
-                        gs.speaking_asr_status = AsyncStatus::Error {
-                            message: message.clone(),
-                            retryable,
-                        };
-                    }
-                    if gs.speaking_ai_status.is_loading() {
-                        gs.speaking_ai_status = AsyncStatus::Error {
-                            message: message.clone(),
-                            retryable,
-                        };
-                    }
-                }
-                if scope == ErrorScope::Ai {
-                    self.ai_status = AsyncStatus::Error {
-                        message: message.clone(),
-                        retryable,
-                    };
-                    self.custom_unit_status = AsyncStatus::Error {
-                        message: message.clone(),
-                        retryable,
-                    };
-                    if self.route == NavRoute::Practice(PracticeTab::MyMaterials) {
-                        self.ai_draft_open = true;
-                    }
-                } else if scope == ErrorScope::Speaking {
-                    self.speaking_status = AsyncStatus::Error {
-                        message: message.clone(),
-                        retryable,
-                    };
-                } else if scope == ErrorScope::Roleplay {
-                    self.roleplay.reply_status = AsyncStatus::Error {
-                        message: message.clone(),
-                        retryable,
-                    };
-                } else if scope == ErrorScope::Export {
-                    self.backup.cancel_flag = None;
-                    self.backup.export_status = AsyncStatus::Error {
-                        message: message.clone(),
-                        retryable,
-                    };
-                } else if scope == ErrorScope::Import {
-                    self.backup.cancel_flag = None;
-                    self.backup.import_status = AsyncStatus::Error {
-                        message: message.clone(),
-                        retryable,
-                    };
-                } else if scope == ErrorScope::AiTest {
-                    self.settings_draft.test_status = AsyncStatus::Error {
-                        message: message.clone(),
-                        retryable,
-                    };
-                } else if scope == ErrorScope::Settings {
-                    // Legacy fallback only; never guess import vs AI-test from import_status.
-                    if self.settings_draft.test_status.is_loading() {
-                        self.settings_draft.test_status = AsyncStatus::Error {
-                            message: message.clone(),
-                            retryable,
-                        };
-                    }
-                } else if scope == ErrorScope::Stats {
-                    self.backup.export_status = AsyncStatus::Error {
-                        message: message.clone(),
-                        retryable,
-                    };
-                }
-                self.last_error = Some((scope, message.clone(), retryable));
-                self.messages.error(message);
+            } => self.apply_shell_error(scope, message, retryable),
+        }
+    }
+
+    pub(crate) fn apply_shell_snapshot_loaded(&mut self, snap: AppSnapshot) {
+        if snap.refresh_id < self.last_applied_full_refresh_id {
+            // Out-of-order stale snapshot: do not overwrite state, but count delivery for
+            // callers awaiting completion counts (`snapshot_seq`).
+            self.snapshot_seq = self.snapshot_seq.saturating_add(1);
+            return;
+        }
+        self.last_applied_full_refresh_id = snap.refresh_id;
+        self.loading_hint = None;
+
+        // Fan out domain slices to each sole-owner domain handler
+        self.apply_practice_snapshot_slice(
+            snap.materials,
+            snap.segments_by_material,
+            snap.speaking_sessions,
+            snap.phoneme_progress,
+            snap.phoneme_confusions,
+            snap.phonetics_diagnostics,
+            snap.shadowing_attempts,
+        );
+        self.apply_lexicon_snapshot_slice(
+            snap.items,
+            snap.cards,
+            snap.card_counts_by_item,
+            snap.lexicon_count,
+        );
+        self.apply_mistakes_snapshot_slice(snap.mistakes);
+        self.apply_wordbook_snapshot_slice(
+            snap.wordbooks,
+            snap.active_wordbook_progress,
+            snap.active_wordbook_batch,
+            snap.word_states,
+        );
+        self.apply_curriculum_snapshot_slice(snap.curriculum_units, snap.unit_progress);
+        self.apply_roleplay_snapshot_slice(snap.dialogue_sessions);
+        self.apply_settings_snapshot_slice(
+            snap.ecdict_attached,
+            snap.ecdict_entry_count,
+            snap.ecdict_notice,
+        );
+
+        // Cross-domain shell aggregates & active-study runtime
+        self.reviews = snap.reviews;
+        self.plan = snap.plan;
+        self.stats = snap.stats;
+        self.active_study.merge_snapshot_days(
+            snap.study_active_days
+                .into_iter()
+                .map(|day| (day.study_day, day.active_ms)),
+        );
+
+        // Profile timestamp fence & initial route resolution
+        self.apply_profile_snapshot_slice(snap.profile);
+        if !self.initial_route_resolved {
+            self.initial_route_resolved = true;
+            if !self.onboarding_completed && self.route == NavRoute::Learn {
+                self.route = NavRoute::Onboarding;
+                self.v1_upgrade_banner = snap.has_v1_history;
             }
         }
+
+        // Post-snapshot domain defaults & queue synchronization
+        self.roleplay
+            .ensure_default_scenario(self.profile.cefr_level);
+        self.sync_practice_defaults_after_full_snapshot();
+        self.sync_wordbook_quiz_for_current();
+        self.sync_review_queue_after_cards_snapshot();
+        self.prune_guided_recall_to_existing_cards();
+        self.snapshot_seq = self.snapshot_seq.saturating_add(1);
+    }
+
+    fn apply_shell_cards_and_stats_refreshed(&mut self, snap: CardsAndStatsSnapshot) {
+        if snap.refresh_id < self.last_applied_cards_refresh_id {
+            return;
+        }
+        self.last_applied_cards_refresh_id = snap.refresh_id;
+        self.apply_lexicon_cards_snapshot_slice(snap.items, snap.cards, snap.card_counts_by_item);
+        self.reviews = snap.reviews;
+        self.plan = snap.plan;
+        // `unresolved_mistakes_by_error_type` is owned by the mistakes pipeline
+        // (`MistakeEvent::Refreshed` / `SnapshotLoaded`); `refresh_cards_and_stats` does not
+        // query mistakes so we preserve the already-applied mistake counts here.
+        let unresolved_mistakes_by_error_type =
+            std::mem::take(&mut self.stats.unresolved_mistakes_by_error_type);
+        self.stats = snap.stats;
+        self.stats.unresolved_mistakes_by_error_type = unresolved_mistakes_by_error_type;
+        self.apply_practice_cards_snapshot_slice(snap.speaking_sessions);
+        self.sync_review_queue_after_cards_snapshot();
+        self.prune_guided_recall_to_existing_cards();
+    }
+
+    fn apply_startup_recovery_finished(
+        &mut self,
+        seq: u64,
+        target_paths: AppPaths,
+        switched_user_dir: bool,
+        result: Result<Box<RecoveredStartup>, String>,
+    ) {
+        if seq != self.startup_init_seq || self.fatal_startup_error.is_none() {
+            return;
+        }
+        self.startup_retrying = false;
+        match result {
+            Ok(recovered) => {
+                let recovered = *recovered;
+                let user_dir_display = target_paths.user_dir.display().to_string();
+                self.paths = target_paths;
+                self.storage = recovered.storage;
+                self.ai = recovered.ai;
+                self.settings.ai_config = recovered.ai_config;
+                self.settings.ai_config_sources = recovered.ai_config_sources;
+                self.settings.selected_whisper_model_tier =
+                    english_storage::WhisperModelTier::infer_from_model_path(
+                        self.settings.ai_config.whisper_cpp_model.as_deref(),
+                    );
+                self.settings.settings_draft = SettingsDraft::from_config(&self.settings.ai_config);
+                self.settings
+                    .settings_draft
+                    .apply_api_key_source(&self.settings.ai_config_sources);
+                if let Some(rt) = recovered.runtime {
+                    self.runtime = rt;
+                    self.runtime_ready = true;
+                }
+                self.seeded_once = Arc::new(AtomicBool::new(false));
+                self.initial_route_resolved = false;
+                self.fatal_startup_error = None;
+                self.startup_recovery_notice = None;
+                let rec_now = now_utc_ms();
+                let rec_boundary = self.current_day_boundary();
+                let rec_key = rec_boundary.date_key_from_ms(rec_now).unwrap_or_else(|| {
+                    rec_boundary
+                        .date_or_epoch_from_ms(rec_now)
+                        .format("%Y-%m-%d")
+                        .to_string()
+                });
+                self.active_study =
+                    crate::state_study_time::ActiveStudyRuntime::new(rec_now, rec_key, 0);
+                self.logger.info(&format!(
+                    "startup recovery succeeded (user_dir={user_dir_display}, switched={switched_user_dir})"
+                ));
+                self.messages.success(if switched_user_dir {
+                    "已切换到新数据目录（本次会话生效），正在加载学习数据"
+                } else {
+                    "本地数据库已恢复，正在加载学习数据"
+                });
+                self.start_normal_background_tasks();
+            }
+            Err(err_msg) => {
+                self.paths = target_paths;
+                self.logger
+                    .error(&format!("startup recovery failed: {err_msg}"));
+                self.fatal_startup_error = Some(err_msg);
+                self.startup_recovery_notice = Some((
+                    false,
+                    "重新初始化失败，请查看上方错误原因或选择其他数据目录。".to_owned(),
+                ));
+            }
+        }
+    }
+
+    fn apply_shell_error(&mut self, scope: ErrorScope, message: String, retryable: bool) {
+        self.logger.error(&format!(
+            "App error ({scope:?}, retryable={retryable}): {message}"
+        ));
+        self.loading_hint = None;
+        self.practice.shadowing.analysis_loading = false;
+        match scope {
+            ErrorScope::Guided => self.handle_curriculum_guided_error(&message, retryable),
+            ErrorScope::Ai => self.handle_lexicon_ai_error(&message, retryable),
+            ErrorScope::CustomUnit => self.handle_curriculum_custom_unit_error(&message, retryable),
+            ErrorScope::Speaking => self.handle_practice_error(scope, &message, retryable),
+            ErrorScope::Roleplay => self.handle_roleplay_error(&message, retryable),
+            ErrorScope::Export | ErrorScope::Import | ErrorScope::Stats => {
+                self.handle_backup_error(scope, &message, retryable);
+            }
+            ErrorScope::AiTest | ErrorScope::Settings => {
+                self.handle_settings_error(scope, &message, retryable);
+            }
+            _ => {}
+        }
+        self.last_error = Some((scope, message.clone(), retryable));
+        self.messages.error(message);
     }
 
     pub fn refresh_all(&mut self) {
@@ -2880,7 +1404,7 @@ impl AppState {
         }
 
         let day_boundary = self.current_day_boundary();
-        let initial_exam_scopes = self.exam_wordbook_scopes.clone();
+        let initial_exam_scopes = self.wordbook.exam_wordbook_scopes.clone();
         self.runtime.spawn(async move {
             let res = tokio::task::spawn_blocking(move || -> Result<AppSnapshot, String> {
                 let mut st = storage.lock().map_err(|e| e.to_string())?;
@@ -3136,445 +1660,87 @@ impl AppState {
         });
     }
 
-    pub fn create_text_material(&mut self, title: String, raw_text: String) {
-        let title = title.trim().to_owned();
-        let raw_text = raw_text.trim().to_owned();
-        if raw_text.is_empty() {
-            self.last_error = Some((ErrorScope::Reader, "正文内容不能为空".to_owned(), false));
-            self.messages.warning("请先输入或粘贴文章正文");
-            return;
-        }
-        let title = if title.is_empty() {
-            "未命名文章".to_owned()
-        } else {
-            title
-        };
-        let now_ms = now_utc_ms();
-        let mat = Material {
-            id: Uuid::new_v4(),
-            title,
-            source_type: MaterialSourceType::Article,
-            source_uri: None,
-            raw_text: Some(raw_text),
-            audio_path: None,
-            duration_ms: None,
-            created_at: now_ms,
-            updated_at: now_ms,
-        };
-        self.insert_material_async(mat);
+    pub fn stage_profile(&self) -> StageProfile {
+        StageProfile::for_level(self.profile.cefr_level)
     }
 
-    pub fn import_text_file(&mut self, path: &Path) {
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-        let path = path.to_path_buf();
-
-        self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> Result<Material, String> {
-                let raw_text = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("读取文件失败 {}: {e}", path.display()))?;
-                let title = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("导入文章")
-                    .to_owned();
-                let now_ms = now_utc_ms();
-                let mat = Material {
-                    id: Uuid::new_v4(),
-                    title,
-                    source_type: MaterialSourceType::Article,
-                    source_uri: Some(path.to_string_lossy().into_owned()),
-                    raw_text: Some(raw_text),
-                    audio_path: None,
-                    duration_ms: None,
-                    created_at: now_ms,
-                    updated_at: now_ms,
-                };
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                st.insert_material(&mat).map_err(|e| e.to_string())?;
-                Ok(mat)
-            })
-            .await;
-
-            match res {
-                Ok(Ok(mat)) => {
-                    let _ = tx.send(AppEvent::MaterialCreated(mat));
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Reader,
-                        message,
-                        retryable: false,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Reader,
-                        message: e.to_string(),
-                        retryable: false,
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    fn insert_material_async(&self, mat: Material) {
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-
-        self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> Result<Material, String> {
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                st.insert_material(&mat).map_err(|e| e.to_string())?;
-                Ok(mat)
-            })
-            .await;
-            match res {
-                Ok(Ok(mat)) => {
-                    let _ = tx.send(AppEvent::MaterialCreated(mat));
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Reader,
-                        message,
-                        retryable: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Reader,
-                        message: e.to_string(),
-                        retryable: true,
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    pub fn set_reader_selection(&mut self, text: String, context: String) {
-        let trimmed = text.trim().to_owned();
-        if trimmed.is_empty() {
-            self.selection_popover_open = false;
-            return;
-        }
-        let ctx = if context.trim().is_empty() {
-            trimmed.clone()
-        } else {
-            context.trim().to_owned()
-        };
-        self.selected_text = trimmed.clone();
-        self.selected_context = ctx;
-        self.draft_source_material_id = self.active_material_id;
-        self.draft_card_type = infer_card_type(&trimmed);
-        self.selection_popover_open = true;
-    }
-
-    pub fn add_selected_to_vocab(&mut self) {
-        let text = self.selected_text.trim().to_owned();
-        if text.is_empty() {
-            return;
-        }
-        let card_type = infer_card_type(&text);
-        let kind = match card_type {
-            CardType::Word => ItemKind::Word,
-            _ => ItemKind::Sentence,
-        };
-        let item = Item {
-            id: Uuid::new_v4(),
-            kind,
-            text,
-            translation: None,
-            note: Some(self.selected_context.clone()).filter(|s| !s.is_empty()),
-            source_material_id: self.active_material_id,
-            source_segment_id: None,
-            tags: Some("reader".to_owned()),
-            created_at: now_utc_ms(),
-        };
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-        self.selection_popover_open = false;
-
-        self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> Result<Item, String> {
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                st.insert_item(&item).map_err(|e| e.to_string())?;
-                Ok(item)
-            })
-            .await;
-            match res {
-                Ok(Ok(item)) => {
-                    let _ = tx.send(AppEvent::ItemSaved {
-                        item,
-                        message: "已加入词句库".to_owned(),
-                    });
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Reader,
-                        message,
-                        retryable: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Reader,
-                        message: e.to_string(),
-                        retryable: true,
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    pub fn prepare_draft_from_selection(&mut self) {
-        let text = self.selected_text.trim().to_owned();
-        if text.is_empty() {
-            return;
-        }
-        let ct = infer_card_type(&text);
-        self.draft_card_type = ct;
-        self.draft_source_material_id = self.active_material_id;
-        match ct {
-            CardType::Word => {
-                self.draft_front_edit = TextEdit::new(&text);
-                self.draft_back_edit = TextEdit::default();
-            }
-            _ => {
-                self.draft_front_edit = TextEdit::default();
-                self.draft_back_edit = TextEdit::new(&text);
+    pub fn estimated_vocab(&self) -> i32 {
+        let mut known = 0i32;
+        let mut learning = 0i32;
+        for s in self.word_states().values() {
+            match s.state {
+                WordFamiliarity::Known => known += 1,
+                WordFamiliarity::Learning => learning += 1,
+                _ => {}
             }
         }
-        self.draft_translation_edit = TextEdit::default();
-        self.draft_note_edit = TextEdit::new(&self.selected_context);
-        self.ai_draft_open = true;
-        self.selection_popover_open = false;
+        let baseline = self
+            .profile
+            .placement_vocab_est
+            .or(Some(self.profile.cefr_level.baseline_vocab_est()));
+        estimate_vocab_from_counts(known, learning, baseline)
     }
 
-    pub fn close_ai_explain_panel(&mut self) {
-        self.ai_draft_guard.invalidate();
-        self.ai_draft_open = false;
-        self.ai_status = AsyncStatus::Idle;
-        self.pending_ai_retry = None;
-    }
-
-    pub fn request_ai_for_selection(&mut self) {
-        let text = self.selected_text.trim().to_owned();
-        if text.is_empty() {
-            return;
-        }
-        let ctx = if self.selected_context.trim().is_empty() {
-            text.clone()
-        } else {
-            self.selected_context.trim().to_owned()
-        };
-        let is_word = infer_card_type(&text) == CardType::Word;
-        self.selection_popover_open = false;
-        if is_word {
-            self.request_ai_explain_word(text, ctx);
-        } else {
-            self.request_ai_split_sentence(text);
-        }
-    }
-
-    pub fn request_ai_explain_word(&mut self, word: String, context: String) {
-        self.pending_ai_retry = Some(PendingAiRetry {
-            is_word: true,
-            text: word.clone(),
-            context: context.clone(),
-        });
-        self.ai_status = AsyncStatus::Loading(format!("正在解释单词 \"{word}\"..."));
-        self.ai_draft_open = true;
-        let req_seq = self.ai_draft_guard.begin();
-
-        let ai = Arc::clone(&self.ai);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-
-        self.runtime.spawn(async move {
-            match ai.explain_word(&word, &context).await {
-                Ok(result) => {
-                    let _ = tx.send(AppEvent::AiWordExplained {
-                        word,
-                        context,
-                        result,
-                        request_seq: req_seq,
-                    });
-                }
-                Err(err) => {
-                    let _ = tx.send(AppEvent::AiDraftRequestFailed {
-                        request_seq: req_seq,
-                        message: err.to_string(),
-                        retryable: err.is_retryable(),
-                    });
+    pub fn open_practice(&mut self, tab: PracticeTab) {
+        self.navigate(NavRoute::Practice(tab));
+        match tab {
+            PracticeTab::Phonetics => {
+                self.ensure_phonetics_audio_extracted();
+            }
+            PracticeTab::GradedReader => {
+                if self.practice.graded_reader_unit_id.is_none() {
+                    self.practice.graded_reader_unit_id =
+                        self.recommended_unit().map(|u| u.id.clone());
+                    self.practice.graded_reader_show_translation =
+                        self.stage_profile().show_translation_default;
                 }
             }
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    pub fn request_ai_split_sentence(&mut self, sentence: String) {
-        self.pending_ai_retry = Some(PendingAiRetry {
-            is_word: false,
-            text: sentence.clone(),
-            context: sentence.clone(),
-        });
-        self.ai_status = AsyncStatus::Loading("正在拆分句子...".to_owned());
-        self.ai_draft_open = true;
-        let req_seq = self.ai_draft_guard.begin();
-
-        let ai = Arc::clone(&self.ai);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-
-        self.runtime.spawn(async move {
-            match ai.split_sentence(&sentence).await {
-                Ok(result) => {
-                    let _ = tx.send(AppEvent::AiSentenceSplit {
-                        sentence,
-                        result,
-                        request_seq: req_seq,
-                    });
-                }
-                Err(err) => {
-                    let _ = tx.send(AppEvent::AiDraftRequestFailed {
-                        request_seq: req_seq,
-                        message: err.to_string(),
-                        retryable: err.is_retryable(),
-                    });
+            PracticeTab::Listening => {
+                if self.practice.graded_listening.unit_id.is_none() {
+                    let stage = self.stage_profile();
+                    self.practice.graded_listening.unit_id =
+                        self.recommended_unit().map(|u| u.id.clone());
+                    self.practice.graded_listening.drill_mode = stage.listening_drill;
+                    self.set_listening_material_rate(stage.default_rate as f32);
                 }
             }
-            if let Some(w) = waker {
-                w();
+            PracticeTab::Wordbook => {
+                if let Some(wb_id) = self.profile.active_wordbook_id.clone() {
+                    self.load_wordbook_batch(wb_id, self.profile.daily_new_words as usize);
+                }
             }
-        });
-    }
-
-    pub fn retry_last_ai(&mut self) {
-        if let Some(req) = self.pending_ai_retry.clone() {
-            if req.is_word {
-                self.request_ai_explain_word(req.text, req.context);
-            } else {
-                self.request_ai_split_sentence(req.text);
+            PracticeTab::Speaking => {
+                self.roleplay
+                    .ensure_default_scenario(self.profile.cefr_level);
+            }
+            PracticeTab::MyMaterials => {
+                self.lexicon.reader_lookup_popover = None;
             }
         }
     }
 
-    /// Explicitly persists the user-edited draft as an `Item` and `Card` (edit-before-save).
-    pub fn save_draft_as_item_and_card(&mut self) {
-        let front = self.draft_front_edit.text.trim().to_owned();
-        let back = self.draft_back_edit.text.trim().to_owned();
-        let translation = {
-            let t = self.draft_translation_edit.text.trim();
-            (!t.is_empty()).then(|| t.to_owned())
-        };
-        let note = {
-            let n = self.draft_note_edit.text.trim();
-            (!n.is_empty()).then(|| n.to_owned())
-        };
-        let item_text = if !self.selected_text.trim().is_empty() {
-            self.selected_text.trim().to_owned()
-        } else if !front.is_empty() {
-            front.clone()
-        } else {
-            back.clone()
-        };
-        if item_text.is_empty() || (front.is_empty() && back.is_empty()) {
-            self.messages.warning("请填写卡片正面和背面内容后再保存");
-            return;
-        }
-        let card_type = self.draft_card_type;
-        let kind = match card_type {
-            CardType::Word => ItemKind::Word,
-            CardType::Sentence => ItemKind::Sentence,
-            CardType::Listening => ItemKind::ListeningClip,
-            CardType::Speaking => ItemKind::SpeakingPrompt,
-        };
-        let now_ms = now_utc_ms();
-        let item = Item {
-            id: Uuid::new_v4(),
-            kind,
-            text: item_text,
-            translation,
-            note,
-            source_material_id: self.draft_source_material_id.or(self.active_material_id),
-            source_segment_id: None,
-            tags: Some("reader".to_owned()),
-            created_at: now_ms,
-        };
-        let card = Card {
-            id: Uuid::new_v4(),
-            item_id: item.id,
-            card_type,
-            front,
-            back,
-            due: now_ms,
-            stability: 0.0,
-            difficulty: 0.0,
-            reps: 0,
-            lapses: 0,
-            last_review: None,
-            created_at: now_ms,
-        };
+    pub fn open_library(&mut self, tab: LibraryTab) {
+        self.library_tab = tab;
+        self.navigate(NavRoute::Library);
+    }
 
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-
-        self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> Result<(Item, Card), String> {
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                st.insert_item(&item).map_err(|e| e.to_string())?;
-                st.insert_card(&card).map_err(|e| e.to_string())?;
-                Ok((item, card))
-            })
-            .await;
-            match res {
-                Ok(Ok((item, card))) => {
-                    let _ = tx.send(AppEvent::CardSaved { item, card });
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Reader,
-                        message,
-                        retryable: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Reader,
-                        message: e.to_string(),
-                        retryable: true,
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
+    pub fn open_growth(&mut self, tab: GrowthTab) {
+        self.growth_tab = tab;
+        self.navigate(NavRoute::GrowthSettings);
     }
 
     pub fn navigate(&mut self, route: NavRoute) {
         if self.route != route {
-            self.asr_shadowing.cancel();
+            self.practice.asr_shadowing.cancel();
         }
-        let warmup_recording = self.guided.as_ref().is_some_and(|g| g.recall.is_recording);
+        let warmup_recording = self
+            .curriculum
+            .guided
+            .as_ref()
+            .is_some_and(|g| g.recall.is_recording);
         if self.route != route
-            && (self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording
-                || self.speaking_is_recording
+            && (self.practice.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording
+                || self.practice.speaking_is_recording
                 || self.review.recall.is_recording
                 || warmup_recording
                 || self.recording_owner.is_some())
@@ -3583,12 +1749,12 @@ impl AppState {
                 hybrid.audio_mut().cancel_recording();
             }
             let prev_owner = self.recording_owner.take();
-            if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
-                self.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
-                self.shadowing.recording_elapsed_ms = 0;
+            if self.practice.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
+                self.practice.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
+                self.practice.shadowing.recording_elapsed_ms = 0;
             }
-            self.speaking_is_recording = false;
-            self.speaking_recording_elapsed_ms = 0;
+            self.practice.speaking_is_recording = false;
+            self.practice.speaking_recording_elapsed_ms = 0;
             self.review.recall.is_recording = false;
             self.review.recall.recording_elapsed_ms = 0;
             let mut aborted_recall_paths = Vec::new();
@@ -3607,8 +1773,12 @@ impl AppState {
                 && let Some(p) = self.review.recall.last_recording_path.take()
             {
                 aborted_recall_paths.push(p);
+            } else if prev_owner == Some(RecordingOwner::SpeakingPractice)
+                && let Some(p) = self.practice.speaking_last_audio_path.take()
+            {
+                aborted_recall_paths.push(p);
             }
-            if let Some(gs) = self.guided.as_mut() {
+            if let Some(gs) = self.curriculum.guided.as_mut() {
                 gs.recall.is_recording = false;
                 gs.recall.recording_elapsed_ms = 0;
                 if prev_owner
@@ -3638,7 +1808,7 @@ impl AppState {
         }
         if queue.is_empty() {
             let now_ms = now_utc_ms();
-            for c in &self.cards {
+            for c in &self.lexicon.cards {
                 if (c.due <= now_ms || c.reps == 0) && seen.insert(c.id) {
                     queue.push(c.clone());
                 }
@@ -3651,10 +1821,10 @@ impl AppState {
         let now_ms = now_utc_ms();
         let effects = {
             let ctx = crate::review::RecallContext {
-                items: &self.items,
-                cards: &self.cards,
-                builtin_lexicon: &self.builtin_lexicon,
-                curriculum_units: &self.curriculum_units,
+                items: &self.lexicon.items,
+                cards: &self.lexicon.cards,
+                builtin_lexicon: &self.lexicon.builtin_lexicon,
+                curriculum_units: &self.curriculum.curriculum_units,
                 current_unit_id: None,
                 desired_retention: self.profile.effective_desired_retention(),
                 now_ms,
@@ -3675,10 +1845,10 @@ impl AppState {
         let now_ms = now_utc_ms();
         let effects = {
             let ctx = crate::review::RecallContext {
-                items: &self.items,
-                cards: &self.cards,
-                builtin_lexicon: &self.builtin_lexicon,
-                curriculum_units: &self.curriculum_units,
+                items: &self.lexicon.items,
+                cards: &self.lexicon.cards,
+                builtin_lexicon: &self.lexicon.builtin_lexicon,
+                curriculum_units: &self.curriculum.curriculum_units,
                 current_unit_id: None,
                 desired_retention: self.profile.effective_desired_retention(),
                 now_ms,
@@ -3692,521 +1862,10 @@ impl AppState {
         );
     }
 
-    pub fn select_vocab_item(&mut self, item_id: Uuid) {
-        self.selected_vocab_item_id = Some(item_id);
-        if let Some(item) = self.items.iter().find(|i| i.id == item_id) {
-            self.vocab_translation_edit =
-                TextEdit::new(item.translation.as_deref().unwrap_or_default());
-            self.vocab_note_edit = TextEdit::new(item.note.as_deref().unwrap_or_default());
-            self.vocab_manual_card_type = match item.kind {
-                ItemKind::Word => CardType::Word,
-                ItemKind::Sentence => CardType::Sentence,
-                ItemKind::ListeningClip => CardType::Listening,
-                ItemKind::SpeakingPrompt => CardType::Speaking,
-            };
-        }
-    }
-
-    pub fn save_selected_vocab_annotation(&mut self) {
-        let Some(item_id) = self.selected_vocab_item_id else {
-            return;
-        };
-        let translation = {
-            let t = self.vocab_translation_edit.text.trim();
-            (!t.is_empty()).then(|| t.to_owned())
-        };
-        let note = {
-            let n = self.vocab_note_edit.text.trim();
-            (!n.is_empty()).then(|| n.to_owned())
-        };
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-
-        self.runtime.spawn(async move {
-            let t_clone = translation.clone();
-            let n_clone = note.clone();
-            let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                st.update_item_annotation(item_id, t_clone.as_deref(), n_clone.as_deref())
-                    .map_err(|e| e.to_string())
-            })
-            .await;
-            match res {
-                Ok(Ok(())) => {
-                    let _ = tx.send(AppEvent::VocabUpdated {
-                        item_id,
-                        translation,
-                        note,
-                    });
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Vocabulary,
-                        message,
-                        retryable: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Vocabulary,
-                        message: e.to_string(),
-                        retryable: true,
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    pub fn create_card_for_selected_vocab(&mut self) {
-        let Some(item) = self
-            .selected_vocab_item_id
-            .and_then(|id| self.items.iter().find(|i| i.id == id))
-            .cloned()
-        else {
-            return;
-        };
-        let card_type = self.vocab_manual_card_type;
-        let now_ms = now_utc_ms();
-        let (front, back) = match card_type {
-            CardType::Sentence => (
-                item.translation
-                    .clone()
-                    .unwrap_or_else(|| "请回忆英文表达".to_owned()),
-                item.text.clone(),
-            ),
-            _ => (
-                item.text.clone(),
-                item.translation
-                    .clone()
-                    .or_else(|| item.note.clone())
-                    .unwrap_or_else(|| item.text.clone()),
-            ),
-        };
-        let card = Card {
-            id: Uuid::new_v4(),
-            item_id: item.id,
-            card_type,
-            front,
-            back,
-            due: now_ms,
-            stability: 0.0,
-            difficulty: 0.0,
-            reps: 0,
-            lapses: 0,
-            last_review: None,
-            created_at: now_ms,
-        };
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-
-        self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> Result<(Item, Card), String> {
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                st.insert_card(&card).map_err(|e| e.to_string())?;
-                Ok((item, card))
-            })
-            .await;
-            match res {
-                Ok(Ok((item, card))) => {
-                    let _ = tx.send(AppEvent::CardSaved { item, card });
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Vocabulary,
-                        message,
-                        retryable: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Vocabulary,
-                        message: e.to_string(),
-                        retryable: true,
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    pub fn filtered_vocab_items(&self) -> Vec<&Item> {
-        let needle = self.vocab_tag_edit.text.trim().to_ascii_lowercase();
-        self.items
-            .iter()
-            .filter(|item| {
-                let kind_ok = self.vocab_kind_filter.is_none_or(|k| item.kind == k);
-                let tag_ok = needle.is_empty()
-                    || item
-                        .tags
-                        .as_deref()
-                        .is_some_and(|t| t.to_ascii_lowercase().contains(&needle));
-                kind_ok && tag_ok
-            })
-            .collect()
-    }
-
-    pub fn import_audio_and_subtitles(
-        &mut self,
-        title: String,
-        audio_src: PathBuf,
-        subtitle_src: PathBuf,
-    ) {
-        let storage = Arc::clone(&self.storage);
-        let paths = self.paths.clone();
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-        self.loading_hint = Some("正在导入音频与字幕...".to_owned());
-
-        self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(
-                move || -> Result<(Material, Vec<Segment>, PathBuf), String> {
-                    let sub_raw = std::fs::read_to_string(&subtitle_src)
-                        .map_err(|e| format!("读取字幕失败 {}: {e}", subtitle_src.display()))?;
-                    let mat_id = Uuid::new_v4();
-                    let segments = parse_subtitles(mat_id, &sub_raw)
-                        .map_err(|e| format!("字幕解析失败: {e}"))?;
-                    let copied_audio = paths
-                        .copy_audio_into_app_dir(&audio_src)
-                        .map_err(|e| format!("复制音频失败 {}: {e}", audio_src.display()))?;
-                    let duration_ms = segments.last().map(|s| s.end_ms).unwrap_or(0);
-                    let final_title = if title.trim().is_empty() {
-                        audio_src
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("听力材料")
-                            .to_owned()
-                    } else {
-                        title.trim().to_owned()
-                    };
-                    let now_ms = now_utc_ms();
-                    let mat = Material {
-                        id: mat_id,
-                        title: final_title,
-                        source_type: MaterialSourceType::Audio,
-                        source_uri: Some(audio_src.to_string_lossy().into_owned()),
-                        raw_text: None,
-                        audio_path: Some(copied_audio.to_string_lossy().into_owned()),
-                        duration_ms: Some(duration_ms),
-                        created_at: now_ms,
-                        updated_at: now_ms,
-                    };
-
-                    let st = storage.lock().map_err(|e| e.to_string())?;
-                    st.insert_material(&mat).map_err(|e| e.to_string())?;
-                    st.replace_segments(mat_id, &segments)
-                        .map_err(|e| e.to_string())?;
-                    Ok((mat, segments, copied_audio))
-                },
-            )
-            .await;
-
-            match res {
-                Ok(Ok((material, segments, copied_audio))) => {
-                    let _ = tx.send(AppEvent::ListeningImported {
-                        material,
-                        segments,
-                        copied_audio,
-                    });
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Listening,
-                        message,
-                        retryable: false,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Listening,
-                        message: e.to_string(),
-                        retryable: false,
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    pub fn select_listening_material(&mut self, material_id: Uuid) {
-        // Never autoplay on selection; playback is strictly user-triggered.
-        self.listening_material_id = Some(material_id);
-        self.listening_active_segment_id = None;
-        self.listening_dictating_segment_id = None;
-        self.listening_position_ms = 0;
-        self.listening_is_playing = false;
-        if let Some(mat) = self.materials.iter().find(|m| m.id == material_id) {
-            self.listening_duration_ms = mat.duration_ms.unwrap_or(0).max(0) as u64;
-        }
-        if let Some(segs) = self.segments_by_material.get(&material_id) {
-            self.listening_segments = segs.clone();
-        } else {
-            self.listening_segments.clear();
-            let storage = Arc::clone(&self.storage);
-            let tx = self.event_tx.clone();
-            let waker = self.waker.clone();
-            self.runtime.spawn(async move {
-                let res = tokio::task::spawn_blocking(move || {
-                    let st = storage.lock().map_err(|e| e.to_string())?;
-                    st.segments_by_material(material_id)
-                        .map_err(|e| e.to_string())
-                })
-                .await;
-                if let Ok(Ok(segments)) = res {
-                    let _ = tx.send(AppEvent::SegmentsLoaded {
-                        material_id,
-                        segments,
-                    });
-                    if let Some(w) = waker {
-                        w();
-                    }
-                }
-            });
-        }
-    }
-
-    pub fn play_listening_segment(&mut self, segment_id: Uuid) {
-        let Some(mat_id) = self.listening_material_id else {
-            return;
-        };
-        let Some(mat) = self.materials.iter().find(|m| m.id == mat_id) else {
-            return;
-        };
-        let Some(audio_path) = mat.audio_path.as_deref() else {
-            self.messages.warning("当前材料未关联音频文件");
-            return;
-        };
-        let Some(seg) = self
-            .listening_segments
-            .iter()
-            .find(|s| s.id == segment_id)
-            .cloned()
-        else {
-            return;
-        };
-
-        self.listening_active_segment_id = Some(segment_id);
-        let path = PathBuf::from(audio_path);
-        self.stop_local_tts();
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            let audio = hybrid.audio_mut();
-            let need_load = audio.current_path() != Some(path.as_path());
-            if need_load && let Err(e) = audio.load_audio(&path) {
-                self.last_error = Some((ErrorScope::Listening, e.to_string(), false));
-                self.messages.error(e.to_string());
-                return;
-            }
-            audio.set_rate(f64::from(self.listening_material_rate));
-            audio.play_segment(
-                seg.start_ms.max(0) as u64,
-                seg.end_ms.max(0) as u64,
-                self.listening_loop,
-            );
-            self.listening_is_playing = true;
-            self.listening_position_ms = seg.start_ms.max(0) as u64;
-        }
-    }
-
-    pub fn toggle_listening_play_pause(&mut self) {
-        let mut started_file = false;
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            let audio = hybrid.audio_mut();
-            if audio.is_playing() {
-                audio.pause();
-                self.listening_is_playing = false;
-            } else if audio.current_path().is_some() {
-                audio.play();
-                self.listening_is_playing = true;
-                started_file = true;
-            }
-        }
-        if started_file {
-            self.stop_local_tts();
-        }
-    }
-
     /// Local day boundary for study stats, streak, heatmap, daily goal, and mistake cross-day rules.
     pub fn current_day_boundary(&self) -> english_core::DayBoundary {
         let offset_secs = chrono::Local::now().offset().local_minus_utc();
         english_core::DayBoundary::new(offset_secs, self.profile.effective_day_rollover_hour())
-    }
-
-    /// Adjusts listening material playback rate only (never modifies TTS rate).
-    pub fn set_listening_material_rate(&mut self, rate: f32) {
-        let clamped = rate.clamp(0.5, 1.5);
-        self.listening_material_rate = clamped;
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.audio_mut().set_rate(f64::from(clamped));
-        }
-    }
-
-    pub fn commit_listening_material_rate_preference(&mut self, rate: f32) {
-        let rounded = (rate.clamp(0.5, 1.5) * 100.0).round() / 100.0;
-        self.set_listening_material_rate(rounded);
-        let rounded_f64 = f64::from(rounded);
-        if (self.profile.listening_material_rate - rounded_f64).abs() < 1e-4 {
-            return;
-        }
-        let mut prof = self.profile.clone();
-        prof.listening_material_rate = rounded_f64;
-        prof.updated_at = now_utc_ms();
-        self.profile.listening_material_rate = rounded_f64;
-        self.save_learner_profile_opts(
-            prof,
-            false,
-            Some(format!("已保存听力材料语速 {:.2}×", rounded_f64)),
-            false,
-        );
-    }
-
-    pub fn set_listening_loop(&mut self, looping: bool) {
-        self.listening_loop = looping;
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.audio_mut().set_loop_segment(looping);
-        }
-    }
-
-    pub fn seek_listening_ms(&mut self, ms: i64) {
-        let target = ms.max(0) as u64;
-        self.listening_position_ms = target;
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            hybrid.audio_mut().seek(target);
-        }
-    }
-
-    pub fn submit_listening_dictation(&mut self, segment_id: Uuid, attempt: String) {
-        let Some(mat_id) = self.listening_material_id else {
-            return;
-        };
-        let Some(mat) = self.materials.iter().find(|m| m.id == mat_id).cloned() else {
-            return;
-        };
-        let Some(seg) = self
-            .listening_segments
-            .iter()
-            .find(|s| s.id == segment_id)
-            .cloned()
-        else {
-            return;
-        };
-
-        self.listening_dictation_last_attempt
-            .insert(segment_id, attempt.clone());
-        let diff = compare_dictation(&seg.text, &attempt);
-        if diff.passed {
-            self.listening_segment_status
-                .insert(segment_id, SegmentPracticeStatus::Passed);
-            self.messages.success("听写正确！");
-            return;
-        }
-
-        let audio_path = mat.audio_path.clone().unwrap_or_default();
-        let front_json = match (ListeningCardFront {
-            material_id: mat.id,
-            segment_id: Some(seg.id),
-            audio_path,
-            start_ms: seg.start_ms.max(0) as u64,
-            end_ms: seg.end_ms.max(0) as u64,
-        })
-        .to_json()
-        {
-            Ok(j) => j,
-            Err(e) => {
-                self.messages.error(e.to_string());
-                return;
-            }
-        };
-
-        let now_ms = now_utc_ms();
-        let listening_mistake = crate::state_mistakes::new_mistake(
-            attempt,
-            seg.text.clone(),
-            Some("听写错误".to_owned()),
-            MistakeSource::Listening,
-            Some(mat.id),
-            None,
-            None,
-            None,
-            now_ms,
-        );
-        self.capture_mistake_async(listening_mistake, None, Some(segment_id));
-
-        let item = Item {
-            id: Uuid::new_v4(),
-            kind: ItemKind::ListeningClip,
-            text: seg.text.clone(),
-            translation: seg.translation.clone(),
-            note: Some(format!("听写缺失: {}", diff.missing_words.join(", "))),
-            source_material_id: Some(mat.id),
-            source_segment_id: Some(seg.id),
-            tags: Some("listening".to_owned()),
-            created_at: now_ms,
-        };
-        let card = Card {
-            id: Uuid::new_v4(),
-            item_id: item.id,
-            card_type: CardType::Listening,
-            front: front_json,
-            back: seg.text,
-            due: now_ms,
-            stability: 0.0,
-            difficulty: 0.0,
-            reps: 0,
-            lapses: 0,
-            last_review: None,
-            created_at: now_ms,
-        };
-
-        self.listening_segment_status
-            .insert(segment_id, SegmentPracticeStatus::Failed(diff.clone()));
-
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-
-        self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> Result<Card, String> {
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                st.insert_item(&item).map_err(|e| e.to_string())?;
-                st.insert_card(&card).map_err(|e| e.to_string())?;
-                Ok(card)
-            })
-            .await;
-            match res {
-                Ok(Ok(card)) => {
-                    let _ = tx.send(AppEvent::DictationCardCreated {
-                        segment_id,
-                        card,
-                        diff,
-                    });
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Listening,
-                        message,
-                        retryable: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Listening,
-                        message: e.to_string(),
-                        retryable: true,
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
     }
 
     pub fn play_review_listening_card(&mut self) -> Result<(), String> {
@@ -4223,9 +1882,9 @@ impl AppState {
                 let mut hybrid = self.hybrid_audio.lock().map_err(|e| e.to_string())?;
                 let audio = hybrid.audio_mut();
                 audio.load_audio(&path).map_err(|e| e.to_string())?;
-                audio.set_rate(f64::from(self.listening_material_rate));
+                audio.set_rate(f64::from(self.practice.listening_material_rate));
                 audio.play_segment(slice.start_ms, slice.end_ms, false);
-                self.listening_is_playing = true;
+                self.practice.listening_is_playing = true;
                 return Ok(());
             }
         }
@@ -4244,373 +1903,31 @@ impl AppState {
         self.review.recall.dictation_diff = Some(diff);
     }
 
-    pub fn seed_speaking_prompts(&mut self) {
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-
-        self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-                let raw = include_str!("../../../assets/seed/speaking_prompts.json");
-                let entries: Vec<serde_json::Value> =
-                    serde_json::from_str(raw).map_err(|e| format!("解析口语种子失败: {e}"))?;
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                let now_ms = now_utc_ms();
-                let mut inserted = 0usize;
-                for entry in entries {
-                    let Some(text) = entry.get("text").and_then(|v| v.as_str()).map(str::trim)
-                    else {
-                        continue;
-                    };
-                    if text.is_empty() {
-                        continue;
-                    }
-                    if st
-                        .find_item_by_text(ItemKind::SpeakingPrompt, text)
-                        .map_err(|e| e.to_string())?
-                        .is_some()
-                    {
-                        continue;
-                    }
-                    let translation = entry
-                        .get("translation")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned);
-                    let tags = entry
-                        .get("tags")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned);
-                    let item = Item {
-                        id: Uuid::new_v4(),
-                        kind: ItemKind::SpeakingPrompt,
-                        text: text.to_owned(),
-                        translation,
-                        note: None,
-                        source_material_id: None,
-                        source_segment_id: None,
-                        tags,
-                        created_at: now_ms,
-                    };
-                    st.insert_item(&item).map_err(|e| e.to_string())?;
-                    inserted += 1;
-                }
-                Ok(inserted)
-            })
-            .await;
-
-            match res {
-                Ok(Ok(count)) => {
-                    let _ = tx.send(AppEvent::SpeakingPromptsSeeded(count));
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Speaking,
-                        message,
-                        retryable: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Speaking,
-                        message: e.to_string(),
-                        retryable: true,
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    pub fn select_speaking_prompt_item(&mut self, item_id: Uuid) {
-        // Never autoplay on selection; playback is strictly user-triggered.
-        if let Some(item) = self.items.iter().find(|i| i.id == item_id) {
-            self.speaking_selected_item_id = Some(item.id);
-            self.speaking_selected_segment_id = item.source_segment_id;
-            self.speaking_target_text = item.text.clone();
-            self.speaking_transcript = None;
-            self.speaking_status = AsyncStatus::Idle;
-            let old_retry = self.pending_speaking_retry.take().map(|r| r.audio_path);
-            let old_audio = self.speaking_last_audio_path.take();
-            self.asr_speaking.cancel();
-            self.reclaim_unreferenced_owned_recordings(old_audio.into_iter().chain(old_retry));
-        }
-    }
-
-    pub fn select_speaking_from_segment(&mut self, material_id: Uuid, segment_id: Uuid) {
-        let Some(seg) = self
-            .segments_by_material
-            .get(&material_id)
-            .and_then(|segs| segs.iter().find(|s| s.id == segment_id))
-            .cloned()
-        else {
-            self.messages.warning("未找到对应片段");
-            return;
-        };
-
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-
-        self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> Result<Item, String> {
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                if let Some(existing) = st
-                    .find_item_by_text(ItemKind::SpeakingPrompt, &seg.text)
-                    .map_err(|e| e.to_string())?
-                {
-                    return Ok(existing);
-                }
-                let item = Item {
-                    id: Uuid::new_v4(),
-                    kind: ItemKind::SpeakingPrompt,
-                    text: seg.text,
-                    translation: seg.translation,
-                    note: None,
-                    source_material_id: Some(material_id),
-                    source_segment_id: Some(segment_id),
-                    tags: Some("speaking".to_owned()),
-                    created_at: now_utc_ms(),
-                };
-                st.insert_item(&item).map_err(|e| e.to_string())?;
-                Ok(item)
-            })
-            .await;
-
-            match res {
-                Ok(Ok(item)) => {
-                    let _ = tx.send(AppEvent::SpeakingTargetReady(item));
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Speaking,
-                        message,
-                        retryable: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Speaking,
-                        message: e.to_string(),
-                        retryable: true,
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    pub fn add_custom_speaking_prompt(&mut self, text: String) {
-        let trimmed = text.trim().to_owned();
-        if trimmed.is_empty() {
-            self.messages.warning("请先输入口语目标句");
-            return;
-        }
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-
-        self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> Result<Item, String> {
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                if let Some(existing) = st
-                    .find_item_by_text(ItemKind::SpeakingPrompt, &trimmed)
-                    .map_err(|e| e.to_string())?
-                {
-                    return Ok(existing);
-                }
-                let item = Item {
-                    id: Uuid::new_v4(),
-                    kind: ItemKind::SpeakingPrompt,
-                    text: trimmed,
-                    translation: None,
-                    note: None,
-                    source_material_id: None,
-                    source_segment_id: None,
-                    tags: Some("speaking,custom".to_owned()),
-                    created_at: now_utc_ms(),
-                };
-                st.insert_item(&item).map_err(|e| e.to_string())?;
-                Ok(item)
-            })
-            .await;
-
-            match res {
-                Ok(Ok(item)) => {
-                    let _ = tx.send(AppEvent::SpeakingTargetReady(item));
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Speaking,
-                        message,
-                        retryable: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Speaking,
-                        message: e.to_string(),
-                        retryable: true,
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    pub fn play_speaking_demo(&mut self) {
-        let seg_audio = self.speaking_selected_segment_id.and_then(|seg_id| {
-            self.materials.iter().find_map(|mat| {
-                let audio_path = mat.audio_path.as_deref()?;
-                let seg = self
-                    .segments_by_material
-                    .get(&mat.id)?
-                    .iter()
-                    .find(|s| s.id == seg_id)?;
-                Some((
-                    PathBuf::from(audio_path),
-                    seg.start_ms.max(0) as u64,
-                    seg.end_ms.max(0) as u64,
-                ))
-            })
-        });
-        if let Some((path, start_ms, end_ms)) = seg_audio {
-            self.stop_local_tts();
-            if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-                let audio = hybrid.audio_mut();
-                if let Err(e) = audio.load_audio(&path) {
-                    self.last_error = Some((ErrorScope::Speaking, e.to_string(), false));
-                    self.messages.error(e.to_string());
-                    return;
-                }
-                audio.set_rate(f64::from(self.listening_material_rate));
-                audio.play_segment(start_ms, end_ms, false);
-                self.listening_is_playing = true;
-                return;
-            }
-        }
-        let target = self.speaking_target_text.clone();
-        self.play_demo_for_text(&target);
-    }
-
-    pub fn play_demo_for_text(&mut self, text: &str) {
-        if text.trim().is_empty() {
-            self.messages.warning("请先选择目标句");
-            return;
-        }
-        self.speak_english(text);
-    }
-
-    pub fn play_last_speaking_recording(&mut self) {
-        let Some(path) = self.speaking_last_audio_path.clone() else {
-            return;
-        };
-        self.stop_local_tts();
-        if let Ok(mut hybrid) = self.hybrid_audio.lock() {
-            let audio = hybrid.audio_mut();
-            if let Err(e) = audio.load_audio(&path) {
-                self.last_error = Some((ErrorScope::Speaking, e.to_string(), false));
-                self.messages.error(e.to_string());
-                return;
-            }
-            audio.set_rate(1.0);
-            audio.play();
-            self.listening_is_playing = true;
-        }
-    }
-
-    pub fn start_speaking_recording(&mut self) -> Result<PathBuf, String> {
-        self.start_speaking_recording_inner(None)
-    }
-
-    pub fn start_speaking_recording_with_fake(
-        &mut self,
-        mic: FakeMicrophone,
-    ) -> Result<PathBuf, String> {
-        self.start_speaking_recording_inner(Some(mic))
-    }
-
-    fn start_speaking_recording_inner(
-        &mut self,
-        fake: Option<FakeMicrophone>,
-    ) -> Result<PathBuf, String> {
-        if self.speaking_target_text.trim().is_empty() {
-            return Err("请先选择或输入口语目标句".to_owned());
-        }
-        self.paths.ensure_dirs().map_err(|e| e.to_string())?;
-        let out = self.paths.next_recording_path();
-        let mut hybrid = self.hybrid_audio.lock().map_err(|e| e.to_string())?;
-        let audio = hybrid.audio_mut();
-        let res = match fake {
-            Some(mic) => audio.start_recording_with_fake(&out, mic),
-            None => audio.start_recording(&out),
-        };
-        res.map_err(|e| e.to_string())?;
-        self.recording_owner = Some(RecordingOwner::SpeakingPractice);
-        self.speaking_is_recording = true;
-        self.speaking_recording_elapsed_ms = 0;
-        let old_audio = self.speaking_last_audio_path.replace(out.clone());
-        let old_retry = self.pending_speaking_retry.take().map(|r| r.audio_path);
-        self.asr_speaking.cancel();
-        self.speaking_transcript = None;
-        drop(hybrid);
-        self.reclaim_unreferenced_owned_recordings(old_audio.into_iter().chain(old_retry));
-        Ok(out)
-    }
-
-    pub fn stop_speaking_recording(&mut self) -> Result<PathBuf, String> {
-        let path = {
-            let mut hybrid = self.hybrid_audio.lock().map_err(|e| e.to_string())?;
-            hybrid
-                .audio_mut()
-                .stop_recording()
-                .map_err(|e| e.to_string())?
-        };
-        self.recording_owner = None;
-        self.speaking_is_recording = false;
-        self.speaking_recording_elapsed_ms = 0;
-        self.recording_level = 0.0;
-        self.finish_speaking_recording(path.clone());
-        Ok(path)
-    }
-
-    fn finish_speaking_recording(&mut self, path: PathBuf) {
-        self.speaking_last_audio_path = Some(path.clone());
-        let item_id = self.speaking_selected_item_id;
-        let target = self.speaking_target_text.clone();
-        self.run_speaking_pipeline(item_id, target, path, None);
-    }
-
     pub(crate) fn handle_recorder_auto_stopped(
         &mut self,
         saved_path: PathBuf,
         max_duration: Option<Duration>,
     ) {
         let kind = self.recording_owner.take().or_else(|| {
-            if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
+            if self.practice.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
                 Some(RecordingOwner::Shadowing)
             } else {
                 None
             }
         });
-        self.speaking_is_recording = false;
-        self.speaking_recording_elapsed_ms = 0;
+        self.practice.speaking_is_recording = false;
+        self.practice.speaking_recording_elapsed_ms = 0;
         self.review.recall.is_recording = false;
         self.review.recall.recording_elapsed_ms = 0;
-        if let Some(gs) = self.guided.as_mut() {
+        if let Some(gs) = self.curriculum.guided.as_mut() {
             gs.recall.is_recording = false;
             gs.recall.recording_elapsed_ms = 0;
         }
         self.recording_level = 0.0;
         self.recorder_starting = false;
-        if self.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
-            self.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
-            self.shadowing.recording_elapsed_ms = 0;
+        if self.practice.shadowing.phase == crate::state_shadowing::ShadowingPhase::Recording {
+            self.practice.shadowing.phase = crate::state_shadowing::ShadowingPhase::Idle;
+            self.practice.shadowing.recording_elapsed_ms = 0;
         }
 
         let limit_label = format_recording_limit_zh(
@@ -4667,393 +1984,6 @@ impl AppState {
                 ));
             }
         }
-    }
-
-    pub fn run_speaking_pipeline(
-        &mut self,
-        item_id: Option<Uuid>,
-        target_text: String,
-        audio_path: PathBuf,
-        existing_transcript: Option<String>,
-    ) {
-        self.pending_speaking_retry = Some(PendingSpeakingRetry {
-            item_id,
-            target_text: target_text.clone(),
-            audio_path: audio_path.clone(),
-            existing_transcript: existing_transcript.clone(),
-        });
-        let tip = if existing_transcript.is_some() {
-            "正在分析口语表达与语法..."
-        } else {
-            "正在转写口语音频..."
-        };
-        self.speaking_status = AsyncStatus::Loading(tip.to_owned());
-
-        let (asr_seq, asr_flag) = self.asr_speaking.begin();
-        let ai = Arc::clone(&self.ai);
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-
-        self.runtime.spawn(async move {
-            let emit_cancelled = |tx: &mpsc::Sender<AppEvent>, waker: &Option<Waker>| {
-                let _ = tx.send(AppEvent::AsrCancelled {
-                    scope: ErrorScope::Speaking,
-                    seq: asr_seq,
-                });
-                if let Some(w) = waker {
-                    w();
-                }
-            };
-
-            if asr_flag.load(Ordering::SeqCst) {
-                emit_cancelled(&tx, &waker);
-                return;
-            }
-
-            let transcript = match existing_transcript {
-                Some(t) => t,
-                None => match ai
-                    .transcribe_with_cancel(&audio_path, Some(Arc::clone(&asr_flag)))
-                    .await
-                {
-                    Ok(t) if !asr_flag.load(Ordering::SeqCst) => {
-                        let _ = tx.send(AppEvent::SpeakingTranscribed {
-                            audio_path: audio_path.clone(),
-                            transcript: t.clone(),
-                            asr_seq,
-                        });
-                        if let Some(w) = &waker {
-                            w();
-                        }
-                        t
-                    }
-                    Ok(_) | Err(english_ai::AiError::Cancelled) => {
-                        emit_cancelled(&tx, &waker);
-                        return;
-                    }
-                    Err(err) => {
-                        if asr_flag.load(Ordering::SeqCst) {
-                            emit_cancelled(&tx, &waker);
-                            return;
-                        }
-                        let _ = tx.send(AppEvent::Error {
-                            scope: ErrorScope::Speaking,
-                            message: err.to_string(),
-                            retryable: err.is_retryable(),
-                        });
-                        if let Some(w) = waker {
-                            w();
-                        }
-                        return;
-                    }
-                },
-            };
-
-            if asr_flag.load(Ordering::SeqCst) {
-                emit_cancelled(&tx, &waker);
-                return;
-            }
-
-            let mut feedback = match ai.correct_speaking(&target_text, &transcript).await {
-                Ok(fb) => fb,
-                Err(err) => {
-                    if asr_flag.load(Ordering::SeqCst) {
-                        emit_cancelled(&tx, &waker);
-                        return;
-                    }
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Speaking,
-                        message: err.to_string(),
-                        retryable: err.is_retryable(),
-                    });
-                    if let Some(w) = waker {
-                        w();
-                    }
-                    return;
-                }
-            };
-            if asr_flag.load(Ordering::SeqCst) {
-                emit_cancelled(&tx, &waker);
-                return;
-            }
-            feedback.issues.truncate(3);
-
-            enum PersistOutcome {
-                Saved(SpeakingSession),
-                Cancelled,
-                Err(String),
-            }
-
-            let feedback_for_db = feedback.clone();
-            let transcript_for_db = transcript.clone();
-            let audio_str = audio_path.to_string_lossy().into_owned();
-            let cancel_for_db = Arc::clone(&asr_flag);
-            let persist = tokio::task::spawn_blocking(move || -> PersistOutcome {
-                let st = match storage.lock() {
-                    Ok(st) => st,
-                    Err(e) => return PersistOutcome::Err(e.to_string()),
-                };
-                // Re-check cancellation WHILE holding `storage.lock()` so this write is strictly
-                // ordered against `reclaim_unreferenced_owned_recordings`'s DB reference check:
-                // either we insert before reclaim checks (WAV preserved) or we see `cancel == true`
-                // and abort without inserting a dangling `SpeakingSession`.
-                if cancel_for_db.load(Ordering::SeqCst) {
-                    return PersistOutcome::Cancelled;
-                }
-                let now_ms = now_utc_ms();
-                let resolved_item_id = match item_id {
-                    Some(id) => id,
-                    None => match st.find_item_by_text(ItemKind::SpeakingPrompt, &target_text) {
-                        Ok(Some(existing)) => existing.id,
-                        Ok(None) => {
-                            let new_item = Item {
-                                id: Uuid::new_v4(),
-                                kind: ItemKind::SpeakingPrompt,
-                                text: target_text,
-                                translation: None,
-                                note: None,
-                                source_material_id: None,
-                                source_segment_id: None,
-                                tags: Some("speaking".to_owned()),
-                                created_at: now_ms,
-                            };
-                            if let Err(e) = st.insert_item(&new_item) {
-                                return PersistOutcome::Err(e.to_string());
-                            }
-                            new_item.id
-                        }
-                        Err(e) => return PersistOutcome::Err(e.to_string()),
-                    },
-                };
-                let session = SpeakingSession {
-                    id: Uuid::new_v4(),
-                    item_id: resolved_item_id,
-                    audio_path: audio_str,
-                    transcript: Some(transcript_for_db),
-                    feedback_json: serde_json::to_string(&feedback_for_db).ok(),
-                    created_at: now_ms,
-                };
-                if let Err(e) = st.insert_speaking_session(&session) {
-                    return PersistOutcome::Err(e.to_string());
-                }
-                PersistOutcome::Saved(session)
-            })
-            .await;
-
-            match persist {
-                Ok(PersistOutcome::Saved(session)) => {
-                    let _ = tx.send(AppEvent::SpeakingFeedbackReady {
-                        session,
-                        feedback,
-                        asr_seq,
-                    });
-                }
-                Ok(PersistOutcome::Cancelled) => {
-                    emit_cancelled(&tx, &waker);
-                    return;
-                }
-                Ok(PersistOutcome::Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Speaking,
-                        message,
-                        retryable: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Speaking,
-                        message: e.to_string(),
-                        retryable: true,
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    pub fn retry_last_speaking(&mut self) {
-        if let Some(req) = self.pending_speaking_retry.clone() {
-            self.run_speaking_pipeline(
-                req.item_id,
-                req.target_text,
-                req.audio_path,
-                req.existing_transcript,
-            );
-        }
-    }
-
-    pub fn save_speaking_issues_to_mistakes(&mut self) {
-        let AsyncStatus::Ready(fb) = &self.speaking_status else {
-            self.messages.warning("暂无可保存的口语纠错结果");
-            return;
-        };
-        let issues: Vec<_> = fb.issues.iter().take(3).cloned().collect();
-        if issues.is_empty() {
-            self.messages.info("本次表达没有需要保存的错误项");
-            return;
-        }
-        let create_card = self.speaking_create_card_with_mistakes;
-        let selected_item_id = self.speaking_selected_item_id;
-        let target_text = self.speaking_target_text.clone();
-        let material_id = selected_item_id.and_then(|id| {
-            self.items
-                .iter()
-                .find(|i| i.id == id)
-                .and_then(|i| i.source_material_id)
-        });
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-
-        self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> Result<(usize, bool), String> {
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                let now_ms = now_utc_ms();
-                for issue in &issues {
-                    let (source, error_tag) =
-                        crate::state_mistakes::classify_speaking_issue_source(&issue.error_type);
-                    let mistake = crate::state_mistakes::new_mistake(
-                        issue.original.clone(),
-                        issue.corrected.clone(),
-                        Some(issue.error_type.clone()),
-                        source,
-                        material_id,
-                        Some(error_tag.to_owned()),
-                        None,
-                        None,
-                        now_ms,
-                    );
-                    st.record_or_bump_mistake(&mistake)
-                        .map_err(|e| e.to_string())?;
-                }
-                let mut card_created = false;
-                if create_card {
-                    let item_id = match selected_item_id {
-                        Some(id) => id,
-                        None => {
-                            let text = if target_text.trim().is_empty() {
-                                issues[0].corrected.clone()
-                            } else {
-                                target_text.clone()
-                            };
-                            if let Some(existing) = st
-                                .find_item_by_text(ItemKind::SpeakingPrompt, &text)
-                                .map_err(|e| e.to_string())?
-                            {
-                                existing.id
-                            } else {
-                                let item = Item {
-                                    id: Uuid::new_v4(),
-                                    kind: ItemKind::SpeakingPrompt,
-                                    text,
-                                    translation: None,
-                                    note: None,
-                                    source_material_id: material_id,
-                                    source_segment_id: None,
-                                    tags: Some("speaking".to_owned()),
-                                    created_at: now_ms,
-                                };
-                                st.insert_item(&item).map_err(|e| e.to_string())?;
-                                item.id
-                            }
-                        }
-                    };
-                    let summary = issues
-                        .iter()
-                        .map(|i| format!("{} → {}", i.original, i.corrected))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let card = Card {
-                        id: Uuid::new_v4(),
-                        item_id,
-                        card_type: CardType::Speaking,
-                        front: if target_text.trim().is_empty() {
-                            issues[0].original.clone()
-                        } else {
-                            target_text
-                        },
-                        back: summary,
-                        due: now_ms,
-                        stability: 0.0,
-                        difficulty: 0.0,
-                        reps: 0,
-                        lapses: 0,
-                        last_review: None,
-                        created_at: now_ms,
-                    };
-                    st.insert_card(&card).map_err(|e| e.to_string())?;
-                    card_created = true;
-                }
-                Ok((issues.len(), card_created))
-            })
-            .await;
-
-            match res {
-                Ok(Ok((mistake_count, card_created))) => {
-                    let _ = tx.send(AppEvent::MistakesSaved {
-                        mistake_count,
-                        card_created,
-                    });
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Speaking,
-                        message,
-                        retryable: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Speaking,
-                        message: e.to_string(),
-                        retryable: true,
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    pub fn resolve_mistake(&mut self, mistake_id: Uuid) {
-        let storage = Arc::clone(&self.storage);
-        let tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-
-        self.runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-                let st = storage.lock().map_err(|e| e.to_string())?;
-                st.resolve_mistake(mistake_id).map_err(|e| e.to_string())
-            })
-            .await;
-
-            match res {
-                Ok(Ok(())) => {
-                    let _ = tx.send(AppEvent::MistakeResolved(mistake_id));
-                }
-                Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Global,
-                        message,
-                        retryable: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Error {
-                        scope: ErrorScope::Global,
-                        message: e.to_string(),
-                        retryable: true,
-                    });
-                }
-            }
-            if let Some(w) = waker {
-                w();
-            }
-        });
     }
 
     pub fn toggle_review_speaking_recording(&mut self) {
@@ -5129,26 +2059,8 @@ impl AppState {
             }
             audio.set_rate(1.0);
             audio.play();
-            self.listening_is_playing = true;
+            self.practice.listening_is_playing = true;
         }
-    }
-
-    pub fn override_listening_dictation_passed(&mut self, segment_id: Uuid) {
-        self.listening_segment_status
-            .insert(segment_id, SegmentPracticeStatus::Passed);
-        self.messages.success("已手动标记本句听写通过");
-    }
-
-    pub fn open_listening_from_plan(&mut self, material_id: Uuid, segment_id: Uuid) {
-        self.my_materials_tab = MyMaterialsTab::Listening;
-        self.navigate(NavRoute::Practice(PracticeTab::MyMaterials));
-        self.select_listening_material(material_id);
-        self.listening_active_segment_id = Some(segment_id);
-    }
-
-    pub fn open_speaking_from_plan(&mut self, item_id: Uuid) {
-        self.navigate(NavRoute::Practice(PracticeTab::Speaking));
-        self.select_speaking_prompt_item(item_id);
     }
 }
 

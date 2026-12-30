@@ -27,7 +27,7 @@ fn new_test_state(dir: &std::path::Path) -> AppState {
     let paths = AppPaths::from_root(dir.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
     state
 }
@@ -57,12 +57,12 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
 
     // Ctrl+K opens quick dict drawer.
     assert!(state.handle_global_key(&ctrl_k, &mut tx));
-    assert!(state.quick_dict.open);
+    assert!(state.lexicon.quick_dict.open);
     // While drawer is open, background single-key shortcuts are blocked.
     assert!(!state.handle_global_key(&space, &mut tx));
     // Esc closes drawer.
     assert!(state.handle_global_key(&esc, &mut tx));
-    assert!(!state.quick_dict.open);
+    assert!(!state.lexicon.quick_dict.open);
 
     // Re-open with Ctrl+Text('k') chord as sent by some backends.
     let ctrl_text_k = KeyEvent {
@@ -73,17 +73,23 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
         },
     };
     assert!(state.handle_global_key(&ctrl_text_k, &mut tx));
-    assert!(state.quick_dict.open);
+    assert!(state.lexicon.quick_dict.open);
 
     // 1. Exact word lookup with CMUdict stress info.
     state.quick_dict_search_term("habit");
     common::wait_until(&mut state, "quick dict result habit", |s| {
-        s.quick_dict
+        s.lexicon
+            .quick_dict
             .result
             .as_ref()
             .is_some_and(|r| r.query == "habit")
     });
-    let res = state.quick_dict.result.as_ref().expect("habit result");
+    let res = state
+        .lexicon
+        .quick_dict
+        .result
+        .as_ref()
+        .expect("habit result");
     assert_eq!(res.entry.as_ref().unwrap().lemma, "habit");
     assert!(res.cmu.is_some());
     assert!(res.matched_via_lemma.is_none());
@@ -91,24 +97,36 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
     // 2. Inflected word lookup (studies -> study).
     state.quick_dict_search_term("studies");
     common::wait_until(&mut state, "quick dict result studies", |s| {
-        s.quick_dict
+        s.lexicon
+            .quick_dict
             .result
             .as_ref()
             .is_some_and(|r| r.query == "studies")
     });
-    let res = state.quick_dict.result.as_ref().expect("studies result");
+    let res = state
+        .lexicon
+        .quick_dict
+        .result
+        .as_ref()
+        .expect("studies result");
     assert_eq!(res.entry.as_ref().unwrap().lemma, "study");
     assert_eq!(res.matched_via_lemma.as_deref(), Some("study"));
 
     // 3. Multi-word phrase lookup (pay by card).
     state.quick_dict_search_term("pay by card");
     common::wait_until(&mut state, "quick dict result pay by card", |s| {
-        s.quick_dict
+        s.lexicon
+            .quick_dict
             .result
             .as_ref()
             .is_some_and(|r| r.query == "pay by card")
     });
-    let res = state.quick_dict.result.as_ref().expect("phrase result");
+    let res = state
+        .lexicon
+        .quick_dict
+        .result
+        .as_ref()
+        .expect("phrase result");
     assert!(
         res.phrases
             .iter()
@@ -119,12 +137,18 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
     // 4. Not-found lookup renders friendly empty state cleanly.
     state.quick_dict_search_term("zxqvbnm");
     common::wait_until(&mut state, "quick dict result zxqvbnm", |s| {
-        s.quick_dict
+        s.lexicon
+            .quick_dict
             .result
             .as_ref()
             .is_some_and(|r| r.query == "zxqvbnm")
     });
-    let res = state.quick_dict.result.as_ref().expect("missing result");
+    let res = state
+        .lexicon
+        .quick_dict
+        .result
+        .as_ref()
+        .expect("missing result");
     assert!(res.entry.is_none());
     assert!(res.phrases.is_empty());
 
@@ -137,7 +161,7 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
     let _ = build_shell(&state, &ui);
 
     // 5. Stale request_seq responses are dropped cleanly.
-    let current_seq = state.quick_dict.request_seq;
+    let current_seq = state.lexicon.quick_dict.request_seq;
     state.apply_quick_dict_ready(
         current_seq.saturating_sub(1),
         QuickDictResult {
@@ -150,12 +174,16 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
             phrases: Vec::new(),
         },
     );
-    assert_eq!(state.quick_dict.result.as_ref().unwrap().query, "zxqvbnm");
+    assert_eq!(
+        state.lexicon.quick_dict.result.as_ref().unwrap().query,
+        "zxqvbnm"
+    );
 
     // 6. LingQ 4-state switching & FSRS review enrollment sync with quick dict result.
     state.quick_dict_search_term("habit");
     common::wait_until(&mut state, "quick dict reload habit", |s| {
-        s.quick_dict
+        s.lexicon
+            .quick_dict
             .result
             .as_ref()
             .is_some_and(|r| r.query == "habit")
@@ -168,6 +196,7 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
     );
     common::wait_until(&mut state, "habit marked Known", |s| {
         let mem_ok = s
+            .lexicon
             .quick_dict
             .result
             .as_ref()
@@ -187,6 +216,7 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
     });
     assert_eq!(
         state
+            .lexicon
             .quick_dict
             .result
             .as_ref()
@@ -205,10 +235,12 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
     );
     common::wait_until(&mut state, "habit added to review", |s| {
         let mem_ok = s
+            .wordbook
             .word_states
             .get("habit")
             .is_some_and(|ws| ws.state == WordFamiliarity::Learning)
-            && s.cards
+            && s.lexicon
+                .cards
                 .iter()
                 .any(|c| c.front.eq_ignore_ascii_case("habit"));
         let db_ok = s
@@ -224,17 +256,17 @@ fn quick_dict_shortcuts_lookup_states_review_shadowing_and_stale_seq() {
         mem_ok && db_ok
     });
     assert_eq!(
-        state.word_states.get("habit").unwrap().state,
+        state.wordbook.word_states.get("habit").unwrap().state,
         WordFamiliarity::Learning
     );
     let _ = build_shell(&state, &ui);
 
     // 7. Send to shadowing closes drawer and routes straight to Phonetics -> Shadowing.
     state.quick_dict_send_to_shadowing("pay by card".to_owned(), Some("刷卡付款".to_owned()));
-    assert!(!state.quick_dict.open);
+    assert!(!state.lexicon.quick_dict.open);
     assert_eq!(state.route, NavRoute::Practice(PracticeTab::Phonetics));
-    assert_eq!(state.phonetics.sub_tab, PhoneticsSubTab::Shadowing);
-    assert_eq!(state.shadowing.target_text, "pay by card");
+    assert_eq!(state.practice.phonetics.sub_tab, PhoneticsSubTab::Shadowing);
+    assert_eq!(state.practice.shadowing.target_text, "pay by card");
 }
 
 #[test]
@@ -251,7 +283,7 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
         reviewed_at: now_ms,
         elapsed_ms: Some(20_000),
     });
-    state.speaking_sessions.push(SpeakingSession {
+    state.practice.speaking_sessions.push(SpeakingSession {
         id: Uuid::new_v4(),
         item_id: Uuid::new_v4(),
         audio_path: "a.wav".to_owned(),
@@ -259,7 +291,7 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
         feedback_json: None,
         created_at: now_ms,
     });
-    state.shadowing_attempts.push(ShadowingAttempt {
+    state.practice.shadowing_attempts.push(ShadowingAttempt {
         id: Uuid::new_v4(),
         source_kind: ShadowingSourceKind::Unit,
         target_text: "Good morning.".to_owned(),
@@ -274,7 +306,7 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
         missed_words: Vec::new(),
         created_at: now_ms,
     });
-    state.unit_progress.insert(
+    state.curriculum.unit_progress.insert(
         "a1-cafe".to_owned(),
         UnitProgress {
             unit_id: "a1-cafe".to_owned(),
@@ -285,7 +317,7 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
             updated_at: now_ms,
         },
     );
-    state.mistakes.push(Mistake {
+    state.mistakes.items.push(Mistake {
         id: Uuid::new_v4(),
         original: "he go".to_owned(),
         corrected: "he goes".to_owned(),
@@ -305,13 +337,13 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
     });
 
     // Verify heatmap aggregates today's 4 events across all 4 sources.
-    let unit_prog_vec: Vec<_> = state.unit_progress.values().cloned().collect();
+    let unit_prog_vec: Vec<_> = state.curriculum.unit_progress.values().cloned().collect();
     let hm = compute_activity_heatmap(
         now_ms,
         12,
         &state.reviews,
-        &state.speaking_sessions,
-        &state.shadowing_attempts,
+        &state.practice.speaking_sessions,
+        &state.practice.shadowing_attempts,
         &unit_prog_vec,
     );
     let today = utc_date_from_ms(now_ms).unwrap();
@@ -364,7 +396,7 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
 
     // Centralized microphone settings persist only to config.toml, never in exported backup JSON.
     let cfg_path = state.paths.config_path.clone();
-    state.audio_input_devices = vec![
+    state.settings.audio_input_devices = vec![
         AudioInputDevice::new(
             "virt-id-1",
             "麦克风 (ToDesk Virtual Audio)",
@@ -424,13 +456,13 @@ fn heatmap_growth_overview_central_mic_settings_and_ui_polish_smoke() {
     let _ = build_shell(&state, &light_ui);
 
     state.route = NavRoute::Practice(PracticeTab::Phonetics);
-    state.phonetics.sub_tab = PhoneticsSubTab::Chart;
-    state.phonetics.chart_tab = PhonemeChartTab::Vowels;
-    state.phonetics.cn_priority_only = false;
+    state.practice.phonetics.sub_tab = PhoneticsSubTab::Chart;
+    state.practice.phonetics.chart_tab = PhonemeChartTab::Vowels;
+    state.practice.phonetics.cn_priority_only = false;
     let _ = build_shell(&state, &light_ui);
-    state.phonetics.cn_priority_only = true;
+    state.practice.phonetics.cn_priority_only = true;
     let _ = build_shell(&state, &light_ui);
-    state.phonetics.sub_tab = PhoneticsSubTab::Shadowing;
+    state.practice.phonetics.sub_tab = PhoneticsSubTab::Shadowing;
     let _ = build_shell(&state, &light_ui);
 }
 
@@ -439,15 +471,25 @@ fn quick_dict_drawer_clears_titlebar_and_swaps_results_without_ghosting() {
     let dir = tempdir().unwrap();
     let mut state = new_test_state(dir.path());
     state.route = NavRoute::Learn;
-    state.quick_dict.open = true;
+    state.lexicon.quick_dict.open = true;
     state.quick_dict_search_term("zzzzzz");
     common::wait_until(&mut state, "quick dict zzzzzz", |s| {
-        s.quick_dict
+        s.lexicon
+            .quick_dict
             .result
             .as_ref()
             .is_some_and(|r| r.query == "zzzzzz")
     });
-    assert!(state.quick_dict.result.as_ref().unwrap().entry.is_none());
+    assert!(
+        state
+            .lexicon
+            .quick_dict
+            .result
+            .as_ref()
+            .unwrap()
+            .entry
+            .is_none()
+    );
 
     let mut rt = rune::Runtime::new(
         state,
@@ -494,7 +536,8 @@ fn quick_dict_drawer_clears_titlebar_and_swaps_results_without_ghosting() {
     rt.update(|st, _| {
         st.quick_dict_search_term("pay by card");
         common::wait_until(st, "quick dict swap to pay by card", |s| {
-            s.quick_dict
+            s.lexicon
+                .quick_dict
                 .result
                 .as_ref()
                 .is_some_and(|r| r.query == "pay by card")
@@ -520,5 +563,112 @@ fn quick_dict_drawer_clears_titlebar_and_swaps_results_without_ghosting() {
             .iter()
             .any(|e| !e.exiting && e.key.as_deref() == Some("quick-dict-phrase-speak-0")),
         "exact matched phrase pay by card must not be duplicated in related phrases card"
+    );
+}
+
+#[test]
+fn ai_error_scope_does_not_cross_clobber_lexicon_and_curriculum_drafts() {
+    use english_app::curriculum::CurriculumEvent;
+    use english_app::events::{AppEvent, AsyncStatus, ErrorScope};
+    use english_app::lexicon::LexiconEvent;
+    use english_app::{NavRoute, PracticeTab};
+
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    let mut state =
+        AppState::new_with_paths(paths, AiConfig::default(), Rc::new(antd_rune::NoopHost));
+
+    // Stay on MyMaterials where old ErrorScope::Ai code unconditionally forced ai_draft_open = true.
+    state.route = NavRoute::Practice(PracticeTab::MyMaterials);
+
+    // Case 1: Custom unit generation failure goes strictly to curriculum.custom_unit_status,
+    // leaving lexicon.ai_status untouched and never forcing ai_draft_open = true.
+    state.lexicon.ai_status = AsyncStatus::Idle;
+    state.lexicon.ai_draft_open = false;
+    state.curriculum.custom_unit_status = AsyncStatus::Loading("正在生成定制微课...".to_owned());
+    state
+        .event_tx
+        .send(AppEvent::Curriculum(
+            CurriculumEvent::CustomUnitGenerateFailed {
+                message: "custom unit quota exceeded".to_owned(),
+                retryable: true,
+            },
+        ))
+        .unwrap();
+    state.drain_events();
+
+    assert!(
+        matches!(
+            &state.curriculum.custom_unit_status,
+            AsyncStatus::Error { message, retryable: true } if message == "custom unit quota exceeded"
+        ),
+        "CustomUnitGenerateFailed must update curriculum.custom_unit_status"
+    );
+    assert!(
+        matches!(state.lexicon.ai_status, AsyncStatus::Idle),
+        "Custom unit failure must never clobber lexicon.ai_status"
+    );
+    assert!(
+        !state.lexicon.ai_draft_open,
+        "Custom unit failure must never force lexicon.ai_draft_open on MyMaterials"
+    );
+
+    // Case 2: Legacy ErrorScope::Ai while lexicon.ai_status is Idle and custom_unit_status is Loading
+    // must NOT clobber curriculum.custom_unit_status and must NOT force ai_draft_open = true.
+    state.curriculum.custom_unit_status = AsyncStatus::Loading("再次生成定制微课...".to_owned());
+    state.lexicon.ai_status = AsyncStatus::Idle;
+    state.lexicon.ai_draft_open = false;
+    state
+        .event_tx
+        .send(AppEvent::Error {
+            scope: ErrorScope::Ai,
+            message: "stale generic ai error".to_owned(),
+            retryable: false,
+        })
+        .unwrap();
+    state.drain_events();
+
+    assert!(
+        matches!(state.curriculum.custom_unit_status, AsyncStatus::Loading(_)),
+        "ErrorScope::Ai must never clobber curriculum.custom_unit_status"
+    );
+    assert!(
+        matches!(state.lexicon.ai_status, AsyncStatus::Idle),
+        "Idle lexicon.ai_status must stay Idle on unrelated ErrorScope::Ai"
+    );
+    assert!(
+        !state.lexicon.ai_draft_open,
+        "ErrorScope::Ai with idle lexicon request must not force ai_draft_open"
+    );
+
+    // Case 3: Active lexicon AI explain failure updates ONLY lexicon.ai_status (and opens draft
+    // on MyMaterials), without clobbering curriculum.custom_unit_status.
+    let active_seq = state.lexicon.ai_draft_guard.begin();
+    state.lexicon.ai_status = AsyncStatus::Loading("正在解释单词...".to_owned());
+    state.lexicon.ai_draft_open = false;
+    state
+        .event_tx
+        .send(AppEvent::Lexicon(LexiconEvent::AiDraftRequestFailed {
+            request_seq: active_seq,
+            message: "word explain timeout".to_owned(),
+            retryable: true,
+        }))
+        .unwrap();
+    state.drain_events();
+
+    assert!(
+        matches!(
+            &state.lexicon.ai_status,
+            AsyncStatus::Error { message, retryable: true } if message == "word explain timeout"
+        ),
+        "Active AiDraftRequestFailed must update lexicon.ai_status"
+    );
+    assert!(
+        state.lexicon.ai_draft_open,
+        "Active lexicon draft error on MyMaterials should keep/open ai_draft_open"
+    );
+    assert!(
+        matches!(state.curriculum.custom_unit_status, AsyncStatus::Loading(_)),
+        "Lexicon draft error must never clobber curriculum.custom_unit_status"
     );
 }

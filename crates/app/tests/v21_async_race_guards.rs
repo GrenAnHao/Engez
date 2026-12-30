@@ -46,13 +46,13 @@ fn lexicon_lookup_late_results_never_replace_newer_popover() {
     let mut state = new_state(dir.path());
 
     // Simulate two rapid token clicks: seq1 (apple) then seq2 (banana).
-    let seq1 = state.lexicon_lookup_guard.begin();
-    let seq2 = state.lexicon_lookup_guard.begin();
+    let seq1 = state.lexicon.lexicon_lookup_guard.begin();
+    let seq2 = state.lexicon.lexicon_lookup_guard.begin();
 
     // Latest (seq2) arrives first and opens popover for banana.
     send_ev(
         &mut state,
-        AppEvent::LexiconLookupReady {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::LexiconLookupReady {
             surface: "banana".to_owned(),
             context: "I eat a banana".to_owned(),
             line_idx: 0,
@@ -60,10 +60,11 @@ fn lexicon_lookup_late_results_never_replace_newer_popover() {
             entry: None,
             state: None,
             request_seq: seq2,
-        },
+        }),
     );
     assert_eq!(
         state
+            .lexicon
             .reader_lookup_popover
             .as_ref()
             .map(|p| p.surface.as_str()),
@@ -73,7 +74,7 @@ fn lexicon_lookup_late_results_never_replace_newer_popover() {
     // Stale seq1 arrives afterwards: must NOT overwrite popover.
     send_ev(
         &mut state,
-        AppEvent::LexiconLookupReady {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::LexiconLookupReady {
             surface: "apple".to_owned(),
             context: "I eat an apple".to_owned(),
             line_idx: 0,
@@ -81,23 +82,25 @@ fn lexicon_lookup_late_results_never_replace_newer_popover() {
             entry: None,
             state: None,
             request_seq: seq1,
-        },
+        }),
     );
     assert_eq!(
         state
+            .lexicon
             .reader_lookup_popover
             .as_ref()
             .map(|p| p.surface.as_str()),
         Some("banana"),
         "stale LexiconLookupReady must not overwrite newer popover"
     );
-    assert!(state.resolved_lemmas.contains_key("banana"));
+    assert!(state.lexicon.resolved_lemmas.contains_key("banana"));
 
     // Real background dispatch end-to-end: second call wins once tasks settle.
     state.lookup_word_token("apple".to_owned(), "apple pie".to_owned(), 0, 0);
     state.lookup_word_token("banana".to_owned(), "banana bread".to_owned(), 0, 1);
     common::wait_until(&mut state, "latest lookup popover shows banana", |s| {
-        s.reader_lookup_popover
+        s.lexicon
+            .reader_lookup_popover
             .as_ref()
             .is_some_and(|p| p.surface.eq_ignore_ascii_case("banana"))
     });
@@ -109,9 +112,9 @@ fn wordbook_batch_stale_seq_and_pending_known_are_filtered() {
     let mut state = new_state(dir.path());
     state.profile.active_wordbook_id = Some("cet4-core".to_owned());
 
-    let s1 = state.wordbook_batch_guard.begin();
-    state.wordbook_latest_req_id = Some("cet4-core".to_owned());
-    let s2 = state.wordbook_batch_guard.begin();
+    let s1 = state.wordbook.batch_guard.begin();
+    state.wordbook.latest_req_id = Some("cet4-core".to_owned());
+    let s2 = state.wordbook.batch_guard.begin();
 
     let progress_a = WordbookProgress {
         wordbook_id: "cet4-core".to_owned(),
@@ -130,30 +133,38 @@ fn wordbook_batch_stale_seq_and_pending_known_are_filtered() {
     // Apply newer request seq2 first.
     send_ev(
         &mut state,
-        AppEvent::WordbookBatchLoaded {
+        AppEvent::Wordbook(english_app::wordbook::WordbookEvent::BatchLoaded {
             wordbook_id: "cet4-core".to_owned(),
             progress: progress_b,
             batch: Vec::new(),
             request_seq: s2,
-        },
+        }),
     );
     assert_eq!(
-        state.active_wordbook_progress.as_ref().map(|p| p.known),
+        state
+            .wordbook
+            .active_wordbook_progress
+            .as_ref()
+            .map(|p| p.known),
         Some(5)
     );
 
     // Late seq1 and different-wordbook events must be ignored.
     send_ev(
         &mut state,
-        AppEvent::WordbookBatchLoaded {
+        AppEvent::Wordbook(english_app::wordbook::WordbookEvent::BatchLoaded {
             wordbook_id: "cet4-core".to_owned(),
             progress: progress_a,
             batch: Vec::new(),
             request_seq: s1,
-        },
+        }),
     );
     assert_eq!(
-        state.active_wordbook_progress.as_ref().map(|p| p.known),
+        state
+            .wordbook
+            .active_wordbook_progress
+            .as_ref()
+            .map(|p| p.known),
         Some(5),
         "older batch seq must not roll back progress"
     );
@@ -161,38 +172,44 @@ fn wordbook_batch_stale_seq_and_pending_known_are_filtered() {
     // In-flight Known word filter: inject synthetic entries by using lookup on real wordbook or
     // verify pending_known gating via a real select_wordbook + mark_word_familiarity flow below.
     state
-        .wordbook_pending_known
+        .wordbook
+        .pending_known
         .insert("filter_me_test".to_owned());
-    assert!(state.wordbook_pending_known.contains("filter_me_test"));
+    assert!(state.wordbook.pending_known.contains("filter_me_test"));
 
     // Real flow: select_wordbook then mark a word Known quickly and verify batch does not contain it.
     common::refresh_and_wait(&mut state);
     state.select_wordbook("a1-survival".to_owned());
     common::wait_until(&mut state, "a1 batch loaded", |s| {
-        !s.active_wordbook_batch.is_empty()
+        !s.wordbook.active_wordbook_batch.is_empty()
     });
-    let target = state.active_wordbook_batch[0].lemma.clone();
+    let target = state.wordbook.active_wordbook_batch[0].lemma.clone();
     state.mark_word_familiarity(
         target.clone(),
         Some(target.clone()),
         WordFamiliarity::Known,
         false,
     );
-    assert!(state.wordbook_pending_known.contains(&target));
+    assert!(state.wordbook.pending_known.contains(&target));
     assert!(
         !state
+            .wordbook
             .active_wordbook_batch
             .iter()
             .any(|e| e.lemma == target),
         "optimistically removed Known word must disappear immediately"
     );
     common::wait_until(&mut state, "WordStateUpdated landed", |s| {
-        s.word_states
+        s.wordbook
+            .word_states
             .get(&target)
             .is_some_and(|ws| ws.state == WordFamiliarity::Known)
-            && !s.wordbook_pending_known.contains(&target)
+            && !s.wordbook.pending_known.contains(&target)
     });
-    assert_eq!(state.word_states[&target].state, WordFamiliarity::Known);
+    assert_eq!(
+        state.wordbook.word_states[&target].state,
+        WordFamiliarity::Known
+    );
 }
 
 #[test]
@@ -223,51 +240,52 @@ fn tts_stop_blocks_late_cached_and_fallback_audio_but_keeps_cooldown_and_notice(
     let dir = tempdir().unwrap();
     let mut state = new_state(dir.path());
 
-    let old_gen = state.tts_play_guard.begin();
-    state.tts_play_guard.current();
+    let old_gen = state.settings.tts_play_guard.begin();
+    state.settings.tts_play_guard.current();
     state.stop_all_audio();
-    assert!(!state.tts_fallback_allowed);
+    assert!(!state.settings.tts_fallback_allowed);
 
     // Late online cached TTS from old generation must be ignored.
     send_ev(
         &mut state,
-        AppEvent::TtsAudioCached {
+        AppEvent::Settings(english_app::settings::SettingsEvent::TtsAudioCached {
             path: dir.path().join("nonexistent-late.mp3"),
             text: "late online audio".to_owned(),
             line_idx: Some(7),
             play_gen: old_gen,
-        },
+        }),
     );
-    assert!(!state.listening_is_playing);
-    assert_eq!(state.tts_state.active_line_idx, None);
+    assert!(!state.practice.listening_is_playing);
+    assert_eq!(state.settings.tts_state.active_line_idx, None);
 
     // Late fallback after stop updates cooldown & notice but must NOT start local playback.
     send_ev(
         &mut state,
-        AppEvent::TtsFallbackLocal {
+        AppEvent::Settings(english_app::settings::SettingsEvent::TtsFallbackLocal {
             text: "late fallback".to_owned(),
             reason: "请求失败（404）".to_owned(),
             line_idx: None,
-        },
+        }),
     );
-    assert!(state.openai_tts_cooldown_until_ms > 1_700_000_000_000_i64);
+    assert!(state.settings.openai_tts_cooldown_until_ms > 1_700_000_000_000_i64);
     assert!(
         state
+            .settings
             .tts_state
             .notice
             .as_deref()
             .is_some_and(|n| n.contains("404"))
     );
     assert!(
-        !state.listening_is_playing,
+        !state.practice.listening_is_playing,
         "stop_all_audio must prevent late fallback from starting local TTS"
     );
-    assert_eq!(state.tts_state.active_line_idx, None);
+    assert_eq!(state.settings.tts_state.active_line_idx, None);
 
     // New user speak intent re-enables fallback allowance and advances generation.
     state.profile.tts_mode = TtsMode::Local;
     state.speak_english("fresh intent");
-    assert!(state.tts_fallback_allowed);
+    assert!(state.settings.tts_fallback_allowed);
 }
 
 #[test]
@@ -275,8 +293,8 @@ fn ai_draft_guard_filters_stale_success_and_stale_failure_and_close_invalidate()
     let dir = tempdir().unwrap();
     let mut state = new_state(dir.path());
 
-    let s1 = state.ai_draft_guard.begin();
-    let s2 = state.ai_draft_guard.begin();
+    let s1 = state.lexicon.ai_draft_guard.begin();
+    let s2 = state.lexicon.ai_draft_guard.begin();
 
     let exp_word = |w: &str| WordExplanation {
         word: w.to_owned(),
@@ -289,85 +307,85 @@ fn ai_draft_guard_filters_stale_success_and_stale_failure_and_close_invalidate()
     // Current request s2 succeeds first.
     send_ev(
         &mut state,
-        AppEvent::AiWordExplained {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::AiWordExplained {
             word: "newword".to_owned(),
             context: "ctx".to_owned(),
-            result: exp_word("newword"),
+            result: Box::new(exp_word("newword")),
             request_seq: s2,
-        },
+        }),
     );
-    assert_eq!(state.draft_front_edit.text, "newword");
-    assert!(state.ai_draft_open);
-    let status_after = format!("{:?}", state.ai_status);
+    assert_eq!(state.lexicon.draft_front_edit.text, "newword");
+    assert!(state.lexicon.ai_draft_open);
+    let status_after = format!("{:?}", state.lexicon.ai_status);
 
     // Stale s1 success and stale s1 failure arriving later must be ignored.
     send_ev(
         &mut state,
-        AppEvent::AiWordExplained {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::AiWordExplained {
             word: "oldword".to_owned(),
             context: "ctx".to_owned(),
-            result: exp_word("oldword"),
+            result: Box::new(exp_word("oldword")),
             request_seq: s1,
-        },
+        }),
     );
     send_ev(
         &mut state,
-        AppEvent::AiDraftRequestFailed {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::AiDraftRequestFailed {
             request_seq: s1,
             message: "old timeout".to_owned(),
             retryable: true,
-        },
+        }),
     );
-    assert_eq!(state.draft_front_edit.text, "newword");
-    assert_eq!(format!("{:?}", state.ai_status), status_after);
+    assert_eq!(state.lexicon.draft_front_edit.text, "newword");
+    assert_eq!(format!("{:?}", state.lexicon.ai_status), status_after);
     assert!(!has_toast_containing(&state, "old timeout"));
 
     // Closing panel invalidates in-flight request so late result cannot reopen it.
-    let s3 = state.ai_draft_guard.begin();
+    let s3 = state.lexicon.ai_draft_guard.begin();
     state.close_ai_explain_panel();
-    assert!(!state.ai_draft_open);
+    assert!(!state.lexicon.ai_draft_open);
     send_ev(
         &mut state,
-        AppEvent::AiWordExplained {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::AiWordExplained {
             word: "reopenword".to_owned(),
             context: "ctx".to_owned(),
-            result: exp_word("reopenword"),
+            result: Box::new(exp_word("reopenword")),
             request_seq: s3,
-        },
+        }),
     );
     assert!(
-        !state.ai_draft_open,
+        !state.lexicon.ai_draft_open,
         "closed AI draft must not be reopened by late result"
     );
-    assert_eq!(state.draft_front_edit.text, "newword");
+    assert_eq!(state.lexicon.draft_front_edit.text, "newword");
 
     // Sentence split after newer word explain shares the same guard.
-    let old_split = state.ai_draft_guard.begin();
-    let new_explain = state.ai_draft_guard.begin();
+    let old_split = state.lexicon.ai_draft_guard.begin();
+    let new_explain = state.lexicon.ai_draft_guard.begin();
     send_ev(
         &mut state,
-        AppEvent::AiSentenceSplit {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::AiSentenceSplit {
             sentence: "stale sentence".to_owned(),
-            result: SentenceAnalysis {
+            result: Box::new(SentenceAnalysis {
                 original: "stale sentence".to_owned(),
                 clauses: Vec::new(),
                 key_vocab: Vec::new(),
                 translation: "过期句子".to_owned(),
-            },
+            }),
             request_seq: old_split,
-        },
+        }),
     );
-    assert_ne!(state.draft_front_edit.text, "过期句子");
+    assert_ne!(state.lexicon.draft_front_edit.text, "过期句子");
     send_ev(
         &mut state,
-        AppEvent::AiWordExplained {
+        AppEvent::Lexicon(english_app::lexicon::LexiconEvent::AiWordExplained {
             word: "finalword".to_owned(),
             context: "ctx".to_owned(),
-            result: exp_word("finalword"),
+            result: Box::new(exp_word("finalword")),
             request_seq: new_explain,
-        },
+        }),
     );
-    assert_eq!(state.draft_front_edit.text, "finalword");
+    assert_eq!(state.lexicon.draft_front_edit.text, "finalword");
 }
 
 #[test]
@@ -407,13 +425,13 @@ fn roleplay_turn_and_session_guards_block_reentry_and_stale_replies() {
     let cur_turn_seq = state.roleplay.turn_guard.current();
     send_ev(
         &mut state,
-        AppEvent::RoleplayReplyReady {
+        AppEvent::Roleplay(english_app::roleplay::RoleplayEvent::ReplyReady {
             session_id: wrong_session,
-            user_turn: u_turn.clone(),
-            assistant_turn: a_turn.clone(),
-            reply: reply.clone(),
+            user_turn: Box::new(u_turn.clone()),
+            assistant_turn: Box::new(a_turn.clone()),
+            reply: Box::new(reply.clone()),
             request_seq: cur_turn_seq,
-        },
+        }),
     );
     assert_eq!(state.roleplay.turns.len(), turns_before);
     assert!(
@@ -426,13 +444,13 @@ fn roleplay_turn_and_session_guards_block_reentry_and_stale_replies() {
     state.roleplay.turn_guard.invalidate();
     send_ev(
         &mut state,
-        AppEvent::RoleplayReplyReady {
+        AppEvent::Roleplay(english_app::roleplay::RoleplayEvent::ReplyReady {
             session_id: session.id,
-            user_turn: u_turn,
-            assistant_turn: a_turn,
-            reply,
+            user_turn: Box::new(u_turn),
+            assistant_turn: Box::new(a_turn),
+            reply: Box::new(reply),
             request_seq: old_turn_seq,
-        },
+        }),
     );
     assert_eq!(state.roleplay.turns.len(), turns_before);
     assert!(state.roleplay.reply_status.is_loading());
@@ -455,10 +473,10 @@ fn roleplay_transcribe_stale_seq_ignored_and_fresh_transcribe_releases_loading_t
     state.roleplay.input_edit = rune::TextEdit::new("keep existing");
     send_ev(
         &mut state,
-        AppEvent::RoleplayTranscribed {
+        AppEvent::Roleplay(english_app::roleplay::RoleplayEvent::Transcribed {
             transcript: "stale transcript".to_owned(),
             seq: stale_asr_seq,
-        },
+        }),
     );
     assert_eq!(state.roleplay.input_edit.text, "keep existing");
 
@@ -469,10 +487,10 @@ fn roleplay_transcribe_stale_seq_ignored_and_fresh_transcribe_releases_loading_t
     state.roleplay.reply_status = AsyncStatus::Loading("正在转写口语录音...".to_owned());
     send_ev(
         &mut state,
-        AppEvent::RoleplayTranscribed {
+        AppEvent::Roleplay(english_app::roleplay::RoleplayEvent::Transcribed {
             transcript: "hello fresh voice".to_owned(),
             seq: fresh_seq,
-        },
+        }),
     );
     assert!(
         matches!(state.roleplay.reply_status, AsyncStatus::Error { .. }),
@@ -502,7 +520,7 @@ fn roleplay_issue_save_failure_rolls_back_and_releases_key_for_retry() {
     );
 
     let mistakes_before = state.storage.lock().unwrap().list_mistakes().unwrap().len();
-    let items_before = state.items.len();
+    let items_before = state.lexicon.items.len();
     state.save_roleplay_issue_to_mistake(issue.clone(), true);
     assert!(state.roleplay.saved_issue_keys.contains(&key));
 
@@ -523,10 +541,11 @@ fn roleplay_issue_save_failure_rolls_back_and_releases_key_for_retry() {
             "mistake insert must roll back with failed card insert"
         );
     }
-    assert_eq!(state.items.len(), items_before);
+    assert_eq!(state.lexicon.items.len(), items_before);
     assert!(
         !state
             .mistakes
+            .items
             .iter()
             .any(|m| m.corrected == issue.corrected)
     );

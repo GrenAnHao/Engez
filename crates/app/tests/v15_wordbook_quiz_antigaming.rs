@@ -14,7 +14,7 @@ fn make_wordbook_state(root: &std::path::Path) -> AppState {
         AiConfig::default(),
         Rc::new(antd_rune::NoopHost),
     );
-    s.speaking_seed_attempted = true;
+    s.practice.speaking_seed_attempted = true;
     s
 }
 
@@ -99,7 +99,7 @@ fn way_quiz_gloss_and_distractors_prevent_picking_by_longest_option() {
     // Render real wordbook view: POS badge shows n. (not adv.) and all option texts wrap inside cards.
     let ui_dir = tempdir().unwrap();
     let mut state = make_wordbook_state(ui_dir.path());
-    state.active_wordbook_batch = batch.clone();
+    state.wordbook.active_wordbook_batch = batch.clone();
     state.wordbook_study.active_lemma = Some(way.lemma.clone());
     state.wordbook_study.options = opts.clone();
     state.wordbook_study.correct_idx = correct_idx;

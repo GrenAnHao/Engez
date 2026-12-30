@@ -19,15 +19,15 @@ fn clean_startup_seeds_assets_and_routes_to_onboarding() {
     let paths = AppPaths::from_root(dir.path().to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
 
     common::refresh_and_wait(&mut state);
 
     assert_eq!(state.route, NavRoute::Onboarding);
     assert!(!state.v1_upgrade_banner);
-    assert!(state.lexicon_count >= 350);
-    assert_eq!(state.wordbooks.len(), 9);
-    assert!(state.curriculum_units.len() >= 15);
+    assert!(state.lexicon.lexicon_count >= 350);
+    assert_eq!(state.wordbook.wordbooks.len(), 9);
+    assert!(state.curriculum.curriculum_units.len() >= 15);
     assert!(state.roleplay.scenarios.len() >= 30);
     assert!(state.paths.tts_cache_dir.is_dir());
 
@@ -65,7 +65,7 @@ fn clean_startup_seeds_assets_and_routes_to_onboarding() {
         AiConfig::default(),
         host2,
     );
-    state2.speaking_seed_attempted = true;
+    state2.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state2);
     assert_eq!(state2.route, NavRoute::Learn);
     assert_eq!(state2.profile.cefr_level, CefrLevel::B1);
@@ -114,13 +114,13 @@ fn v1_database_upgrade_sets_banner_and_adaptive_placement_test_persists() {
         AiConfig::default(),
         host,
     );
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut state);
 
     assert_eq!(state.route, NavRoute::Onboarding);
     assert!(state.v1_upgrade_banner);
-    assert_eq!(state.materials.len(), 1);
-    assert_eq!(state.materials[0].title, "Legacy V1 Article");
+    assert_eq!(state.practice.materials.len(), 1);
+    assert_eq!(state.practice.materials[0].title, "Legacy V1 Article");
 
     // Complete 10-question adaptive placement test answering every question correctly.
     state.start_placement_test(false);
@@ -145,7 +145,7 @@ fn v1_database_upgrade_sets_banner_and_adaptive_placement_test_persists() {
     assert_eq!(state.route, NavRoute::Learn);
     assert!(!state.v1_upgrade_banner);
     assert!(state.profile.cefr_level >= CefrLevel::B2);
-    assert_eq!(state.materials.len(), 1);
+    assert_eq!(state.practice.materials.len(), 1);
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn corrupted_db_enters_fatal_startup_error_page_without_panic_and_recovers_on_re
 
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut state = AppState::new_with_paths(paths.clone(), AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
 
     // Startup must not panic and must capture the fatal error + write diagnostic log.
     let err = state
@@ -235,7 +235,7 @@ fn future_schema_db_blocks_half_migrated_run_and_recovers_by_switching_user_dir(
     let headless = Rc::new(antd_rune::HeadlessHost::new());
     let host: Rc<dyn DesktopHost> = headless.clone();
     let mut state = AppState::new_with_paths(paths.clone(), AiConfig::default(), host);
-    state.speaking_seed_attempted = true;
+    state.practice.speaking_seed_attempted = true;
 
     let err = state
         .fatal_startup_error

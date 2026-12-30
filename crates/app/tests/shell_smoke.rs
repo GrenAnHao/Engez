@@ -41,9 +41,9 @@ fn builds_shell_for_every_route_and_inline_panel_state() {
         NavRoute::ReviewQueue,
     ] {
         state.route = route;
-        state.ai_draft_open = false;
+        state.lexicon.ai_draft_open = false;
         let _ = build_shell(&state, &ui);
-        state.ai_draft_open = true;
+        state.lexicon.ai_draft_open = true;
         let _ = build_shell(&state, &ui);
     }
 
@@ -63,7 +63,7 @@ fn builds_shell_for_every_route_and_inline_panel_state() {
         let _ = build_shell(&state, &ui);
     }
 
-    assert!(!state.listening_is_playing);
+    assert!(!state.practice.listening_is_playing);
     assert!(state.paths.db_path.exists());
     assert!(state.paths.audio_dir.is_dir());
 }
@@ -111,9 +111,9 @@ fn builds_views_with_long_dynamic_copy_and_popover_phrases() {
         },
         created_at: 0,
     };
-    state.curriculum_units.push(unit.clone());
-    state.graded_reader_unit_id = Some(unit.id.clone());
-    state.word_states.insert(
+    state.curriculum.curriculum_units.push(unit.clone());
+    state.practice.graded_reader_unit_id = Some(unit.id.clone());
+    state.wordbook.word_states.insert(
         "supercalifragilistic".to_owned(),
         UserWordState {
             lemma: "supercalifragilistic".to_owned(),
@@ -124,7 +124,7 @@ fn builds_views_with_long_dynamic_copy_and_popover_phrases() {
             updated_at: 1,
         },
     );
-    state.active_wordbook_batch.push(LexiconEntry {
+    state.wordbook.active_wordbook_batch.push(LexiconEntry {
         lemma: "station".to_owned(),
         phonetic: Some("/ˈsteɪʃn/".to_owned()),
         pos: Some("n.".to_owned()),
@@ -142,12 +142,12 @@ fn builds_views_with_long_dynamic_copy_and_popover_phrases() {
         tag: None,
         exchange: None,
     });
-    state.reader_lookup_popover = Some(WordLookupState {
+    state.lexicon.reader_lookup_popover = Some(WordLookupState {
         surface: "station".to_owned(),
         context: "Excuse me, where is the nearest subway station?".to_owned(),
         line_idx: 0,
         tok_idx: 7,
-        entry: state.active_wordbook_batch.first().cloned(),
+        entry: state.wordbook.active_wordbook_batch.first().cloned(),
         state: None,
     });
     state.roleplay.active_scenario_id = state.roleplay.scenarios.first().map(|sc| sc.id.clone());

@@ -25,7 +25,7 @@ fn new_state(root: &std::path::Path) -> AppState {
     let paths = AppPaths::from_root(root.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut s = AppState::new_with_paths(paths, AiConfig::default(), host);
-    s.speaking_seed_attempted = true;
+    s.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut s);
     s
 }
@@ -232,7 +232,7 @@ fn app_zip_export_import_roundtrip_and_json_pre_import_snapshot() {
     // Import ZIP into a completely separate AppState/user_dir (different machine simulation).
     let dir_b = tempdir().unwrap();
     let mut state_b = new_state(dir_b.path());
-    assert!(state_b.materials.is_empty());
+    assert!(state_b.practice.materials.is_empty());
     state_b.import_backup_zip_from_path(zip_path.clone());
     assert!(matches!(
         state_b.backup.import_status,
@@ -243,7 +243,7 @@ fn app_zip_export_import_roundtrip_and_json_pre_import_snapshot() {
         "ZIP import done and snapshot refreshed",
         |s| {
             matches!(s.backup.import_status, AsyncStatus::Ready(_))
-                && s.materials.iter().any(|m| m.id == mat_id)
+                && s.practice.materials.iter().any(|m| m.id == mat_id)
         },
     );
     if let AsyncStatus::Ready(rep) = &state_b.backup.import_status {
@@ -346,9 +346,9 @@ fn ecdict_failed_or_cancelled_download_never_drops_existing_attached_dict() {
         small_test_opts(),
     );
     common::wait_until(&mut state, "initial ECDICT attached", |s| {
-        !s.settings_draft.ecdict_downloading && s.ecdict_attached
+        !s.settings.settings_draft.ecdict_downloading && s.settings.ecdict_attached
     });
-    assert_eq!(state.ecdict_entry_count, Some(2));
+    assert_eq!(state.settings.ecdict_entry_count, Some(2));
     assert!(
         state
             .storage
@@ -370,15 +370,19 @@ fn ecdict_failed_or_cancelled_download_never_drops_existing_attached_dict() {
         &mut state,
         "corrupt download finished with failure notice",
         |s| {
-            !s.settings_draft.ecdict_downloading
-                && s.settings_draft
+            !s.settings.settings_draft.ecdict_downloading
+                && s.settings
+                    .settings_draft
                     .ecdict_notice
                     .as_ref()
                     .is_some_and(|(_, m)| m.contains("原有词典未受影响"))
         },
     );
-    assert!(state.ecdict_attached, "UI attached flag must stay true");
-    assert_eq!(state.ecdict_entry_count, Some(2));
+    assert!(
+        state.settings.ecdict_attached,
+        "UI attached flag must stay true"
+    );
+    assert_eq!(state.settings.ecdict_entry_count, Some(2));
     assert_eq!(
         state.profile.external_ecdict_path.as_deref(),
         dest_path.to_str()
@@ -403,13 +407,14 @@ fn ecdict_failed_or_cancelled_download_never_drops_existing_attached_dict() {
         bad_hash_opts,
     );
     common::wait_until(&mut state, "hash mismatch finished", |s| {
-        !s.settings_draft.ecdict_downloading
-            && s.settings_draft
+        !s.settings.settings_draft.ecdict_downloading
+            && s.settings
+                .settings_draft
                 .ecdict_notice
                 .as_ref()
                 .is_some_and(|(_, m)| m.contains("SHA-256") || m.contains("原有词典未受影响"))
     });
-    assert!(state.ecdict_attached);
+    assert!(state.settings.ecdict_attached);
     assert!(
         state
             .storage
@@ -423,21 +428,22 @@ fn ecdict_failed_or_cancelled_download_never_drops_existing_attached_dict() {
 
     // 3) Cancel mid-download with existing mounted dictionary -> old stays attached.
     state.download_and_attach_ecdict_from_url(format!("{}/slow.zip", server.base_url));
-    assert!(state.settings_draft.ecdict_downloading);
+    assert!(state.settings.settings_draft.ecdict_downloading);
     std::thread::sleep(Duration::from_millis(60));
     state.cancel_ecdict_download();
     common::wait_until(&mut state, "cancelled download finished", |s| {
-        !s.settings_draft.ecdict_downloading
-            && s.settings_draft
+        !s.settings.settings_draft.ecdict_downloading
+            && s.settings
+                .settings_draft
                 .ecdict_notice
                 .as_ref()
                 .is_some_and(|(_, m)| m.contains("已取消"))
     });
     assert!(
-        state.ecdict_attached,
+        state.settings.ecdict_attached,
         "cancel must not detach previously attached ECDICT"
     );
-    assert_eq!(state.ecdict_entry_count, Some(2));
+    assert_eq!(state.settings.ecdict_entry_count, Some(2));
     assert!(
         state
             .storage
@@ -924,16 +930,20 @@ fn zip_restore_prunes_missing_review_session_cards() {
         created_at: 1_000,
     };
     state_b.set_standalone_review_queue(vec![ghost_card.clone(), keep_card.clone()]);
-    let unit_id = state_b.curriculum_units[0].id.clone();
+    let unit_id = state_b.curriculum.curriculum_units[0].id.clone();
     state_b.start_guided_session(&unit_id);
     {
-        let gs = state_b.guided.as_mut().expect("guided session active");
+        let gs = state_b
+            .curriculum
+            .guided
+            .as_mut()
+            .expect("guided session active");
         let epoch = gs.recall.session_epoch + 1;
         let ctx = english_app::review::RecallContext {
-            items: &state_b.items,
-            cards: &state_b.cards,
-            builtin_lexicon: &state_b.builtin_lexicon,
-            curriculum_units: &state_b.curriculum_units,
+            items: &state_b.lexicon.items,
+            cards: &state_b.lexicon.cards,
+            builtin_lexicon: &state_b.lexicon.builtin_lexicon,
+            curriculum_units: &state_b.curriculum.curriculum_units,
             current_unit_id: Some(unit_id.as_str()),
             desired_retention: state_b.profile.effective_desired_retention(),
             now_ms: 2_000,
@@ -951,7 +961,7 @@ fn zip_restore_prunes_missing_review_session_cards() {
         |s| {
             matches!(s.backup.import_status, AsyncStatus::Ready(_))
                 && s.snapshot_seq > before_seq
-                && s.cards.iter().any(|c| c.id == restored_card_id)
+                && s.lexicon.cards.iter().any(|c| c.id == restored_card_id)
         },
     );
 
@@ -969,7 +979,7 @@ fn zip_restore_prunes_missing_review_session_cards() {
         Some(keep_card.id),
         "standalone review current card must advance past pruned ghost card"
     );
-    let gs = state_b.guided.as_ref().unwrap();
+    let gs = state_b.curriculum.guided.as_ref().unwrap();
     assert!(
         gs.recall.queue.iter().all(|c| c.id != ghost_card.id),
         "ZIP restore snapshot refresh must prune missing cards from guided warmup queue"
@@ -979,4 +989,99 @@ fn zip_restore_prunes_missing_review_session_cards() {
         Some(keep_card.id),
         "guided warmup target card must advance past pruned ghost card"
     );
+}
+
+#[test]
+fn settings_export_buttons_use_async_request_save_file() {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+
+    struct AsyncOnlySaveHost {
+        queue: RefCell<VecDeque<PathBuf>>,
+        requested_titles: RefCell<Vec<String>>,
+    }
+
+    impl FileDialogProvider for AsyncOnlySaveHost {
+        fn pick_files(&self, _options: &FileDialogOptions) -> Vec<PathBuf> {
+            Vec::new()
+        }
+
+        fn pick_folder(&self, _options: &FileDialogOptions) -> Option<PathBuf> {
+            None
+        }
+
+        // Mirror RuneNativeHost: synchronous `save_file` always returns None.
+        fn save_file(&self, _options: &FileDialogOptions) -> Option<PathBuf> {
+            None
+        }
+
+        fn request_save_file(
+            &self,
+            state: HostState<'_>,
+            options: &FileDialogOptions,
+            tx: &mut rune::Tx,
+            on_result: Box<dyn FnOnce(HostState<'_>, Option<PathBuf>, &mut rune::Tx)>,
+        ) {
+            self.requested_titles
+                .borrow_mut()
+                .push(options.title.clone().unwrap_or_default());
+            let picked = self.queue.borrow_mut().pop_front();
+            on_result(state, picked, tx);
+        }
+    }
+
+    impl ClipboardProvider for AsyncOnlySaveHost {
+        fn read_clipboard_text(&self) -> Option<String> {
+            None
+        }
+
+        fn write_clipboard_text(&self, _text: &str) -> bool {
+            false
+        }
+    }
+
+    impl WindowControlProvider for AsyncOnlySaveHost {
+        fn window_action(&self, _action: WindowAction) {}
+    }
+
+    let dir = tempdir().unwrap();
+    let json_out = dir.path().join("settings-export.json");
+    let zip_out = dir.path().join("settings-export.zip");
+    let host_impl = Rc::new(AsyncOnlySaveHost {
+        queue: RefCell::new(VecDeque::from([json_out.clone(), zip_out.clone()])),
+        requested_titles: RefCell::new(Vec::new()),
+    });
+    let host: Rc<dyn DesktopHost> = host_impl.clone();
+    let paths = AppPaths::from_root(dir.path().to_path_buf());
+    let mut state = AppState::new_with_paths(paths, AiConfig::default(), host);
+    state.practice.speaking_seed_attempted = true;
+    common::refresh_and_wait(&mut state);
+    state.route = NavRoute::GrowthSettings;
+    state.growth_tab = GrowthTab::Settings;
+
+    let mut rt = rune::Runtime::new(
+        state,
+        english_app::views::root_view,
+        (1440.0, 2600.0),
+        rune::Env::default(),
+    );
+    rt.window_focus(true);
+    rt.frame(0.0);
+    rt.frame(0.2);
+
+    rt.click("set-export-btn");
+    rt.frame(0.3);
+    common::wait_until(&mut rt.state, "JSON export via request_save_file", |s| {
+        matches!(s.backup.export_status, AsyncStatus::Ready(_)) && json_out.is_file()
+    });
+
+    rt.frame(0.4);
+    rt.click("set-export-zip-btn");
+    rt.frame(0.5);
+    common::wait_until(&mut rt.state, "ZIP export via request_save_file", |s| {
+        matches!(s.backup.export_status, AsyncStatus::Ready(_)) && zip_out.is_file()
+    });
+
+    assert_eq!(host_impl.requested_titles.borrow().len(), 2);
 }

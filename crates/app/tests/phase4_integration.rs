@@ -239,8 +239,8 @@ fn phase4_today_plan_streak_export_and_error_states() {
         state.route,
         NavRoute::Practice(english_app::PracticeTab::MyMaterials)
     );
-    assert_eq!(state.listening_material_id, Some(audio_mat_id));
-    assert_eq!(state.listening_active_segment_id, Some(seg_id));
+    assert_eq!(state.practice.listening_material_id, Some(audio_mat_id));
+    assert_eq!(state.practice.listening_active_segment_id, Some(seg_id));
     assert!(!state.hybrid_audio.lock().unwrap().audio().is_playing());
 
     state.open_speaking_from_plan(pending_prompt_id);
@@ -248,7 +248,10 @@ fn phase4_today_plan_streak_export_and_error_states() {
         state.route,
         NavRoute::Practice(english_app::PracticeTab::Speaking)
     );
-    assert_eq!(state.speaking_selected_item_id, Some(pending_prompt_id));
+    assert_eq!(
+        state.practice.speaking_selected_item_id,
+        Some(pending_prompt_id)
+    );
     assert!(!state.hybrid_audio.lock().unwrap().audio().is_playing());
 
     // 3. Export all 7 tables to JSON and verify validity + no leaked API key.
@@ -284,11 +287,11 @@ fn phase4_today_plan_streak_export_and_error_states() {
     // 4. Render smoke across all 7 routes, all 4 right-panel tabs, loading & error states.
     state.loading_hint = Some("正在加载数据...".to_owned());
     state.last_error = Some((ErrorScope::Global, "模拟全局错误".to_owned(), true));
-    state.ai_status = AsyncStatus::Error {
+    state.lexicon.ai_status = AsyncStatus::Error {
         message: "AI 请求超时".to_owned(),
         retryable: true,
     };
-    state.speaking_status = AsyncStatus::Loading("正在转写...".to_owned());
+    state.practice.speaking_status = AsyncStatus::Loading("正在转写...".to_owned());
     let theme = state.theme();
     let ui = UiCtx::new(
         theme,
@@ -296,7 +299,7 @@ fn phase4_today_plan_streak_export_and_error_states() {
         state.store.clone(),
         Rc::clone(&state.host),
     );
-    state.ai_draft_open = true;
+    state.lexicon.ai_draft_open = true;
     for route in [
         NavRoute::Onboarding,
         NavRoute::Learn,

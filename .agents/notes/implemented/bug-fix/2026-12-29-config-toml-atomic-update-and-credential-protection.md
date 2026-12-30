@@ -29,7 +29,7 @@ Status: implemented
    - 既有 `AiConfig::save_to_file` 保留签名与「全量写 `[ai]` 字段」语义（兼容直接调用方），内部委托 `save_ai_settings_to_file(..., true, true)` 走 `update_config_toml`；doc 明确 UI 设置页保存优先用 `save_ai_settings_to_file`。
    - `patch_whisper_paths_in_config` 改为 `update_config_toml` 闭包只改 `whisper_cpp_bin`/`whisper_cpp_model` 两键（删掉旧的无锁两步 rename 实现）。
    - `paths::save_input_device_id`（`crates/app/src/paths.rs`）改为 `english_ai::update_config_toml` 闭包只改 `[audio].input_device_id`（保留原 `None`/空白时删键且 `audio` 表变空则移除空 `audio` 节的规则），`AiError` 映射为 `io::Error`（含「解析失败」用 `ErrorKind::InvalidData`，其余 `ErrorKind::Other` 经 `io::Error::other`）。
-3. **设置页草稿脏标志与环境变量 key 保护（`SettingsDraft` 在 `crates/app/src/state_v2.rs`）**：
+3. **设置页草稿脏标志与环境变量 key 保护（`SettingsDraft` 在 `crates/app/src/settings/mod.rs`）**：
    - 新增 `pub` 字段：`api_key_dirty: bool`、`api_key_from_env: bool`、`whisper_paths_dirty: bool`、`whisper_paths_baseline: (Option<PathBuf>, Option<PathBuf>)`。`from_config` 初始化标志全 `false`、whisper 基线取传入 `cfg` 的 whisper 路径（`from_config` 本身保持原签名，兼容既有测试调用）。
    - `apply_api_key_source(&mut self, sources)`（在 `AppState::build` 构造草稿后调用）：`api_key_from_env = sources.api_key == ConfigValueSource::Env`；为 true 时把 `api_key_edit` 清空为 `""`（env 明文不放进 UI 草稿文本），`api_key_dirty=false`。
    - 设置视图（`views/growth_settings.rs`）：`set-ai-key` 的 `.on_edit` 置 `api_key_dirty = true`；当 `api_key_from_env && api_key_edit.text.trim().is_empty()` 时 placeholder 显示 `"由环境变量提供（保存不会写入文件）"`（外层 `config_field` 既有 `环境变量覆盖` 徽章不变），否则保持原 placeholder。`set-whisper-bin`（`whisper_cpp_bin_edit`）与 `set-whisper-cpp-model`（`whisper_cpp_model_edit`）的 `.on_edit` 各置 `whisper_paths_dirty = true`（注意区分远端模型名输入 `set-whisper-model`/`whisper_model_edit`，后者不改 whisper 文件路径守卫）。

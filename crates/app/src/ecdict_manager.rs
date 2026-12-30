@@ -7,6 +7,7 @@ use rune::TextEdit;
 use uuid::Uuid;
 
 use crate::events::{AppEvent, AsyncStatus, ErrorScope};
+use crate::settings::SettingsEvent;
 use crate::state::{AppState, now_utc_ms};
 
 pub const DEFAULT_ECDICT_DOWNLOAD_URL: &str =
@@ -29,7 +30,7 @@ impl AppState {
     // ─── Cache Maintenance ────────────────────────────────────────────────
 
     pub fn clear_tts_cache(&mut self) {
-        if self.tts_cache_clearing {
+        if self.settings.tts_cache_clearing {
             return;
         }
         // Release any active cached-TTS player handle first (important on Windows so open
@@ -42,8 +43,8 @@ impl AppState {
         if playing_tts_cache {
             self.stop_all_audio();
         }
-        self.active_tts_playback = None;
-        self.tts_cache_clearing = true;
+        self.settings.active_tts_playback = None;
+        self.settings.tts_cache_clearing = true;
         let paths = self.paths.clone();
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
@@ -53,8 +54,10 @@ impl AppState {
             })
             .await;
             let ev = match res {
-                Ok(inner) => AppEvent::TtsCacheCleared(inner),
-                Err(e) => AppEvent::TtsCacheCleared(Err(format!("后台清理任务异常：{e}"))),
+                Ok(inner) => AppEvent::Settings(SettingsEvent::TtsCacheCleared(inner)),
+                Err(e) => AppEvent::Settings(SettingsEvent::TtsCacheCleared(Err(format!(
+                    "后台清理任务异常：{e}"
+                )))),
             };
             let _ = tx.send(ev);
             if let Some(w) = waker {
@@ -67,7 +70,7 @@ impl AppState {
         &mut self,
         res: Result<crate::paths::TtsCacheClearReport, String>,
     ) {
-        self.tts_cache_clearing = false;
+        self.settings.tts_cache_clearing = false;
         match res {
             Ok(rep) if rep.removed_files == 0 && rep.skipped_files == 0 => {
                 self.toast_keyed(
@@ -150,28 +153,28 @@ impl AppState {
                     let count_suffix = entry_count
                         .map(|c| format!("（{c} 词条）"))
                         .unwrap_or_default();
-                    let _ = tx.send(AppEvent::EcdictStatusChanged {
+                    let _ = tx.send(AppEvent::Settings(SettingsEvent::EcdictStatusChanged {
                         attached: true,
                         path: Some(p.clone()),
                         entry_count,
                         message: format!("已挂载外部词典{count_suffix}：{p}"),
-                    });
+                    }));
                 }
                 Ok(Err(message)) => {
-                    let _ = tx.send(AppEvent::EcdictStatusChanged {
+                    let _ = tx.send(AppEvent::Settings(SettingsEvent::EcdictStatusChanged {
                         attached: false,
                         path: None,
                         entry_count: None,
                         message: format!("挂载失败：{message}"),
-                    });
+                    }));
                 }
                 Err(e) => {
-                    let _ = tx.send(AppEvent::EcdictStatusChanged {
+                    let _ = tx.send(AppEvent::Settings(SettingsEvent::EcdictStatusChanged {
                         attached: false,
                         path: None,
                         entry_count: None,
                         message: format!("挂载失败：{e}"),
-                    });
+                    }));
                 }
             }
             if let Some(w) = waker {
@@ -181,14 +184,20 @@ impl AppState {
     }
 
     pub fn cancel_ecdict_download(&mut self) {
-        if let Some(flag) = self.ecdict_cancel_flag.as_ref() {
+        if let Some(flag) = self.settings.ecdict_cancel_flag.as_ref() {
             flag.store(true, Ordering::SeqCst);
-            self.settings_draft.ecdict_download_stage = Some("正在取消下载...".to_owned());
+            self.settings.settings_draft.ecdict_download_stage = Some("正在取消下载...".to_owned());
         }
     }
 
     pub fn download_and_attach_ecdict(&mut self) {
-        let raw = self.settings_draft.ecdict_url_edit.text.trim().to_owned();
+        let raw = self
+            .settings
+            .settings_draft
+            .ecdict_url_edit
+            .text
+            .trim()
+            .to_owned();
         let url = if raw.is_empty() {
             DEFAULT_ECDICT_DOWNLOAD_URL.to_owned()
         } else {
@@ -214,28 +223,28 @@ impl AppState {
         url: String,
         mut opts: english_storage::EcdictInstallOptions,
     ) {
-        if self.settings_draft.ecdict_downloading {
+        if self.settings.settings_draft.ecdict_downloading {
             return;
         }
         let trimmed = url.trim().to_owned();
         if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-            self.settings_draft.ecdict_notice = Some((
+            self.settings.settings_draft.ecdict_notice = Some((
                 false,
                 "请输入有效的 http:// 或 https:// 下载地址。".to_owned(),
             ));
             return;
         }
 
-        let prev_attached = self.ecdict_attached;
+        let prev_attached = self.settings.ecdict_attached;
         let prev_path = self.profile.external_ecdict_path.clone();
-        let prev_count = self.ecdict_entry_count;
+        let prev_count = self.settings.ecdict_entry_count;
 
-        self.settings_draft.ecdict_downloading = true;
-        self.settings_draft.ecdict_download_pct = 0.0;
-        self.settings_draft.ecdict_download_stage = Some("正在连接下载源...".to_owned());
-        self.settings_draft.ecdict_notice = None;
+        self.settings.settings_draft.ecdict_downloading = true;
+        self.settings.settings_draft.ecdict_download_pct = 0.0;
+        self.settings.settings_draft.ecdict_download_stage = Some("正在连接下载源...".to_owned());
+        self.settings.settings_draft.ecdict_notice = None;
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        self.ecdict_cancel_flag = Some(Arc::clone(&cancel_flag));
+        self.settings.ecdict_cancel_flag = Some(Arc::clone(&cancel_flag));
         opts.cancel_flag = Some(Arc::clone(&cancel_flag));
 
         let storage = Arc::clone(&self.storage);
@@ -268,11 +277,13 @@ impl AppState {
                             }
                             _ => format!("正在下载 {dmb:.1} MB..."),
                         };
-                        let _ = tx_prog.send(AppEvent::EcdictDownloadProgress {
-                            downloaded_bytes: downloaded,
-                            total_bytes: total,
-                            stage,
-                        });
+                        let _ = tx_prog.send(AppEvent::Settings(
+                            SettingsEvent::EcdictDownloadProgress {
+                                downloaded_bytes: downloaded,
+                                total_bytes: total,
+                                stage,
+                            },
+                        ));
                     },
                 )
                 .await;
@@ -289,11 +300,11 @@ impl AppState {
                 }
 
                 // 2. Extract + validate candidate in background WITHOUT Storage lock and WITHOUT touching old dict.
-                let _ = tx.send(AppEvent::EcdictDownloadProgress {
+                let _ = tx.send(AppEvent::Settings(SettingsEvent::EcdictDownloadProgress {
                     downloaded_bytes: 100,
                     total_bytes: Some(100),
                     stage: "正在解压并预校验词典（当前词典保持可用）...".to_owned(),
-                });
+                }));
                 let zip_c = zip_tmp.clone();
                 let dest_c = dest.clone();
                 let opts_c = opts.clone();
@@ -316,11 +327,11 @@ impl AppState {
                 // 3. Brief lock for atomic swap + attach + profile path update.
                 let dest_for_lock = dest.clone();
                 let tx2 = tx.clone();
-                let _ = tx2.send(AppEvent::EcdictDownloadProgress {
+                let _ = tx2.send(AppEvent::Settings(SettingsEvent::EcdictDownloadProgress {
                     downloaded_bytes: 100,
                     total_bytes: Some(100),
                     stage: "正在原子替换并挂载词典...".to_owned(),
-                });
+                }));
                 let swap = tokio::task::spawn_blocking(move || -> Result<(String, usize), String> {
                     let mut st = storage.lock().map_err(|e| e.to_string())?;
                     let installed_count = st
@@ -349,26 +360,28 @@ impl AppState {
             let _ = tokio::fs::remove_file(&zip_tmp).await;
 
             let ev = match run {
-                Ok((dest_str, entry_count)) => AppEvent::EcdictStatusChanged {
-                    attached: true,
-                    path: Some(dest_str.clone()),
-                    entry_count: Some(entry_count),
-                    message: format!(
-                        "已下载并挂载完整 ECDICT（{entry_count} 词条，已通过完整性校验）：{dest_str}"
-                    ),
-                },
+                Ok((dest_str, entry_count)) => {
+                    AppEvent::Settings(SettingsEvent::EcdictStatusChanged {
+                        attached: true,
+                        path: Some(dest_str.clone()),
+                        entry_count: Some(entry_count),
+                        message: format!(
+                            "已下载并挂载完整 ECDICT（{entry_count} 词条，已通过完整性校验）：{dest_str}"
+                        ),
+                    })
+                }
                 Err(message) => {
                     let display_msg = if message == CANCELLED {
                         "已取消完整 ECDICT 下载，当前词典未受影响。".to_owned()
                     } else {
                         format!("下载或安装失败（原有词典未受影响）：{message}")
                     };
-                    AppEvent::EcdictStatusChanged {
+                    AppEvent::Settings(SettingsEvent::EcdictStatusChanged {
                         attached: prev_attached,
                         path: prev_path,
                         entry_count: prev_count,
                         message: display_msg,
-                    }
+                    })
                 }
             };
             let _ = tx.send(ev);
@@ -394,12 +407,12 @@ impl AppState {
                     .map_err(|e| e.to_string())
             })
             .await;
-            let _ = tx.send(AppEvent::EcdictStatusChanged {
+            let _ = tx.send(AppEvent::Settings(SettingsEvent::EcdictStatusChanged {
                 attached: false,
                 path: None,
                 entry_count: None,
                 message: "已卸载外部词典，继续使用内置离线词典。".to_owned(),
-            });
+            }));
             if let Some(w) = waker {
                 w();
             }
@@ -407,20 +420,27 @@ impl AppState {
     }
 
     pub fn apply_ai_preset(&mut self, preset: &english_ai::ProviderPreset) {
-        self.settings_draft.base_url_edit = TextEdit::new(preset.base_url);
-        self.settings_draft.chat_path_edit = TextEdit::new(preset.chat_path);
-        self.settings_draft.model_edit = TextEdit::new(preset.model);
+        self.settings.settings_draft.base_url_edit = TextEdit::new(preset.base_url);
+        self.settings.settings_draft.chat_path_edit = TextEdit::new(preset.chat_path);
+        self.settings.settings_draft.model_edit = TextEdit::new(preset.model);
         if let Some(key) = preset.default_api_key_placeholder
-            && self.settings_draft.api_key_edit.text.trim().is_empty()
+            && self
+                .settings
+                .settings_draft
+                .api_key_edit
+                .text
+                .trim()
+                .is_empty()
         {
-            self.settings_draft.api_key_edit = TextEdit::new(key);
-            self.settings_draft.api_key_dirty = true;
+            self.settings.settings_draft.api_key_edit = TextEdit::new(key);
+            self.settings.settings_draft.api_key_dirty = true;
         }
-        self.settings_draft.test_status = AsyncStatus::Idle;
+        self.settings.settings_draft.test_status = AsyncStatus::Idle;
     }
 
     pub fn save_and_test_ai_config(&mut self, run_test: bool) {
         let timeout_secs = self
+            .settings
             .settings_draft
             .timeout_secs_edit
             .text
@@ -430,6 +450,7 @@ impl AppState {
             .filter(|&v| v > 0)
             .unwrap_or(30);
         let whisper_timeout_secs = self
+            .settings
             .settings_draft
             .whisper_timeout_secs_edit
             .text
@@ -437,22 +458,52 @@ impl AppState {
             .parse::<u64>()
             .ok()
             .filter(|&v| v > 0)
-            .unwrap_or_else(|| self.ai_config.whisper_timeout_secs.max(1));
-        let bin_str = self.settings_draft.whisper_cpp_bin_edit.text.trim();
-        let model_path_str = self.settings_draft.whisper_cpp_model_edit.text.trim();
+            .unwrap_or_else(|| self.settings.ai_config.whisper_timeout_secs.max(1));
+        let bin_str = self
+            .settings
+            .settings_draft
+            .whisper_cpp_bin_edit
+            .text
+            .trim();
+        let model_path_str = self
+            .settings
+            .settings_draft
+            .whisper_cpp_model_edit
+            .text
+            .trim();
 
         let file_cfg = AiConfig {
             base_url: self
+                .settings
                 .settings_draft
                 .base_url_edit
                 .text
                 .trim()
                 .trim_end_matches('/')
                 .to_owned(),
-            chat_path: self.settings_draft.chat_path_edit.text.trim().to_owned(),
-            api_key: self.settings_draft.api_key_edit.text.trim().to_owned(),
-            model: self.settings_draft.model_edit.text.trim().to_owned(),
+            chat_path: self
+                .settings
+                .settings_draft
+                .chat_path_edit
+                .text
+                .trim()
+                .to_owned(),
+            api_key: self
+                .settings
+                .settings_draft
+                .api_key_edit
+                .text
+                .trim()
+                .to_owned(),
+            model: self
+                .settings
+                .settings_draft
+                .model_edit
+                .text
+                .trim()
+                .to_owned(),
             whisper_model: self
+                .settings
                 .settings_draft
                 .whisper_model_edit
                 .text
@@ -464,16 +515,19 @@ impl AppState {
             whisper_timeout_secs,
         };
 
-        let write_api_key = self.settings_draft.should_write_api_key(&file_cfg.api_key);
-        let (draft_bin, draft_model) = self.settings_draft.current_whisper_paths();
-        let write_whisper = self.settings_draft.whisper_paths_dirty
-            || draft_bin != self.settings_draft.whisper_paths_baseline.0
-            || draft_model != self.settings_draft.whisper_paths_baseline.1;
+        let write_api_key = self
+            .settings
+            .settings_draft
+            .should_write_api_key(&file_cfg.api_key);
+        let (draft_bin, draft_model) = self.settings.settings_draft.current_whisper_paths();
+        let write_whisper = self.settings.settings_draft.whisper_paths_dirty
+            || draft_bin != self.settings.settings_draft.whisper_paths_baseline.0
+            || draft_model != self.settings.settings_draft.whisper_paths_baseline.1;
 
         if let Err(e) =
             file_cfg.save_ai_settings_to_file(&self.paths.config_path, write_api_key, write_whisper)
         {
-            self.settings_draft.test_status = AsyncStatus::Error {
+            self.settings.settings_draft.test_status = AsyncStatus::Error {
                 message: format!("写入 config.toml 失败：{e}"),
                 retryable: false,
             };
@@ -483,43 +537,46 @@ impl AppState {
         }
 
         if write_whisper {
-            self.settings_draft.whisper_paths_baseline = (draft_bin, draft_model);
-            self.settings_draft.whisper_paths_dirty = false;
+            self.settings.settings_draft.whisper_paths_baseline = (draft_bin, draft_model);
+            self.settings.settings_draft.whisper_paths_dirty = false;
         } else {
             let (file_cfg, _) = AiConfig::load_with_lookup(Some(&self.paths.config_path), |_| None);
-            self.settings_draft.whisper_cpp_bin_edit = TextEdit::new(
+            self.settings.settings_draft.whisper_cpp_bin_edit = TextEdit::new(
                 file_cfg
                     .whisper_cpp_bin
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default(),
             );
-            self.settings_draft.whisper_cpp_model_edit = TextEdit::new(
+            self.settings.settings_draft.whisper_cpp_model_edit = TextEdit::new(
                 file_cfg
                     .whisper_cpp_model
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default(),
             );
-            self.settings_draft.whisper_paths_baseline =
-                self.settings_draft.current_whisper_paths();
-            self.settings_draft.whisper_paths_dirty = false;
+            self.settings.settings_draft.whisper_paths_baseline =
+                self.settings.settings_draft.current_whisper_paths();
+            self.settings.settings_draft.whisper_paths_dirty = false;
         }
 
         let (effective_cfg, sources) = AiConfig::load_with_sources(Some(&self.paths.config_path));
         if let Ok(client) = AiClient::from_config(effective_cfg.clone()) {
             self.ai = Arc::new(client);
         }
-        let _ = self.event_tx.send(AppEvent::AiConfigSaved {
-            config: effective_cfg,
-            sources,
-        });
+        let _ = self
+            .event_tx
+            .send(AppEvent::Settings(SettingsEvent::AiConfigSaved {
+                config: Box::new(effective_cfg),
+                sources: Box::new(sources),
+            }));
 
         if !run_test {
             return;
         }
 
-        self.settings_draft.test_status = AsyncStatus::Loading("正在测试 AI 连接...".to_owned());
+        self.settings.settings_draft.test_status =
+            AsyncStatus::Loading("正在测试 AI 连接...".to_owned());
         let ai = Arc::clone(&self.ai);
         let tx = self.event_tx.clone();
         let waker = self.waker.clone();
@@ -527,7 +584,7 @@ impl AppState {
         self.runtime.spawn(async move {
             match ai.test_connection().await {
                 Ok(res) => {
-                    let _ = tx.send(AppEvent::AiConnectionTested(res));
+                    let _ = tx.send(AppEvent::Settings(SettingsEvent::AiConnectionTested(res)));
                 }
                 Err(err) => {
                     let _ = tx.send(AppEvent::Error {

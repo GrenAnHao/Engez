@@ -2,15 +2,19 @@
 
 pub mod asr_manager;
 pub mod backup;
+pub mod curriculum;
 pub mod ecdict_manager;
 pub mod events;
+pub mod lexicon;
 pub mod logging;
+pub mod mistakes;
 pub mod paths;
+pub mod practice;
 pub mod refresh;
 pub mod request_guard;
 pub mod review;
-pub mod review_engine;
 pub mod roleplay;
+pub mod settings;
 pub mod shortcuts;
 pub mod state;
 pub mod state_deletion;
@@ -22,6 +26,7 @@ pub mod state_study_time;
 pub mod state_v2;
 pub mod state_wordbook;
 pub mod views;
+pub mod wordbook;
 pub mod wordbook_study;
 
 use antd_rune::prelude::*;

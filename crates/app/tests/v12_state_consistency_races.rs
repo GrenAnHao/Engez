@@ -21,7 +21,7 @@ fn new_state(root: &std::path::Path) -> AppState {
     let paths = AppPaths::from_root(root.to_path_buf());
     let host: Rc<dyn DesktopHost> = Rc::new(antd_rune::NoopHost);
     let mut s = AppState::new_with_paths(paths, AiConfig::default(), host);
-    s.speaking_seed_attempted = true;
+    s.practice.speaking_seed_attempted = true;
     common::refresh_and_wait(&mut s);
     s
 }
@@ -63,11 +63,13 @@ fn stale_profile_saved_and_stale_snapshots_cannot_roll_back_newer_in_memory_stat
     // Inject a LATE-arriving ProfileSaved from an older save (smaller updated_at, model = tts-1).
     state
         .event_tx
-        .send(AppEvent::ProfileSaved {
-            profile: stale_profile,
-            toast: Some("旧保存提示".to_owned()),
-            refresh: false,
-        })
+        .send(AppEvent::Settings(
+            english_app::settings::SettingsEvent::ProfileSaved {
+                profile: Box::new(stale_profile),
+                toast: Some("旧保存提示".to_owned()),
+                refresh: false,
+            },
+        ))
         .unwrap();
     state.drain_events();
     assert_eq!(
@@ -79,7 +81,7 @@ fn stale_profile_saved_and_stale_snapshots_cannot_roll_back_newer_in_memory_stat
     let ghost_id = Uuid::new_v4();
     let item_id = Uuid::new_v4();
     let ghost_card = card(ghost_id, item_id);
-    state.cards = vec![ghost_card.clone()];
+    state.lexicon.cards = vec![ghost_card.clone()];
     state.set_standalone_review_queue(vec![ghost_card.clone()]);
 
     // Apply newer refresh #100 whose card list no longer includes ghost card (deleted on server).
@@ -99,7 +101,7 @@ fn stale_profile_saved_and_stale_snapshots_cannot_roll_back_newer_in_memory_stat
         .unwrap();
     state.drain_events();
 
-    assert!(state.cards.iter().all(|c| c.id != ghost_id));
+    assert!(state.lexicon.cards.iter().all(|c| c.id != ghost_id));
     assert!(
         state.review.recall.queue.iter().all(|c| c.id != ghost_id),
         "deleted ghost card pruned from review_queue"
@@ -132,7 +134,7 @@ fn stale_profile_saved_and_stale_snapshots_cannot_roll_back_newer_in_memory_stat
         .unwrap();
     state.drain_events();
     assert!(
-        state.cards.iter().all(|c| c.id != ghost_id),
+        state.lexicon.cards.iter().all(|c| c.id != ghost_id),
         "stale lower-sequence snapshot ignored"
     );
     assert!(
@@ -194,11 +196,13 @@ fn mistakes_refreshed_never_overwrites_newer_cards_plan_or_recall_draft() {
     let counts_new = BTreeMap::from([("grammar".to_owned(), 1usize)]);
     state
         .event_tx
-        .send(AppEvent::MistakesRefreshed(Box::new(MistakesSnapshot {
-            refresh_id: 201,
-            mistakes: vec![m_new.clone()],
-            unresolved_mistakes_by_error_type: counts_new.clone(),
-        })))
+        .send(AppEvent::Mistakes(
+            english_app::mistakes::MistakeEvent::Refreshed(Box::new(MistakesSnapshot {
+                refresh_id: 201,
+                mistakes: vec![m_new.clone()],
+                unresolved_mistakes_by_error_type: counts_new.clone(),
+            })),
+        ))
         .unwrap();
     // Follow immediately with a stale lower-refresh_id MistakesRefreshed (#50).
     let m_stale = english_app::state_mistakes::new_mistake(
@@ -214,20 +218,25 @@ fn mistakes_refreshed_never_overwrites_newer_cards_plan_or_recall_draft() {
     );
     state
         .event_tx
-        .send(AppEvent::MistakesRefreshed(Box::new(MistakesSnapshot {
-            refresh_id: 50,
-            mistakes: vec![m_stale],
-            unresolved_mistakes_by_error_type: BTreeMap::from([("spelling".to_owned(), 9usize)]),
-        })))
+        .send(AppEvent::Mistakes(
+            english_app::mistakes::MistakeEvent::Refreshed(Box::new(MistakesSnapshot {
+                refresh_id: 50,
+                mistakes: vec![m_stale],
+                unresolved_mistakes_by_error_type: BTreeMap::from([(
+                    "spelling".to_owned(),
+                    9usize,
+                )]),
+            })),
+        ))
         .unwrap();
     state.drain_events();
 
     // Mistakes updated from #201 (ignoring stale #50).
-    assert_eq!(state.mistakes, vec![m_new]);
+    assert_eq!(state.mistakes.items, vec![m_new]);
     assert_eq!(state.stats.unresolved_mistakes_by_error_type, counts_new);
 
     // Cards, plan, review stats, standalone queue, and active recall draft untouched.
-    assert_eq!(state.cards, vec![card_new.clone()]);
+    assert_eq!(state.lexicon.cards, vec![card_new.clone()]);
     assert_eq!(state.plan.due_cards, vec![card_new.clone()]);
     assert_eq!(state.stats.reviews_today, 15);
     assert_eq!(state.stats.streak_days, 6);
@@ -295,16 +304,20 @@ fn deleted_card_not_resurrected_by_stale_snapshot_or_optimistic_rollback() {
 
     // Put both cards in standalone review and in guided warm-up.
     state.set_standalone_review_queue(vec![c1.clone(), c2.clone()]);
-    let unit_id = state.curriculum_units[0].id.clone();
+    let unit_id = state.curriculum.curriculum_units[0].id.clone();
     state.start_guided_session(&unit_id);
     {
-        let gs = state.guided.as_mut().expect("guided session active");
+        let gs = state
+            .curriculum
+            .guided
+            .as_mut()
+            .expect("guided session active");
         let epoch = gs.recall.session_epoch + 1;
         let ctx = english_app::review::RecallContext {
-            items: &state.items,
-            cards: &state.cards,
-            builtin_lexicon: &state.builtin_lexicon,
-            curriculum_units: &state.curriculum_units,
+            items: &state.lexicon.items,
+            cards: &state.lexicon.cards,
+            builtin_lexicon: &state.lexicon.builtin_lexicon,
+            curriculum_units: &state.curriculum.curriculum_units,
             current_unit_id: Some(unit_id.as_str()),
             desired_retention: state.profile.effective_desired_retention(),
             now_ms,
@@ -321,7 +334,7 @@ fn deleted_card_not_resurrected_by_stale_snapshot_or_optimistic_rollback() {
         Err("simulated failure after card deletion".to_owned())
     });
     {
-        let gs = state.guided.as_mut().unwrap();
+        let gs = state.curriculum.guided.as_mut().unwrap();
         assert_eq!(gs.recall.done, 1);
         assert!(gs.recall.is_card_rating_pending(c1.id));
         assert_eq!(gs.recall.target_card().map(|c| c.id), Some(c2.id));
@@ -372,13 +385,14 @@ fn deleted_card_not_resurrected_by_stale_snapshot_or_optimistic_rollback() {
         &mut state,
         "optimistic failure settled for deleted c1",
         |s| {
-            s.guided
+            s.curriculum
+                .guided
                 .as_ref()
                 .is_some_and(|gs| !gs.recall.is_card_rating_pending(c1.id))
         },
     );
 
-    let gs = state.guided.as_ref().unwrap();
+    let gs = state.curriculum.guided.as_ref().unwrap();
     assert_eq!(
         gs.recall.done, 0,
         "failed optimistic rating must undo its own done increment"
@@ -415,7 +429,7 @@ fn deleted_card_not_resurrected_by_stale_snapshot_or_optimistic_rollback() {
     state.drain_events();
 
     assert_eq!(
-        state.cards.iter().map(|c| c.id).collect::<Vec<_>>(),
+        state.lexicon.cards.iter().map(|c| c.id).collect::<Vec<_>>(),
         vec![c2.id]
     );
     assert_eq!(
@@ -430,6 +444,7 @@ fn deleted_card_not_resurrected_by_stale_snapshot_or_optimistic_rollback() {
     );
     assert_eq!(
         state
+            .curriculum
             .guided
             .as_ref()
             .unwrap()
@@ -439,5 +454,379 @@ fn deleted_card_not_resurrected_by_stale_snapshot_or_optimistic_rollback() {
             .map(|c| c.id)
             .collect::<Vec<_>>(),
         vec![c2.id]
+    );
+}
+
+#[test]
+fn domain_consolidation_guards_state_v2_review_engine_apply_event_and_app_event() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    // 1. Version-bucketed `state_v2.rs` must contain zero `impl AppState` blocks (only compat re-exports).
+    let state_v2 = std::fs::read_to_string(manifest_dir.join("src/state_v2.rs")).unwrap();
+    assert!(
+        !state_v2.contains("impl AppState"),
+        "src/state_v2.rs must not contain impl AppState blocks after ARCH-1 domain consolidation"
+    );
+
+    // 2. Legacy `review_engine.rs` has been removed and folded into `src/review/standalone.rs`.
+    assert!(
+        !manifest_dir.join("src/review_engine.rs").exists(),
+        "src/review_engine.rs should be removed (migrated to src/review/standalone.rs)"
+    );
+    assert!(manifest_dir.join("src/review/standalone.rs").is_file());
+
+    // 3. `AppState::apply_event` stays a concise top-level router (< 150 lines).
+    let state_rs = std::fs::read_to_string(manifest_dir.join("src/state.rs")).unwrap();
+    let apply_start = state_rs
+        .lines()
+        .position(|l| l.trim_start().starts_with("fn apply_event("))
+        .expect("fn apply_event must exist in src/state.rs");
+    let mut brace_depth = 0usize;
+    let mut seen_open = false;
+    let mut apply_lines = 0usize;
+    for line in state_rs.lines().skip(apply_start) {
+        apply_lines += 1;
+        for ch in line.chars() {
+            if ch == '{' {
+                brace_depth += 1;
+                seen_open = true;
+            } else if ch == '}' {
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+        }
+        if seen_open && brace_depth == 0 {
+            break;
+        }
+    }
+    assert!(
+        apply_lines < 150,
+        "AppState::apply_event must remain < 150 lines, got {apply_lines}"
+    );
+
+    // 4. Top-level `AppEvent` converges to 9 domain sub-events + shell/lifecycle variants (<= 20).
+    let events_rs = std::fs::read_to_string(manifest_dir.join("src/events.rs")).unwrap();
+    let mut enum_lines = Vec::new();
+    let mut in_enum = false;
+    let mut enum_depth = 0usize;
+    for line in events_rs.lines() {
+        if !in_enum {
+            if line.trim_start().starts_with("pub enum AppEvent {") {
+                in_enum = true;
+            } else {
+                continue;
+            }
+        }
+        enum_lines.push(line);
+        for ch in line.chars() {
+            if ch == '{' {
+                enum_depth += 1;
+            } else if ch == '}' {
+                enum_depth = enum_depth.saturating_sub(1);
+            }
+        }
+        if enum_depth == 0 {
+            break;
+        }
+    }
+    assert!(
+        in_enum && enum_depth == 0,
+        "pub enum AppEvent block must exist and close cleanly in src/events.rs"
+    );
+    let enum_block = enum_lines.join("\n");
+    for domain_variant in [
+        "Review(ReviewEvent)",
+        "Curriculum(CurriculumEvent)",
+        "Mistakes(MistakeEvent)",
+        "Wordbook(WordbookEvent)",
+        "Lexicon(LexiconEvent)",
+        "Roleplay(RoleplayEvent)",
+        "Practice(PracticeEvent)",
+        "Backup(BackupEvent)",
+        "Settings(SettingsEvent)",
+    ] {
+        assert!(
+            enum_block.contains(domain_variant),
+            "AppEvent missing domain sub-event wrapper: {domain_variant}"
+        );
+    }
+    let top_level_variants = enum_block
+        .lines()
+        .skip(1)
+        .filter(|line| {
+            let trimmed = line.trim();
+            line.starts_with("    ")
+                && !line.starts_with("        ")
+                && !trimmed.is_empty()
+                && !trimmed.starts_with("//")
+                && !trimmed.starts_with('}')
+        })
+        .count();
+    assert!(
+        top_level_variants <= 20,
+        "AppEvent must stay converged to 9 domain + shell variants, got {top_level_variants}"
+    );
+}
+
+#[test]
+fn toggle_review_speaking_and_practice_stop_error_reclaim_abandoned_recording() {
+    use english_app::state::RecordingOwner;
+
+    let dir = tempdir().unwrap();
+    let mut state = new_state(dir.path());
+    state.paths.ensure_dirs().unwrap();
+
+    // 1. ReviewSpeaking: stop_recording() fails because recorder is not active -> pre-written
+    //    `last_recording_path` MUST be taken and reclaimed from disk.
+    let review_wav = state.paths.next_recording_path();
+    std::fs::write(&review_wav, b"RIFF-review").unwrap();
+    assert!(review_wav.exists());
+    state.recording_owner = Some(RecordingOwner::ReviewSpeaking);
+    state.review.recall.is_recording = true;
+    state.review.recall.recording_elapsed_ms = 1_200;
+    state.review.recall.last_recording_path = Some(review_wav.clone());
+
+    state.toggle_review_speaking_recording();
+    assert!(!state.review.recall.is_recording);
+    assert_eq!(state.review.recall.recording_elapsed_ms, 0);
+    assert!(state.recording_owner.is_none());
+    assert!(
+        state.review.recall.last_recording_path.is_none(),
+        "failed stop_recording must clear pre-written review last_recording_path"
+    );
+    common::wait_until(
+        &mut state,
+        "abandoned review speaking WAV reclaimed on stop error",
+        |_| !review_wav.exists(),
+    );
+
+    // 2. SpeakingPractice: stop_speaking_recording() error resets state and reclaims path.
+    let speaking_wav = state.paths.next_recording_path();
+    std::fs::write(&speaking_wav, b"RIFF-speaking").unwrap();
+    assert!(speaking_wav.exists());
+    state.recording_owner = Some(RecordingOwner::SpeakingPractice);
+    state.practice.speaking_is_recording = true;
+    state.practice.speaking_recording_elapsed_ms = 800;
+    state.practice.speaking_last_audio_path = Some(speaking_wav.clone());
+
+    assert!(state.stop_speaking_recording().is_err());
+    assert!(!state.practice.speaking_is_recording);
+    assert_eq!(state.practice.speaking_recording_elapsed_ms, 0);
+    assert!(state.recording_owner.is_none());
+    assert!(
+        state.practice.speaking_last_audio_path.is_none(),
+        "failed stop_speaking_recording must clear pre-written speaking_last_audio_path"
+    );
+    common::wait_until(
+        &mut state,
+        "abandoned speaking practice WAV reclaimed on stop error",
+        |_| !speaking_wav.exists(),
+    );
+}
+
+#[test]
+fn guided_speaking_failed_and_feedback_ignore_stale_seq_prompt_switch_and_unit_switch() {
+    use english_ai::SpeakingFeedback;
+    use english_app::curriculum::CurriculumEvent;
+    use english_app::events::{AsyncStatus, ErrorScope};
+
+    let dir = tempdir().unwrap();
+    let mut state = new_state(dir.path());
+    assert!(
+        state.curriculum.curriculum_units.len() >= 2,
+        "seeded curriculum must have at least 2 units"
+    );
+    // Ensure first unit has at least 2 speaking prompts so prompt switching is exercised.
+    if state.curriculum.curriculum_units[0]
+        .payload
+        .speaking_prompts
+        .len()
+        < 2
+    {
+        let dup = state.curriculum.curriculum_units[0]
+            .payload
+            .speaking_prompts[0]
+            .clone();
+        state.curriculum.curriculum_units[0]
+            .payload
+            .speaking_prompts
+            .push(dup);
+    }
+    let unit_a_id = state.curriculum.curriculum_units[0].id.clone();
+    let unit_b_id = state.curriculum.curriculum_units[1].id.clone();
+
+    state.start_guided_session(&unit_a_id);
+    state.last_error = None;
+
+    // 1. Stale ASR failure after switching speaking prompt must be ignored completely.
+    let (asr_seq1, _flag1) = state.curriculum.asr_guided.begin();
+    state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .speaking_asr_status = AsyncStatus::Loading("转写中".to_owned());
+    state.guided_switch_speaking_prompt(1);
+    assert!(matches!(
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .speaking_asr_status,
+        AsyncStatus::Idle
+    ));
+
+    state
+        .event_tx
+        .send(AppEvent::Curriculum(
+            CurriculumEvent::GuidedSpeakingFailed {
+                unit_id: unit_a_id.clone(),
+                is_asr: true,
+                request_seq: asr_seq1,
+                message: "stale prompt ASR error".to_owned(),
+                retryable: true,
+            },
+        ))
+        .unwrap();
+    state.drain_events();
+    assert!(
+        matches!(
+            state
+                .curriculum
+                .guided
+                .as_ref()
+                .unwrap()
+                .speaking_asr_status,
+            AsyncStatus::Idle
+        ),
+        "stale ASR failure after prompt switch must not overwrite Idle status"
+    );
+    assert!(
+        state.last_error.is_none(),
+        "stale ASR failure must not set last_error"
+    );
+
+    // 2. Active ASR failure on matching unit & seq updates status and last_error.
+    let (asr_seq2, _flag2) = state.curriculum.asr_guided.begin();
+    state
+        .curriculum
+        .guided
+        .as_mut()
+        .unwrap()
+        .speaking_asr_status = AsyncStatus::Loading("转写中 2".to_owned());
+    // Wrong unit_id must still be ignored.
+    state
+        .event_tx
+        .send(AppEvent::Curriculum(
+            CurriculumEvent::GuidedSpeakingFailed {
+                unit_id: unit_b_id.clone(),
+                is_asr: true,
+                request_seq: asr_seq2,
+                message: "wrong unit error".to_owned(),
+                retryable: true,
+            },
+        ))
+        .unwrap();
+    state.drain_events();
+    assert!(
+        state
+            .curriculum
+            .guided
+            .as_ref()
+            .unwrap()
+            .speaking_asr_status
+            .is_loading()
+    );
+    assert!(state.last_error.is_none());
+
+    state
+        .event_tx
+        .send(AppEvent::Curriculum(
+            CurriculumEvent::GuidedSpeakingFailed {
+                unit_id: unit_a_id.clone(),
+                is_asr: true,
+                request_seq: asr_seq2,
+                message: "active ASR failure".to_owned(),
+                retryable: true,
+            },
+        ))
+        .unwrap();
+    state.drain_events();
+    assert!(matches!(
+        state.curriculum.guided.as_ref().unwrap().speaking_asr_status,
+        AsyncStatus::Error { ref message, .. } if message == "active ASR failure"
+    ));
+    assert_eq!(
+        state.last_error.as_ref().map(|(scope, _, _)| *scope),
+        Some(ErrorScope::Guided)
+    );
+
+    // 3. Stale AI failure and feedback after switching unit must be ignored.
+    let ai_seq1 = state.curriculum.guided_speaking_ai_guard.begin();
+    state.curriculum.guided.as_mut().unwrap().speaking_ai_status =
+        AsyncStatus::Loading("AI 点评中".to_owned());
+    state.start_guided_session(&unit_b_id);
+    state.last_error = None;
+
+    state
+        .event_tx
+        .send(AppEvent::Curriculum(
+            CurriculumEvent::GuidedSpeakingFailed {
+                unit_id: unit_a_id.clone(),
+                is_asr: false,
+                request_seq: ai_seq1,
+                message: "stale unit AI error".to_owned(),
+                retryable: true,
+            },
+        ))
+        .unwrap();
+    state
+        .event_tx
+        .send(AppEvent::Curriculum(
+            CurriculumEvent::GuidedSpeakingFeedbackReady {
+                unit_id: unit_a_id,
+                request_seq: ai_seq1,
+                feedback: Box::new(SpeakingFeedback {
+                    transcript: "stale".to_owned(),
+                    issues: Vec::new(),
+                    overall_comment: "stale".to_owned(),
+                }),
+            },
+        ))
+        .unwrap();
+    state.drain_events();
+    assert!(
+        matches!(
+            state.curriculum.guided.as_ref().unwrap().speaking_ai_status,
+            AsyncStatus::Idle
+        ),
+        "stale AI failure/feedback after unit switch must not overwrite new unit state"
+    );
+    assert!(state.last_error.is_none());
+
+    // 4. Current AI failure on unit_b updates speaking_ai_status and last_error.
+    let ai_seq2 = state.curriculum.guided_speaking_ai_guard.begin();
+    state.curriculum.guided.as_mut().unwrap().speaking_ai_status =
+        AsyncStatus::Loading("AI 点评中 2".to_owned());
+    state
+        .event_tx
+        .send(AppEvent::Curriculum(
+            CurriculumEvent::GuidedSpeakingFailed {
+                unit_id: unit_b_id,
+                is_asr: false,
+                request_seq: ai_seq2,
+                message: "active AI failure".to_owned(),
+                retryable: false,
+            },
+        ))
+        .unwrap();
+    state.drain_events();
+    assert!(matches!(
+        state.curriculum.guided.as_ref().unwrap().speaking_ai_status,
+        AsyncStatus::Error { ref message, retryable: false } if message == "active AI failure"
+    ));
+    assert_eq!(
+        state.last_error.as_ref().map(|(scope, _, _)| *scope),
+        Some(ErrorScope::Guided)
     );
 }

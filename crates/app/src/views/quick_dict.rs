@@ -10,7 +10,7 @@ use crate::views::word_lookup::cefr_tag_color;
 
 pub fn render_drawer(s: &AppState, ui: &UiCtx) -> El {
     let theme = ui.theme();
-    let qd = &s.quick_dict;
+    let qd = &s.lexicon.quick_dict;
 
     let search_row = row()
         .w_full()
@@ -22,7 +22,7 @@ pub fn render_drawer(s: &AppState, ui: &UiCtx) -> El {
                     .prefix_icon(&icons::SEARCH)
                     .placeholder("输入英文单词、词形变化或常见短语，回车即查...")
                     .allow_clear(true)
-                    .on_edit(|st: &mut AppState| &mut st.quick_dict.query_edit)
+                    .on_edit(|st: &mut AppState| &mut st.lexicon.quick_dict.query_edit)
                     .on_change(|st: &mut AppState, tx| st.on_quick_dict_query_changed(tx))
                     .on_submit(|st: &mut AppState, _| st.submit_quick_dict_lookup())
                     .on_clear(|st: &mut AppState, _| st.clear_quick_dict())
@@ -42,17 +42,17 @@ pub fn render_drawer(s: &AppState, ui: &UiCtx) -> El {
         .align(FlexAlign::Center)
         .gap(FlexGap::Px(6.0))
         .child(
-            Tag::new(format!("本地 {} 词典 + CMUdict", s.lexicon_count))
+            Tag::new(format!("本地 {} 词典 + CMUdict", s.lexicon.lexicon_count))
                 .color(TagColor::Processing)
                 .build(ui),
         )
         .child(
-            Tag::new(if s.ecdict_attached {
+            Tag::new(if s.settings.ecdict_attached {
                 "外接 ECDICT 已挂载"
             } else {
                 "外接 ECDICT 未挂载"
             })
-            .color(if s.ecdict_attached {
+            .color(if s.settings.ecdict_attached {
                 TagColor::Success
             } else {
                 TagColor::Default
@@ -126,8 +126,9 @@ fn render_initial_hints(s: &AppState, ui: &UiCtx) -> El {
             .build(ui)
     });
 
-    let recent_block = (!s.quick_dict.recent_queries.is_empty()).then(|| {
+    let recent_block = (!s.lexicon.quick_dict.recent_queries.is_empty()).then(|| {
         let chips = s
+            .lexicon
             .quick_dict
             .recent_queries
             .iter()
@@ -190,7 +191,7 @@ fn render_result(s: &AppState, ui: &UiCtx, res: &QuickDictResult) -> El {
         let actions = Flex::new()
             .wrap(true)
             .gap(FlexGap::Px(8.0))
-            .children((!s.ecdict_attached).then(|| {
+            .children((!s.settings.ecdict_attached).then(|| {
                 Button::new("去挂载完整 ECDICT")
                     .key("quick-dict-goto-ecdict")
                     .primary()
@@ -254,8 +255,7 @@ fn render_result(s: &AppState, ui: &UiCtx, res: &QuickDictResult) -> El {
         .or_else(|| primary_phrase.map(|p| p.phrase.to_ascii_lowercase()))
         .unwrap_or_else(|| res.query.trim().to_ascii_lowercase());
     let current_state = s
-        .word_states
-        .get(&lemma)
+        .word_state(&lemma)
         .or(res.word_state.as_ref())
         .map(|ws| ws.state)
         .unwrap_or(WordFamiliarity::New);
